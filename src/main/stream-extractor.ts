@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import vm from 'node:vm';
 import { BrowserWindow } from 'electron';
 import type { Session } from 'electron';
 import type {
@@ -1166,8 +1165,15 @@ async function getDouyuSignerWindow(): Promise<BrowserWindow> {
       },
     });
     try {
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       // Use about:blank instead of data:text/html to avoid Electron ERR_FAILED (-2) races
       await win.loadURL('about:blank');
+      win.webContents.on('will-navigate', (event) => {
+        event.preventDefault();
+      });
+      win.webContents.on('render-process-gone', () => {
+        if (douyuSignerWin === win) douyuSignerWin = null;
+      });
       await win.webContents.executeJavaScript(PURE_JS_MD5_SOURCE);
     } catch (err) {
       try {
@@ -1190,50 +1196,40 @@ async function getDouyuSignerWindow(): Promise<BrowserWindow> {
   return douyuSignerReady;
 }
 
-function runDouyuSignInVm(jsCode: string, rid: string, did: string, tt: number): string {
-  const sandbox: Record<string, unknown> = {
-    CryptoJS: {
-      MD5: (s: unknown) => ({ toString: () => md5(String(s)) }),
-    },
-  };
-  sandbox.window = sandbox;
-  sandbox.self = sandbox;
-  const script = `${jsCode};\nString(ub98484234(${JSON.stringify(rid)}, ${JSON.stringify(did)}, ${tt}));`;
-  const res = vm.runInNewContext(script, sandbox, { timeout: 1500 });
-  return String(res || '');
-}
-
 async function runDouyuSignInSandbox(
   jsCode: string,
   rid: string,
   did: string,
   tt: number
 ): Promise<string> {
-  // Primary fast-path: isolated node:vm context (~0.3ms, zero extra BrowserWindow process overhead)
-  try {
-    const vmRes = runDouyuSignInVm(jsCode, rid, did, tt);
-    if (vmRes && vmRes.includes('sign=')) {
-      return vmRes;
-    }
-  } catch {
-    // Fall back to hidden BrowserWindow sandbox if Douyu script requires full DOM
-  }
-
   try {
     const win = await getDouyuSignerWindow();
     touchDouyuSignerIdle();
     const script = `${jsCode};\nString(ub98484234(${JSON.stringify(rid)}, ${JSON.stringify(did)}, ${tt}));`;
     let timeoutTimer: NodeJS.Timeout | null = null;
+    let timedOut = false;
     try {
       const result = await Promise.race<string>([
         win.webContents.executeJavaScript(script) as Promise<string>,
         new Promise<string>((_, reject) => {
-          timeoutTimer = setTimeout(() => reject(new Error('斗鱼签名执行超时')), 3000);
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('斗鱼签名执行超时'));
+          }, 3000);
         }),
       ]);
+      touchDouyuSignerIdle();
       return String(result || '');
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (timedOut && !win.isDestroyed()) {
+        try {
+          win.destroy();
+        } catch {
+          // Ignore
+        }
+        if (douyuSignerWin === win) douyuSignerWin = null;
+      }
     }
   } catch (err) {
     recordDiagnostic(

@@ -9,6 +9,7 @@ import {
   getVisibleGroups,
   isLivePlatform,
   matchChannelGroup,
+  mergeImportedChannels,
   parseLiveInput,
 } from '../shared/platforms';
 import type {
@@ -126,6 +127,8 @@ export function App() {
   channelsRef.current = channels;
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
+  const hydratedRef = useRef(false);
+  hydratedRef.current = hydrated;
   const activeSlotRef = useRef(activeSlotIndex);
   activeSlotRef.current = activeSlotIndex;
   const checkingStatusesRef = useRef(false);
@@ -244,6 +247,7 @@ export function App() {
     const unlistenClose =
       typeof window.livehub.onBeforeWindowClose === 'function'
         ? window.livehub.onBeforeWindowClose(() => {
+            if (!hydratedRef.current) return;
             void window.livehub.saveState({
               channels: channelsRef.current,
               settings: settingsRef.current,
@@ -719,20 +723,7 @@ export function App() {
 
   const handleImportChannels = useCallback(
     (imported: Channel[], importedGroups: string[] = []) => {
-      const existingKeys = new Set(
-        channelsRef.current.map((c) => `${c.platform}:${c.roomId.toLowerCase()}`)
-      );
-      const toAdd: Channel[] = [];
-      let skipped = 0;
-      for (const ch of imported) {
-        const key = `${ch.platform}:${ch.roomId.toLowerCase()}`;
-        if (existingKeys.has(key)) {
-          skipped += 1;
-          continue;
-        }
-        existingKeys.add(key);
-        toAdd.push(ch);
-      }
+      const { toAdd, added, skipped } = mergeImportedChannels(channelsRef.current, imported);
 
       if (toAdd.length > 0) {
         setChannels((prev) => [...toAdd, ...prev]);
@@ -751,7 +742,7 @@ export function App() {
         });
       }
 
-      return { added: toAdd.length, skipped };
+      return { added, skipped };
     },
     [refreshLiveStatuses]
   );

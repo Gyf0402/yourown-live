@@ -122,6 +122,18 @@ export const LAYOUT_CONFIGS: Record<
 
 export const DEFAULT_GROUPS = ['全部', 'LOL', '王者', '户外', '娱乐', '综合', '网页'];
 export const AUTO_GROUP_VALUE = '__auto__';
+export const DEFAULT_BOSS_KEY_SHORTCUT = 'Alt+X';
+
+/**
+ * Resolve boss-key shortcut while distinguishing a missing field (falls back to default Alt+X)
+ * from an explicit empty string (user disabled the global shortcut).
+ */
+export function resolveBossKeyShortcut(shortcut: unknown): string {
+  if (typeof shortcut === 'string') {
+    return shortcut.trim();
+  }
+  return DEFAULT_BOSS_KEY_SHORTCUT;
+}
 
 export function getVisibleGroups(
   customGroups: string[] = [],
@@ -348,6 +360,160 @@ export function buildWebRoomId(rawUrl: string): string {
   } catch {
     return rawUrl.slice(0, 64);
   }
+}
+
+/**
+ * Normalize a web bookmark URL for deduplication.
+ * Preserves protocol, path case, full query string, and hash fragment while normalizing
+ * scheme/host case, default port, and trailing slashes.
+ */
+export function normalizeWebDedupUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  let parsed: URL | null = null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const direct = new URL(trimmed);
+      if ((direct.protocol === 'http:' || direct.protocol === 'https:') && direct.hostname) {
+        parsed = direct;
+      }
+    } catch {
+      // Fall through to normalizeWebUrl
+    }
+  }
+
+  if (!parsed) {
+    const normalized = normalizeWebUrl(trimmed);
+    if (!normalized) return null;
+    try {
+      parsed = new URL(normalized);
+    } catch {
+      return null;
+    }
+  }
+
+  const auth = parsed.username
+    ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+    : '';
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
+  return `${parsed.protocol}//${auth}${parsed.host}${normalizedPath}${parsed.search}${parsed.hash}`;
+}
+
+/**
+ * Compute deduplication key for a channel.
+ * - Live platforms keep platform + lowercase roomId semantics.
+ * - Web bookmarks use the full normalized URL (compatible with legacy truncated roomIds).
+ */
+export function getChannelDedupKey(
+  channel: Pick<Channel, 'platform' | 'roomId' | 'url'>
+): string {
+  if (channel.platform === 'web') {
+    const normalizedUrl =
+      normalizeWebDedupUrl(channel.url) ?? normalizeWebDedupUrl(channel.roomId);
+    if (normalizedUrl) {
+      return `web:${normalizedUrl}`;
+    }
+    const fallback = channel.url.trim() || channel.roomId.trim().toLowerCase();
+    return `web:${fallback}`;
+  }
+  return `${channel.platform}:${channel.roomId.trim().toLowerCase()}`;
+}
+
+export function createUniqueChannelId(
+  platform: ChannelPlatform,
+  roomId: string,
+  existingIds: ReadonlySet<string>,
+  preferredId?: string,
+  now = Date.now()
+): string {
+  const trimmedPreferred = preferredId?.trim();
+  if (trimmedPreferred && !existingIds.has(trimmedPreferred)) {
+    return trimmedPreferred;
+  }
+  const base = `${platform}-${roomId}-${now}`;
+  if (!existingIds.has(base)) {
+    return base;
+  }
+  let seq = 1;
+  while (existingIds.has(`${base}-${seq}`)) {
+    seq += 1;
+  }
+  return `${base}-${seq}`;
+}
+
+export function mergeImportedChannels(
+  existingChannels: Channel[],
+  importedChannels: Channel[],
+  now = Date.now()
+): { toAdd: Channel[]; added: number; skipped: number } {
+  const existingKeys = new Set(existingChannels.map((c) => getChannelDedupKey(c)));
+  const existingIds = new Set(existingChannels.map((c) => c.id));
+  const toAdd: Channel[] = [];
+  let skipped = 0;
+
+  for (const ch of importedChannels) {
+    const key = getChannelDedupKey(ch);
+    if (existingKeys.has(key)) {
+      skipped += 1;
+      continue;
+    }
+    existingKeys.add(key);
+    const nextId = createUniqueChannelId(ch.platform, ch.roomId, existingIds, ch.id, now);
+    existingIds.add(nextId);
+    toAdd.push(nextId === ch.id ? ch : { ...ch, id: nextId });
+  }
+
+  return { toAdd, added: toAdd.length, skipped };
+}
+
+export function parseBackupChannels(rawChannels: unknown[], now = Date.now()): Channel[] {
+  const validPlatforms = new Set<ChannelPlatform>(['huya', 'douyu', 'bilibili', 'douyin', 'web']);
+  const validChannels: Channel[] = [];
+
+  rawChannels.forEach((raw, idx) => {
+    if (!raw || typeof raw !== 'object') return;
+    const c = raw as Partial<Channel>;
+    if (
+      !c.platform ||
+      !validPlatforms.has(c.platform) ||
+      typeof c.url !== 'string' ||
+      (c.platform !== 'web' && typeof c.roomId !== 'string')
+    ) {
+      return;
+    }
+    const url = c.url.trim();
+    if (!url) return;
+    const rawRoomId = typeof c.roomId === 'string' ? c.roomId.trim() : '';
+    const roomId = rawRoomId || (c.platform === 'web' ? buildWebRoomId(url) : '');
+    if (!roomId) return;
+
+    validChannels.push({
+      id:
+        typeof c.id === 'string' && c.id.trim()
+          ? c.id.trim()
+          : `${c.platform}-${roomId}-${now}-${idx}`,
+      platform: c.platform,
+      roomId,
+      name:
+        typeof c.name === 'string' && c.name.trim()
+          ? c.name.trim()
+          : c.platform === 'web'
+            ? formatWebUrlLabel(url)
+            : `${c.platform} ${roomId}`,
+      group: typeof c.group === 'string' && c.group.trim() ? c.group.trim() : '综合',
+      url,
+      pinned: Boolean(c.pinned),
+      remarkLocked: Boolean(c.remarkLocked),
+      ...(typeof c.groupLocked === 'boolean' ? { groupLocked: c.groupLocked } : {}),
+      createdAt:
+        typeof c.createdAt === 'number' && Number.isFinite(c.createdAt)
+          ? c.createdAt
+          : now - idx,
+    });
+  });
+
+  return validChannels;
 }
 
 export function suggestWebSiteName(rawUrl: string): string {

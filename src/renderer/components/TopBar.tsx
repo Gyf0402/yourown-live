@@ -17,7 +17,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { LAYOUT_CONFIGS, PLATFORM_LIST } from '../../shared/platforms';
+import { LAYOUT_CONFIGS, PLATFORM_LIST, resolveBossKeyShortcut } from '../../shared/platforms';
 import type {
   AppSettings,
   AuthStatusMap,
@@ -93,6 +93,7 @@ export function TopBar({
   const danmakuMode: DanmakuMode = settings.danmakuMode ?? 'scroll';
   const danmakuBlockKeywords = settings.danmakuBlockKeywords ?? [];
   const theme: ThemeMode = settings.theme ?? 'light';
+  const bossKeyShortcut = resolveBossKeyShortcut(settings.bossKeyShortcut);
 
   const areaLabel =
     danmakuMode === 'chat'
@@ -244,10 +245,14 @@ export function TopBar({
         <button
           className="icon-btn"
           onClick={onBossHide}
-          title={`老板键 (${settings.bossKeyShortcut || 'Alt+X'})：一键静音并隐藏窗口`}
+          title={
+            bossKeyShortcut
+              ? `老板键 (${bossKeyShortcut})：一键静音并隐藏窗口`
+              : '老板键（快捷键已禁用）：点击一键静音并隐藏窗口'
+          }
         >
           <EyeOff size={14} />
-          <span>老板键 ({settings.bossKeyShortcut || 'Alt+X'})</span>
+          <span>{bossKeyShortcut ? `老板键 (${bossKeyShortcut})` : '老板键'}</span>
         </button>
 
         {availableUpdateVersion && (

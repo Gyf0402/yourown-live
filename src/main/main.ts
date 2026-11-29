@@ -20,10 +20,12 @@ import zlib from 'node:zlib';
 import {
   buildCanonicalUrl,
   buildWebRoomId,
+  DEFAULT_BOSS_KEY_SHORTCUT,
   detectPlatformFromUrl,
   isLivePlatform,
   parseLiveInput,
   PLATFORMS,
+  resolveBossKeyShortcut,
   SAMPLE_CHANNELS,
   suggestWebSiteName,
 } from '../shared/platforms';
@@ -83,7 +85,7 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isBossHidden = false;
 let isQuitting = false;
-let currentBossShortcut = 'Alt+X';
+let currentBossShortcut = DEFAULT_BOSS_KEY_SHORTCUT;
 let latestWindowBounds: WindowBounds | undefined;
 let lastSavedState: PersistedState | null = null;
 let saveQueue: Promise<void> = Promise.resolve();
@@ -170,7 +172,7 @@ function createDefaultSettings(): AppSettings {
     customGroups: [],
     hiddenDefaultGroups: [],
     splitRatios: { col: 50, row: 50 },
-    bossKeyShortcut: 'Alt+X',
+    bossKeyShortcut: DEFAULT_BOSS_KEY_SHORTCUT,
     panes: createDefaultPanes(),
   };
 }
@@ -200,6 +202,7 @@ async function loadPersistedState(): Promise<PersistedState> {
       settings: {
         ...defaults,
         ...parsed.settings,
+        bossKeyShortcut: resolveBossKeyShortcut(parsed.settings?.bossKeyShortcut),
         panes,
       },
     };
@@ -1408,7 +1411,7 @@ app.whenReady().then(async () => {
   configureDirectStreamNetworking();
 
   const initialState = await loadPersistedState();
-  currentBossShortcut = initialState.settings.bossKeyShortcut || 'Alt+X';
+  currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
   registerBossShortcut(currentBossShortcut);
 
   ipcMain.handle('livehub:load-state', async () => loadPersistedState());

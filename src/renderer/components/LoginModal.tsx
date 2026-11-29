@@ -11,12 +11,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { PLATFORM_LIST } from '../../shared/platforms';
+import { PLATFORM_LIST, parseBackupChannels } from '../../shared/platforms';
 import type {
   AppUpdateCheckResult,
   AuthStatusMap,
   Channel,
-  ChannelPlatform,
   CodecProbeResult,
   DiagnosticLogEntry,
   PlatformId,
@@ -84,6 +83,10 @@ export function LoginModal({
   const [activeTab, setActiveTab] = useState<ModalTab>('auth');
   const [shortcutInput, setShortcutInput] = useState(bossKeyShortcut);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setShortcutInput(bossKeyShortcut);
+  }, [bossKeyShortcut]);
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [appInfo, setAppInfo] = useState<{
@@ -121,9 +124,11 @@ export function LoginModal({
   };
 
   const handleSaveShortcut = async () => {
-    const res = await onUpdateBossKey(shortcutInput);
+    const trimmed = shortcutInput.trim();
+    const res = await onUpdateBossKey(trimmed);
     if (res.ok) {
-      setStatusMsg(`老板键已更新为 ${shortcutInput || '已禁用'}`);
+      setShortcutInput(trimmed);
+      setStatusMsg(`老板键已更新为 ${trimmed || '已禁用'}`);
     } else {
       setStatusMsg(res.error || '更新失败');
     }
@@ -161,28 +166,7 @@ export function LoginModal({
       const rawGroups = !Array.isArray(parsed) && Array.isArray(parsed?.customGroups)
         ? parsed.customGroups
         : [];
-      const validPlatforms = new Set<ChannelPlatform>(['huya', 'douyu', 'bilibili', 'douyin', 'web']);
-      const validChannels: Channel[] = rawChannels
-        .filter(
-          (c): c is Channel =>
-            Boolean(
-              c &&
-                typeof c.roomId === 'string' &&
-                typeof c.url === 'string' &&
-                validPlatforms.has(c.platform)
-            )
-        )
-        .map((c, idx) => ({
-          id: c.id || `${c.platform}-${c.roomId}-${Date.now()}-${idx}`,
-          platform: c.platform,
-          roomId: c.roomId,
-          name: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : `${c.platform} ${c.roomId}`,
-          group: typeof c.group === 'string' && c.group.trim() ? c.group.trim() : '综合',
-          url: c.url,
-          pinned: Boolean(c.pinned),
-          remarkLocked: Boolean(c.remarkLocked),
-          createdAt: typeof c.createdAt === 'number' ? c.createdAt : Date.now() - idx,
-        }));
+      const validChannels = parseBackupChannels(rawChannels);
       if (validChannels.length === 0) {
         setStatusMsg('未在文件中找到有效的直播间数据');
         return;
@@ -333,7 +317,7 @@ export function LoginModal({
                 className="text-input"
                 value={shortcutInput}
                 onChange={(e) => setShortcutInput(e.target.value)}
-                placeholder="例如 Alt+X 或 Ctrl+Shift+H"
+                placeholder="留空禁用，例如 Alt+X 或 Ctrl+Shift+H"
               />
               <button className="primary-btn" onClick={() => void handleSaveShortcut()}>
                 应用
@@ -406,7 +390,7 @@ export function LoginModal({
           <div className="modal-section-stack">
             <div className="info-box">
               <div>• 当前共有 <strong>{channels.length}</strong> 个收藏直播间、<strong>{customGroups.length}</strong> 个自定义分组。</div>
-              <div>• 导出文件为标准 JSON，导入时会自动按「平台 + 房间号」去重合并，不会覆盖已有备注。</div>
+              <div>• 导出文件为标准 JSON，导入时会自动按「平台 + 房间号 / 网页完整链接」去重合并，不会覆盖已有备注。</div>
             </div>
 
             <div style={{ display: 'flex', gap: 10 }}>

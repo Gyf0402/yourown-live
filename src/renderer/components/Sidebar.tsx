@@ -18,7 +18,9 @@ import {
   AUTO_GROUP_VALUE,
   CHANNEL_PLATFORM_LIST,
   PLATFORM_LIST,
+  createUniqueChannelId,
   formatWebUrlLabel,
+  getChannelDedupKey,
   getChannelPlatformMeta,
   getFallbackGroup,
   getVisibleGroups,
@@ -190,9 +192,8 @@ export function Sidebar({
     suggestedName?: string,
     suggestedCategory?: string
   ) => {
-    const existing = channels.find(
-      (c) => c.platform === platform && c.roomId.toLowerCase() === roomId.toLowerCase()
-    );
+    const targetKey = getChannelDedupKey({ platform, roomId, url });
+    const existing = channels.find((c) => getChannelDedupKey(c) === targetKey);
     if (existing) {
       onOpenChannel(existing);
       setRawInput('');
@@ -223,8 +224,9 @@ export function Sidebar({
           ) || fallbackGroup
       : selectedGroup || fallbackGroup;
 
+    const existingIds = new Set(channels.map((c) => c.id));
     const newChannel: Channel = {
-      id: `${platform}-${roomId}-${Date.now()}`,
+      id: createUniqueChannelId(platform, roomId, existingIds),
       platform,
       roomId,
       name: displayName,

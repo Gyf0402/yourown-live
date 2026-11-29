@@ -177,23 +177,38 @@ async function fetchWithTimeout(
   timeoutMs: number,
   parentSignal?: AbortSignal
 ): Promise<Response> {
-  const controller = new AbortController();
+  const timeoutController = new AbortController();
   let timedOut = false;
-  const onParentAbort = () => controller.abort();
-  if (parentSignal) {
+  const timer = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, timeoutMs);
+
+  let signal: AbortSignal;
+  let fallbackController: AbortController | null = null;
+  const onParentAbort = () => fallbackController?.abort();
+  if (parentSignal && typeof AbortSignal.any === 'function') {
+    signal = AbortSignal.any([parentSignal, timeoutController.signal]);
+  } else if (parentSignal) {
+    fallbackController = new AbortController();
+    const onTimeoutAbort = () => fallbackController?.abort();
+    timeoutController.signal.addEventListener('abort', onTimeoutAbort, { once: true });
     if (parentSignal.aborted) {
-      controller.abort();
+      fallbackController.abort();
     } else {
       parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
+    signal = fallbackController.signal;
+  } else {
+    signal = timeoutController.signal;
   }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
+
   try {
-    return await getUpdaterSession().fetch(url, { ...init, signal: controller.signal });
+    return await getUpdaterSession().fetch(url, { ...init, signal });
   } catch (err) {
+    if (fallbackController && parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
     if (timedOut) {
       const timeoutErr = new Error('REQUEST_TIMEOUT');
       timeoutErr.name = 'AbortError';
@@ -202,9 +217,6 @@ async function fetchWithTimeout(
     throw err;
   } finally {
     clearTimeout(timer);
-    if (parentSignal) {
-      parentSignal.removeEventListener('abort', onParentAbort);
-    }
   }
 }
 
@@ -392,12 +404,73 @@ interface ResolvedEndpoint {
   nodeLabel: string;
 }
 
+function parseContentRange(header: string | null): {
+  start: number;
+  end: number;
+  total: number | null;
+} | null {
+  if (!header) return null;
+  const m = header.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const total = m[3] === '*' ? null : Number(m[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    end < start ||
+    (total !== null && (!Number.isSafeInteger(total) || total <= 0 || end >= total))
+  ) {
+    return null;
+  }
+  return { start, end, total };
+}
+
 function parseContentRangeTotal(header: string | null): number {
-  if (!header) return 0;
-  const m = header.match(/bytes\s+\d+-\d+\/(\d+)/i);
-  if (!m) return 0;
-  const total = Number(m[1]);
-  return Number.isFinite(total) && total > 0 ? total : 0;
+  const parsed = parseContentRange(header);
+  return parsed?.total ?? 0;
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new Error('DOWNLOAD_ABORTED'));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('DOWNLOAD_ABORTED'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function writeAllAt(
+  fh: fs.FileHandle,
+  data: Uint8Array,
+  startPosition: number,
+  signal: AbortSignal,
+  onWritten?: (bytes: number) => void
+): Promise<number> {
+  let offset = 0;
+  let position = startPosition;
+  while (offset < data.byteLength) {
+    if (signal.aborted) throw new Error('DOWNLOAD_ABORTED');
+    const { bytesWritten } = await fh.write(
+      data,
+      offset,
+      data.byteLength - offset,
+      position
+    );
+    if (!Number.isFinite(bytesWritten) || bytesWritten <= 0) {
+      throw new Error('写入更新文件失败（写入返回 0 字节）');
+    }
+    offset += bytesWritten;
+    position += bytesWritten;
+    onWritten?.(bytesWritten);
+  }
+  return offset;
 }
 
 async function probeDownloadEndpoint(
@@ -578,20 +651,41 @@ async function downloadInParallelRanges(
   nodeLabel: string,
   fileName: string,
   controller: AbortController,
-  abortPromise: Promise<never>,
   emitProgress: (progress: UpdateDownloadProgress) => void
-): Promise<number> {
+): Promise<{ bytes: number; segmentCount: number }> {
   const segmentCount = Math.min(
     PARALLEL_SEGMENTS,
     Math.max(2, Math.ceil(totalBytes / MIN_PARALLEL_BYTES))
   );
   const sourceLabel = `${nodeLabel} (${segmentCount} 线程)`;
+
+  const segmentController = new AbortController();
+  const onParentAbort = () => segmentController.abort();
+  if (controller.signal.aborted) {
+    segmentController.abort();
+  } else {
+    controller.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const segmentAbortPromise = new Promise<never>((_, reject) => {
+    if (segmentController.signal.aborted) {
+      reject(new Error('DOWNLOAD_ABORTED'));
+      return;
+    }
+    segmentController.signal.addEventListener(
+      'abort',
+      () => reject(new Error('DOWNLOAD_ABORTED')),
+      { once: true }
+    );
+  });
+  segmentAbortPromise.catch(() => {});
+
   const tracker = createProgressTracker(
     totalBytes,
     fileName,
     channel,
     sourceLabel,
-    controller.signal,
+    segmentController.signal,
     emitProgress
   );
   tracker.emitNow();
@@ -609,14 +703,14 @@ async function downloadInParallelRanges(
       segments.push({ index: i, start, end });
     }
 
-    const downloadSegment = async (seg: { index: number; start: number; end: number }) => {
+    const downloadSegment = async (seg: { index: number; start: number; end: number }): Promise<number> => {
       const expectedLen = seg.end - seg.start + 1;
-      let segWritten = 0;
+      let segCommitted = 0;
 
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (controller.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
-        const rangeStart = seg.start + segWritten;
-        if (rangeStart > seg.end) return;
+        if (segmentController.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
+        const rangeStart = seg.start + segCommitted;
+        if (rangeStart > seg.end) return segCommitted;
 
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
         try {
@@ -631,7 +725,7 @@ async function downloadInParallelRanges(
               },
             },
             20000,
-            controller.signal
+            segmentController.signal
           );
 
           if (resp.status !== 206 || !resp.body) {
@@ -639,12 +733,23 @@ async function downloadInParallelRanges(
             throw new Error(`分片 #${seg.index + 1} 未返回 206 (HTTP ${resp.status})`);
           }
 
+          const contentRangeHeader = resp.headers.get('content-range');
+          const parsedRange = parseContentRange(contentRangeHeader);
+          if (
+            !parsedRange ||
+            parsedRange.start !== rangeStart ||
+            parsedRange.end !== seg.end ||
+            (parsedRange.total !== null && parsedRange.total !== totalBytes)
+          ) {
+            await resp.body.cancel().catch(() => {});
+            throw new Error(`分片 #${seg.index + 1} Content-Range 不匹配 (${contentRangeHeader})`);
+          }
+
           reader = resp.body.getReader();
           activeDownloadReaders.add(reader);
 
           const pendingChunks: Uint8Array[] = [];
           let pendingLen = 0;
-          let flushOffset = rangeStart;
 
           const flushBuffer = async () => {
             if (pendingLen <= 0) return;
@@ -654,59 +759,101 @@ async function downloadInParallelRanges(
                 : Buffer.concat(pendingChunks, pendingLen);
             pendingChunks.length = 0;
             pendingLen = 0;
-            await fh.write(merged, 0, merged.byteLength, flushOffset);
-            flushOffset += merged.byteLength;
+            await writeAllAt(
+              fh,
+              merged,
+              seg.start + segCommitted,
+              segmentController.signal,
+              (written) => {
+                segCommitted += written;
+                tracker.addBytes(written);
+              }
+            );
           };
 
           while (true) {
-            if (controller.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
-            const { done, value } = await Promise.race([reader.read(), abortPromise]);
-            if (controller.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
+            if (segmentController.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
+            const { done, value } = await Promise.race([reader.read(), segmentAbortPromise]);
+            if (segmentController.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
             if (done) break;
             if (!value || value.byteLength === 0) continue;
 
-            const remaining = expectedLen - segWritten;
+            const remaining = expectedLen - (segCommitted + pendingLen);
+            if (remaining <= 0) break;
             const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-            if (slice.byteLength === 0) break;
 
             pendingChunks.push(slice);
             pendingLen += slice.byteLength;
-            segWritten += slice.byteLength;
-            tracker.addBytes(slice.byteLength);
 
-            if (pendingLen >= SEGMENT_FLUSH_BYTES) {
+            if (pendingLen >= SEGMENT_FLUSH_BYTES || segCommitted + pendingLen >= expectedLen) {
               await flushBuffer();
             }
-            if (segWritten >= expectedLen) break;
+            if (segCommitted >= expectedLen) break;
           }
 
           await flushBuffer();
 
-          if (segWritten >= expectedLen) {
-            return;
+          if (segCommitted === expectedLen) {
+            return segCommitted;
           }
-          throw new Error(`分片 #${seg.index + 1} 提前结束 (${segWritten}/${expectedLen})`);
+          throw new Error(`分片 #${seg.index + 1} 提前结束 (${segCommitted}/${expectedLen})`);
         } catch (err) {
-          if (controller.signal.aborted || attempt === 2) {
+          if (segmentController.signal.aborted || attempt === 2) {
             throw err;
           }
-          await new Promise<void>((r) => setTimeout(r, 400 * (attempt + 1)));
+          await abortableSleep(400 * (attempt + 1), segmentController.signal);
         } finally {
           if (reader) {
             activeDownloadReaders.delete(reader);
-            await reader.cancel().catch(() => {});
+            await Promise.race([
+              reader.cancel().catch(() => {}),
+              new Promise<void>((r) => setTimeout(r, 300)),
+            ]);
           }
         }
       }
+
+      throw new Error(`分片 #${seg.index + 1} 未完成 (${segCommitted}/${expectedLen})`);
     };
 
-    await Promise.all(segments.map((seg) => downloadSegment(seg)));
-    const finalBytes = tracker.getDownloaded();
-    if (finalBytes !== totalBytes) {
-      throw new Error(`文件体积不完整 (${finalBytes}/${totalBytes})`);
+    let firstError: unknown = null;
+    const segmentTasks = segments.map((seg) =>
+      downloadSegment(seg).catch((err) => {
+        if (!firstError) {
+          firstError = err;
+          segmentController.abort();
+        }
+        throw err;
+      })
+    );
+
+    const settled = await Promise.allSettled(segmentTasks);
+    if (firstError) {
+      throw firstError;
     }
-    return finalBytes;
+
+    let totalWritten = 0;
+    for (const entry of settled) {
+      if (entry.status !== 'fulfilled') {
+        throw entry.reason;
+      }
+      totalWritten += entry.value;
+    }
+
+    const stat = await fh.stat();
+    if (
+      totalWritten !== totalBytes ||
+      tracker.getDownloaded() !== totalBytes ||
+      stat.size !== totalBytes
+    ) {
+      throw new Error(
+        `文件体积不完整 (written=${totalWritten}, tracked=${tracker.getDownloaded()}, disk=${stat.size}, expected=${totalBytes})`
+      );
+    }
+    return { bytes: totalWritten, segmentCount: segments.length };
   } finally {
+    segmentController.abort();
+    controller.signal.removeEventListener('abort', onParentAbort);
     await fh.close().catch(() => {});
   }
 }
@@ -736,12 +883,12 @@ async function downloadSingleStream(
   );
 
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  if (!response.ok || !response.body || contentType.includes('text/html')) {
+  if (response.status !== 200 || !response.body || contentType.includes('text/html')) {
     await response.body?.cancel().catch(() => {});
     throw new Error(`下载失败（HTTP ${response.status}）`);
   }
 
-  const totalBytes = Number(response.headers.get('content-length') || 0) || expectedTotalBytes;
+  const totalBytes = expectedTotalBytes || Number(response.headers.get('content-length') || 0);
   const sourceLabel = `${nodeLabel} (单流高速缓冲)`;
   const tracker = createProgressTracker(
     totalBytes,
@@ -764,6 +911,7 @@ async function downloadSingleStream(
 
   const reader = response.body.getReader();
   activeDownloadReaders.add(reader);
+  let receivedBytes = 0;
 
   try {
     while (true) {
@@ -802,20 +950,48 @@ async function downloadSingleStream(
           ]);
         }
         if (fileStreamError) throw fileStreamError;
+        receivedBytes += value.byteLength;
         tracker.addBytes(value.byteLength);
       }
     }
     if (fileStreamError) throw fileStreamError;
     await new Promise<void>((resolve, reject) => {
-      const onErr = (err: Error) => reject(err);
-      fileStream.once('error', onErr);
-      fileStream.end(() => {
-        fileStream.off('error', onErr);
+      if (fileStream.closed || fileStream.destroyed) {
         if (fileStreamError) reject(fileStreamError);
         else resolve();
-      });
+        return;
+      }
+      const cleanup = () => {
+        fileStream.off('error', onErr);
+        fileStream.off('close', onClose);
+      };
+      const onErr = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => {
+        cleanup();
+        if (fileStreamError) reject(fileStreamError);
+        else resolve();
+      };
+      fileStream.once('error', onErr);
+      fileStream.once('close', onClose);
+      fileStream.end();
     });
-    return tracker.getDownloaded();
+    const writtenBytes = fileStream.bytesWritten;
+    const stat = await fs.stat(partPath);
+    const contentEncoding = (response.headers.get('content-encoding') || '').trim().toLowerCase();
+    const hasEncodedBody = Boolean(contentEncoding && contentEncoding !== 'identity');
+    const expectedLen = !hasEncodedBody && totalBytes > 0 ? totalBytes : 0;
+    if (writtenBytes <= 0 || writtenBytes !== receivedBytes || stat.size !== writtenBytes) {
+      throw new Error(
+        `下载文件写入异常 (received=${receivedBytes}, written=${writtenBytes}, disk=${stat.size})`
+      );
+    }
+    if (expectedLen > 0 && writtenBytes !== expectedLen) {
+      throw new Error(`下载文件体积不完整 (${writtenBytes}/${expectedLen})`);
+    }
+    return writtenBytes;
   } catch (streamErr) {
     await new Promise<void>((resolve) => {
       const done = () => {
@@ -921,7 +1097,7 @@ export async function downloadUpdateAsset(
 
       if (endpoint.supportsRange && endpoint.totalBytes >= MIN_PARALLEL_BYTES) {
         try {
-          const bytes = await downloadInParallelRanges(
+          const { bytes, segmentCount } = await downloadInParallelRanges(
             endpoint.resolvedUrl,
             partPath,
             endpoint.totalBytes,
@@ -929,10 +1105,9 @@ export async function downloadUpdateAsset(
             endpoint.nodeLabel,
             safeName,
             controller,
-            abortPromise,
             emitProgress
           );
-          return { bytes, endpoint, parallel: true };
+          return { bytes, endpoint, parallel: true, segmentCount };
         } catch (rangeErr) {
           if (controller.signal.aborted) throw rangeErr;
           await fs.unlink(partPath).catch(() => {});
@@ -957,10 +1132,10 @@ export async function downloadUpdateAsset(
         abortPromise,
         emitProgress
       );
-      return { bytes, endpoint, parallel: false };
+      return { bytes, endpoint, parallel: false, segmentCount: 1 };
     };
 
-    let result: { bytes: number; endpoint: ResolvedEndpoint; parallel: boolean };
+    let result: { bytes: number; endpoint: ResolvedEndpoint; parallel: boolean; segmentCount: number };
     try {
       result = await runAttempt(channel);
     } catch (firstErr) {
@@ -984,7 +1159,7 @@ export async function downloadUpdateAsset(
 
     const totalBytes = result.endpoint.totalBytes || result.bytes;
     const finalSourceLabel = `${result.endpoint.nodeLabel} (${
-      result.parallel ? `${PARALLEL_SEGMENTS} 线程` : '单流'
+      result.parallel ? `${result.segmentCount} 线程` : '单流'
     })`;
 
     let verifiedSha256 = false;
