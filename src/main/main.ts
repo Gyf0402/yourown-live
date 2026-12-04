@@ -56,6 +56,11 @@ import {
   subscribeDiagnostics,
 } from './diagnostics';
 import {
+  getNativeCore,
+  getRustCoreStatus,
+  runHybridDanmakuBenchmark,
+} from './native-core';
+import {
   cancelActiveUpdateDownload,
   checkForAppUpdates,
   downloadUpdateAsset,
@@ -1046,10 +1051,37 @@ function createMainWindow(initialState: PersistedState): void {
     recordDiagnostic('error', 'window', `页面加载失败 (${code}): ${desc}`);
   });
 
-  // Synchronously tag free-web <webview> instances (no preload script) in FIFO order before first navigation,
-  // and isolate zoom per webview so split panes of the same origin never overwrite each other's zoom level.
+  // Enforce strict <webview> security sandbox on attachment & isolate zoom per pane
+  const allowedPreloadDirs = new Set([
+    path.normalize(__dirname).toLowerCase(),
+    path.normalize(__dirname.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')).toLowerCase(),
+  ]);
   const pendingWebviewMeta: Array<{ isFreeWeb: boolean; isMobile: boolean }> = [];
-  mainWindow.webContents.on('will-attach-webview', (_event, webPreferences, params) => {
+  mainWindow.webContents.on('will-attach-webview', (attachEvent, webPreferences, params) => {
+    const targetSrc = String(params?.src || '').trim();
+    if (targetSrc && targetSrc !== 'about:blank' && !/^https?:\/\//i.test(targetSrc)) {
+      attachEvent.preventDefault();
+      recordDiagnostic('warn', 'window', `已拦截非 HTTP(S) Webview 加载请求：${targetSrc.slice(0, 64)}`);
+      return;
+    }
+
+    webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.webSecurity = true;
+    webPreferences.sandbox = true;
+
+    if (webPreferences.preload) {
+      const normPreload = path.normalize(webPreferences.preload);
+      const preloadDir = path.dirname(normPreload).toLowerCase();
+      if (
+        path.basename(normPreload).toLowerCase() !== 'webview-preload.js' ||
+        !allowedPreloadDirs.has(preloadDir)
+      ) {
+        delete webPreferences.preload;
+      }
+    }
+
     const isFreeWeb = !webPreferences.preload;
     const isMobile = /iPhone|Mobile/i.test(params?.useragent || '');
     pendingWebviewMeta.push({ isFreeWeb, isMobile });
@@ -1428,6 +1460,7 @@ function configureDirectStreamNetworking(): void {
 }
 
 app.whenReady().then(async () => {
+  getNativeCore();
   configureLiveSession();
   configureDirectStreamNetworking();
 
@@ -1853,7 +1886,12 @@ async function resolveShortLiveInput(
     electron: process.versions.electron,
     chrome: process.versions.chrome,
     userDataPath: app.getPath('userData'),
+    rustCore: getRustCoreStatus(),
   }));
+
+  ipcMain.handle('livehub:run-core-benchmark', (_event, iterations?: number) =>
+    runHybridDanmakuBenchmark(iterations)
+  );
 
   ipcMain.handle('livehub:check-updates', async () => {
     return checkForAppUpdates();

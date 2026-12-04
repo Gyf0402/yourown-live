@@ -10,17 +10,19 @@ import {
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import { PLATFORM_LIST, parseBackupChannels } from '../../shared/platforms';
 import type {
   AppUpdateCheckResult,
   AuthStatusMap,
   Channel,
-  CodecProbeResult,
+  CoreBenchmarkComparison,
   DiagnosticLogEntry,
   PlatformId,
+  RustCoreStatus,
 } from '../../shared/types';
-import { supportsMseHevc } from '../codec-probe';
+import { probeCodecCapabilities } from '../codec-probe';
 
 interface LoginModalProps {
   bossKeyShortcut: string;
@@ -40,21 +42,6 @@ interface LoginModalProps {
 }
 
 type ModalTab = 'auth' | 'backup' | 'diagnostics';
-
-function probeCodecs(): CodecProbeResult {
-  const v = document.createElement('video');
-  const h264 = Boolean(v.canPlayType('video/mp4; codecs="avc1.42E01E"'));
-  const hevc = Boolean(
-    v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
-      v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
-  );
-  const av1 = Boolean(v.canPlayType('video/mp4; codecs="av01.0.04M.08"'));
-  const mseH264 =
-    typeof MediaSource !== 'undefined' &&
-    MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"');
-  const mseHevc = supportsMseHevc();
-  return { h264, hevc, av1, mseH264, mseHevc, userAgent: navigator.userAgent };
-}
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -92,9 +79,12 @@ export function LoginModal({
     electron: string;
     chrome: string;
     userDataPath: string;
+    rustCore?: RustCoreStatus;
   } | null>(null);
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchResult, setBenchResult] = useState<CoreBenchmarkComparison | null>(null);
 
-  const codecInfo = useMemo(() => probeCodecs(), []);
+  const codecInfo = useMemo(() => probeCodecCapabilities(), []);
 
   useEffect(() => {
     void window.livehub.getAppInfo().then(setAppInfo);
@@ -382,7 +372,11 @@ export function LoginModal({
               <div>• 登录 Cookie 本地持久化在 `persist:livehub`，所有分屏与 B站直连弹幕共享。</div>
               {appInfo && (
                 <div style={{ marginTop: 4, color: 'var(--text-muted)' }}>
-                  Electron {appInfo.electron} · Chromium {appInfo.chrome} · 数据目录：{appInfo.userDataPath}
+                  Electron {appInfo.electron} · Chromium {appInfo.chrome} ·{' '}
+                  {appInfo.rustCore?.active
+                    ? `Rust Core v${appInfo.rustCore.version || '0.1.0'} 已激活`
+                    : 'Node 兼容管线'}{' '}
+                  · 数据目录：{appInfo.userDataPath}
                 </div>
               )}
             </div>
@@ -427,15 +421,80 @@ export function LoginModal({
         {activeTab === 'diagnostics' && (
           <div className="modal-section-stack">
             <div className="diag-codec-grid">
+              <div className={`diag-pill ${appInfo?.rustCore?.active ? 'ok' : 'warn'}`}>
+                Rust 核心: {appInfo?.rustCore?.active ? `v${appInfo.rustCore.version || '0.1.0'}` : 'Node 回退'}
+              </div>
+              <div className={`diag-pill ${codecInfo.workerMse ? 'ok' : 'warn'}`}>
+                Worker 解封装: {codecInfo.workerMse ? '已启用' : '主线程'}
+              </div>
               <div className={`diag-pill ${codecInfo.mseH264 ? 'ok' : 'bad'}`}>
                 MSE H.264: {codecInfo.mseH264 ? '支持' : '不支持'}
               </div>
               <div className={`diag-pill ${codecInfo.mseHevc ? 'ok' : 'warn'}`}>
-                MSE HEVC: {codecInfo.mseHevc ? '支持' : '未启用'}
+                HEVC FLV: {codecInfo.mseHevc ? '支持' : '回退 HLS'}
               </div>
-              <div className={`diag-pill ${codecInfo.av1 ? 'ok' : 'warn'}`}>
-                AV1 解码: {codecInfo.av1 ? '支持' : '不支持'}
+              <div className={`diag-pill ${codecInfo.mseAv1 ? 'ok' : 'warn'}`}>
+                AV1 FLV: {codecInfo.mseAv1 ? '支持' : '回退 HLS'}
               </div>
+              <div className={`diag-pill ${appInfo?.rustCore?.active ? 'ok' : 'warn'}`}>
+                原生协议: {appInfo?.rustCore?.active ? `${appInfo.rustCore.capabilities.length} 项就绪` : 'JS 兼容'}
+              </div>
+            </div>
+
+            <div
+              className="info-box"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '9px 12px',
+              }}
+            >
+              <div style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                {benchResult ? (
+                  <>
+                    <strong>
+                      {benchResult.totalPackets.toLocaleString()} 压缩帧 /{' '}
+                      {benchResult.decodedMessages.toLocaleString()} 条弹幕：
+                    </strong>{' '}
+                    {benchResult.rustMs !== null ? (
+                      <>
+                        Rust <strong>{benchResult.rustMs} ms</strong> vs Node.js{' '}
+                        <strong>{benchResult.jsMs} ms</strong>
+                        {benchResult.speedup ? `（提速 ${benchResult.speedup}×）` : ''}
+                      </>
+                    ) : (
+                      <>Node.js 耗时 {benchResult.jsMs} ms</>
+                    )}
+                  </>
+                ) : (
+                  <span>
+                    可实测四平台真实压缩包（Brotli + Gzip Protobuf + Zlib + STT）在 Rust 原生核心与 Node.js 下的解包吞吐对比。
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="primary-btn"
+                style={{ height: 28, flexShrink: 0 }}
+                disabled={benchRunning || typeof window.livehub.runCoreBenchmark !== 'function'}
+                onClick={() => {
+                  if (typeof window.livehub.runCoreBenchmark !== 'function') return;
+                  setBenchRunning(true);
+                  void window.livehub
+                    .runCoreBenchmark(1500)
+                    .then((res) => {
+                      setBenchResult(res);
+                    })
+                    .finally(() => {
+                      setBenchRunning(false);
+                    });
+                }}
+              >
+                <Zap size={12} />
+                <span>{benchRunning ? '压测中...' : 'Rust 压测对比'}</span>
+              </button>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>

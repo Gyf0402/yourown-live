@@ -53,6 +53,8 @@ const api: LiveHubAPI = {
   getDiagnostics: () => ipcRenderer.invoke('livehub:get-diagnostics'),
   clearDiagnostics: () => ipcRenderer.invoke('livehub:clear-diagnostics'),
   getAppInfo: () => ipcRenderer.invoke('livehub:get-app-info'),
+  runCoreBenchmark: (iterations?: number) =>
+    ipcRenderer.invoke('livehub:run-core-benchmark', iterations),
   checkForUpdates: () => ipcRenderer.invoke('livehub:check-updates'),
   downloadUpdate: (url: string, fileName: string, options?: UpdateDownloadOptions) =>
     ipcRenderer.invoke('livehub:download-update', url, fileName, options),

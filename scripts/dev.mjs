@@ -83,6 +83,13 @@ async function main() {
     });
   });
 
+  const syncNative = spawn(
+    process.execPath,
+    [path.join(rootDir, 'scripts', 'build-native.mjs'), '--sync-only'],
+    { cwd: rootDir, stdio: 'inherit', shell: false }
+  );
+  await new Promise((resolve) => syncNative.on('exit', () => resolve()));
+
   const vite = runBin('vite', []);
   await waitForServer('http://localhost:5173');
 

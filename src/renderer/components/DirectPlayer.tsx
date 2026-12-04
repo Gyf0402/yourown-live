@@ -885,7 +885,7 @@ export function DirectPlayer({
             cors: true,
           },
           {
-            enableWorker: false,
+            enableWorker: typeof Worker !== 'undefined',
             enableStashBuffer: true,
             stashInitialSize: 128 * 1024,
             // Critical for continuous live FLV: prevent mpegts.js LoadingController from pausing/aborting HTTP stream

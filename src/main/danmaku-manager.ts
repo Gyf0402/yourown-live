@@ -14,6 +14,7 @@ import type {
   SendDanmakuResult,
 } from '../shared/types';
 import { recordDiagnostic } from './diagnostics';
+import { getNativeCore } from './native-core';
 import { resolveDouyuRealRid } from './stream-extractor';
 
 const DESKTOP_UA =
@@ -817,7 +818,9 @@ export class DanmakuManager {
     const rid = resolved.rid || entry.roomId;
     if (entry.stopped) return;
 
+    const native = getNativeCore();
     const pack = (str: string) => {
+      if (native) return native.encodeDouyuStt(str);
       const body = Buffer.from(`${str}\0`, 'utf-8');
       const head = Buffer.alloc(12);
       head.writeUInt32LE(body.length + 8, 0);
@@ -833,7 +836,11 @@ export class DanmakuManager {
       if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
       entry.retries = 0;
       this.notifyStatus(entry.slotIndex, 'connected', 'douyu');
-      recordDiagnostic('info', 'danmaku', `[槽位${entry.slotIndex + 1} douyu#${rid}] 弹幕已连接`);
+      recordDiagnostic(
+        'info',
+        'danmaku',
+        `[槽位${entry.slotIndex + 1} douyu#${rid}] 弹幕已连接${native ? ' · Rust Core' : ''}`
+      );
       this.safeSendWs(ws, pack(`type@=loginreq/roomid@=${rid}/`));
       this.safeSendWs(ws, pack(`type@=joingroup/rid@=${rid}/gid@=-9999/`));
       if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer);
@@ -852,6 +859,14 @@ export class DanmakuManager {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      if (native) {
+        const items = native.decodeDouyuFrame(buf);
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          this.enqueue(entry.slotIndex, 'douyu', it.user, it.text, it.color);
+        }
+        return;
+      }
       let off = 0;
       while (off + 12 <= buf.length) {
         const len = buf.readUInt32LE(off);
@@ -969,7 +984,15 @@ export class DanmakuManager {
     if (Number.isFinite(realRid) && realRid > 0) {
       this.biliRealRidCache.set(entry.roomId, realRid);
     }
-    const qs = wbiSignQuery({ id: realRid, type: 0 }, wbi.imgKey, wbi.subKey);
+    const native = getNativeCore();
+    const qs = native
+      ? native.signBilibiliWbi(
+          { id: String(realRid), type: '0' },
+          wbi.imgKey,
+          wbi.subKey,
+          Math.floor(Date.now() / 1000)
+        )
+      : wbiSignQuery({ id: realRid, type: 0 }, wbi.imgKey, wbi.subKey);
     const dmInfo = (await biliFetchJson(
       `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${qs}`,
       {
@@ -990,6 +1013,7 @@ export class DanmakuManager {
     const token = dmInfo?.data?.token || '';
 
     const pack = (op: number, body: Buffer) => {
+      if (native) return native.encodeBilibiliPacket(op, body);
       const head = Buffer.alloc(16);
       head.writeUInt32BE(16 + body.length, 0);
       head.writeUInt16BE(16, 4);
@@ -1085,7 +1109,7 @@ export class DanmakuManager {
       recordDiagnostic(
         'info',
         'danmaku',
-        `[槽位${entry.slotIndex + 1} bilibili#${realRid}] 弹幕已连接（${authUid ? `UID ${authUid}` : '游客模式'}）`
+        `[槽位${entry.slotIndex + 1} bilibili#${realRid}] 弹幕已连接（${authUid ? `UID ${authUid}` : '游客模式'}${native ? ' · Rust Core' : ''}）`
       );
       const auth = Buffer.from(
         JSON.stringify({
@@ -1108,7 +1132,16 @@ export class DanmakuManager {
 
     ws.on('message', (data) => {
       if (!isEntryActive() || this.rendererHidden) return;
-      void unpack(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+      const rawBuf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      if (native) {
+        const items = native.decodeBilibiliPacket(rawBuf);
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          this.enqueue(entry.slotIndex, 'bilibili', it.user, it.text, it.color);
+        }
+        return;
+      }
+      void unpack(rawBuf);
     });
     ws.on('close', () => this.scheduleReconnect(entry));
     ws.on('error', () => {});
@@ -1138,6 +1171,7 @@ export class DanmakuManager {
       throw new Error('未获取到虎牙主播 UID');
     }
 
+    const native = getNativeCore();
     const ws = new WebSocket('wss://cdnws.api.huya.com/');
     entry.ws = ws;
 
@@ -1145,7 +1179,20 @@ export class DanmakuManager {
       if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
       entry.retries = 0;
       this.notifyStatus(entry.slotIndex, 'connected', 'huya');
-      recordDiagnostic('info', 'danmaku', `[槽位${entry.slotIndex + 1} huya#${numericRid}] 弹幕已连接`);
+      recordDiagnostic(
+        'info',
+        'danmaku',
+        `[槽位${entry.slotIndex + 1} huya#${numericRid}] 弹幕已连接${native ? ' · Rust Core' : ''}`
+      );
+      if (native) {
+        this.safeSendWs(ws, native.encodeHuyaJoin(String(ayyuid)));
+        const hbPayload = native.encodeHuyaHb();
+        if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = setInterval(() => {
+          this.safeSendWs(ws, hbPayload);
+        }, 55000);
+        return;
+      }
       const groupReq = Buffer.concat([
         tarsWriteList(0, [tarsWriteString(0, `live:${ayyuid}`), tarsWriteString(0, `chat:${ayyuid}`)]),
         tarsWriteString(1, ''),
@@ -1167,6 +1214,14 @@ export class DanmakuManager {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      if (native) {
+        const items = native.decodeHuyaFrame(buf);
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          this.enqueue(entry.slotIndex, 'huya', it.user, it.text, it.color);
+        }
+        return;
+      }
       void (async () => {
         try {
           const cf = tarsReadFields(buf);
@@ -1275,6 +1330,7 @@ export class DanmakuManager {
       `&user_unique_id=${userUniqueId}&im_path=/webcast/im/fetch/&identity=audience&need_persist_msg_count=4` +
       `&insert_task_id=&live_reason=&room_id=${realRoomId}&heartbeatDuration=0&signature=${encodeURIComponent(signature)}`;
 
+    const native = getNativeCore();
     const ws = new WebSocket(wssUrl, {
       headers: {
         'User-Agent': DESKTOP_UA,
@@ -1288,8 +1344,12 @@ export class DanmakuManager {
       if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
       entry.retries = 0;
       this.notifyStatus(entry.slotIndex, 'connected', 'douyin');
-      recordDiagnostic('info', 'danmaku', `[槽位${entry.slotIndex + 1} douyin#${entry.roomId}] 弹幕已连接`);
-      const hbFrame = encodeProtoBytes(7, Buffer.from('hb'));
+      recordDiagnostic(
+        'info',
+        'danmaku',
+        `[槽位${entry.slotIndex + 1} douyin#${entry.roomId}] 弹幕已连接${native ? ' · Rust Core' : ''}`
+      );
+      const hbFrame = native ? native.encodeDouyinHb() : encodeProtoBytes(7, Buffer.from('hb'));
       if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer);
       entry.heartbeatTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -1307,6 +1367,19 @@ export class DanmakuManager {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      if (native) {
+        const res = native.decodeDouyinFrame(buf, !this.rendererHidden);
+        if (res.ackFrame && ws.readyState === WebSocket.OPEN) {
+          this.safeSendWs(ws, res.ackFrame);
+        }
+        if (!this.rendererHidden) {
+          for (let i = 0; i < res.messages.length; i++) {
+            const it = res.messages[i];
+            this.enqueue(entry.slotIndex, 'douyin', it.user, it.text, it.color);
+          }
+        }
+        return;
+      }
       void (async () => {
         try {
           const frameFields = parseProtoFields(buf);

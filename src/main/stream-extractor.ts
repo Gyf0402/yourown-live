@@ -15,6 +15,7 @@ import {
   DOUYIN_WEB_UA,
   signDouyinAbogus,
 } from './douyin-abogus';
+import { getNativeCore } from './native-core';
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0';
@@ -256,6 +257,17 @@ function buildHuyaAntiCode(
   rawAntiCode: string,
   ratioBitrate?: string
 ): string {
+  const native = getNativeCore();
+  if (native) {
+    return native.buildHuyaAnticode(
+      streamName,
+      rawAntiCode,
+      Date.now(),
+      Math.floor(Math.random() * 99999999),
+      ratioBitrate ?? null,
+      '264'
+    );
+  }
   const params = new URLSearchParams(rawAntiCode.replace(/&amp;/g, '&'));
   const fmRaw = params.get('fm');
   const wsTime = Math.floor(Date.now() / 1000 + 21600).toString(16);
@@ -721,6 +733,14 @@ function buildBilibiliWbiQuery(
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
       .join('&');
   }
+  const native = getNativeCore();
+  if (native) {
+    const strParams: Record<string, string> = {};
+    for (const [k, v] of Object.entries(params)) {
+      strParams[k] = String(v);
+    }
+    return native.signBilibiliWbi(strParams, wbi.imgKey, wbi.subKey, Math.floor(Date.now() / 1000));
+  }
   const raw = wbi.imgKey + wbi.subKey;
   const mixinKey = BILI_WBI_MIXIN.map((i) => raw[i] || '')
     .join('')
@@ -874,7 +894,11 @@ async function extractBilibili(
     };
   };
 
-  const supportsHevc = req.supportsHevc !== false;
+  const supportsHevc =
+    req.supportedCodecs?.hevcFlv !== undefined
+      ? Boolean(req.supportedCodecs.hevcFlv)
+      : req.supportsHevc !== false;
+  const supportsAv1 = Boolean(req.supportedCodecs?.av1Flv);
   const fetchBiliPlayInfo = async (qnVal: string): Promise<BiliPlayInfoData | undefined> => {
     const playQuery = buildBilibiliWbiQuery(
       {
@@ -885,7 +909,7 @@ async function extractBilibili(
         platform: 'web',
         protocol: '0,1',
         format: '0,1,2',
-        codec: supportsHevc ? '0,1,2' : '0',
+        codec: supportsHevc || supportsAv1 ? '0,1,2' : '0',
         dolby: 5,
         panorama: 1,
         ptype: 8,
@@ -959,25 +983,22 @@ async function extractBilibili(
         }
       }
     }
-    const usableFlvEntries =
-      !supportsHevc && flvEntries.some((e) => e.codecName === 'avc')
-        ? flvEntries.filter((e) => e.codecName === 'avc')
-        : flvEntries;
-    const usableHlsEntries =
-      !supportsHevc && hlsEntries.some((e) => e.codecName === 'avc')
-        ? hlsEntries.filter((e) => e.codecName === 'avc')
-        : hlsEntries;
+    // Pre-filter playable entries per MSE codec capability (AVC always, HEVC/AV1 when MSE supports it)
+    const canPlayCodec = (codecName: string) =>
+      codecName === 'avc' ||
+      (codecName === 'hevc' && supportsHevc) ||
+      (codecName === 'av1' && supportsAv1);
+    const usableFlvEntries = flvEntries.some((e) => canPlayCodec(e.codecName))
+      ? flvEntries.filter((e) => canPlayCodec(e.codecName))
+      : flvEntries;
+    const usableHlsEntries = hlsEntries.some((e) => canPlayCodec(e.codecName))
+      ? hlsEntries.filter((e) => canPlayCodec(e.codecName))
+      : hlsEntries;
     const flvCodec = sortBestEntry(usableFlvEntries, false)[0];
     const hlsCodec = sortBestEntry(usableHlsEntries, true)[0];
     const flvExactMatch = Boolean(hasExplicitReqQn && flvCodec && flvCodec.currentQn === requestedQnNum);
     const hlsExactMatch = Boolean(hasExplicitReqQn && hlsCodec && hlsCodec.currentQn === requestedQnNum);
-    // mpegts.js v1.7.3+ natively transmuxes both AVC and HEVC (CodecID=12 / Enhanced RTMP hvc1) FLV to fMP4;
-    // only fall back to HLS-fMP4 when FLV is AV1 or when this machine lacks MSE HEVC support.
-    const flvUnsupportedCodec = Boolean(
-      flvCodec &&
-        flvCodec.codecName !== 'avc' &&
-        !(supportsHevc && flvCodec.codecName === 'hevc')
-    );
+    const flvUnsupportedCodec = Boolean(flvCodec && !canPlayCodec(flvCodec.codecName));
     const useHlsAsPrimary = Boolean(
       hlsCodec &&
         (!flvCodec ||
@@ -1487,7 +1508,7 @@ function buildDouyinEnterUrl(webRid: string): string {
 
 async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResult> {
   const referer = `https://live.douyin.com/${req.roomId}`;
-  const supportsHevc = req.supportsHevc === true;
+  const supportsHevc = Boolean(req.supportedCodecs?.hevcFlv ?? req.supportsHevc);
 
   type DouyinEnterResponse = {
     status_code?: number;

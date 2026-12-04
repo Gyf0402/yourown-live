@@ -139,7 +139,33 @@ export interface CodecProbeResult {
   av1: boolean;
   mseH264: boolean;
   mseHevc: boolean;
+  mseAv1: boolean;
+  workerMse: boolean;
   userAgent: string;
+}
+
+export interface ClientCodecCapabilities {
+  hevcFlv?: boolean;
+  av1Flv?: boolean;
+}
+
+export interface RustCoreStatus {
+  active: boolean;
+  name: string;
+  version?: string;
+  arch?: string;
+  capabilities: string[];
+  addonFile?: string;
+}
+
+export interface CoreBenchmarkComparison {
+  rustActive: boolean;
+  iterations: number;
+  totalPackets: number;
+  decodedMessages: number;
+  rustMs: number | null;
+  jsMs: number;
+  speedup: number | null;
 }
 
 export interface PlatformAuthInfo {
@@ -167,6 +193,7 @@ export interface DirectStreamRequest {
   lineId?: string;
   autoHighestQuality?: boolean;
   supportsHevc?: boolean;
+  supportedCodecs?: ClientCodecCapabilities;
 }
 
 export interface DirectStreamResult {
@@ -297,7 +324,14 @@ export interface LiveHubAPI {
   copyScreenshot: (dataUrl: string) => Promise<boolean>;
   getDiagnostics: () => Promise<DiagnosticLogEntry[]>;
   clearDiagnostics: () => Promise<void>;
-  getAppInfo: () => Promise<{ version: string; electron: string; chrome: string; userDataPath: string }>;
+  getAppInfo: () => Promise<{
+    version: string;
+    electron: string;
+    chrome: string;
+    userDataPath: string;
+    rustCore: RustCoreStatus;
+  }>;
+  runCoreBenchmark: (iterations?: number) => Promise<CoreBenchmarkComparison>;
   checkForUpdates: () => Promise<AppUpdateCheckResult>;
   downloadUpdate: (
     url: string,

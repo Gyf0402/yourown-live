@@ -6,6 +6,7 @@ dist/
 dist-electron/
 release/
 out/
+crates/livehub-core/target/
 
 # Environment & local secrets
 .env

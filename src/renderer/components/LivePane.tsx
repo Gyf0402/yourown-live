@@ -51,7 +51,7 @@ import type {
   WebviewPurifyConfig,
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
-import { supportsMseHevc } from '../codec-probe';
+import { getClientFlvCodecCapabilities, supportsMseHevc } from '../codec-probe';
 import { DirectPlayer } from './DirectPlayer';
 
 // Singleton O(1) danmaku status dispatcher (1 IPC listener total across all 4 panes)
@@ -786,6 +786,7 @@ export const LivePane = memo(function LivePane({
           lineId: effectiveLineId,
           autoHighestQuality,
           supportsHevc: supportsMseHevc(),
+          supportedCodecs: getClientFlvCodecCapabilities(),
         })
         .then((res) => {
           if (cancelled) return;
