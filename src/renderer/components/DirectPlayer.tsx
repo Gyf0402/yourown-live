@@ -30,6 +30,106 @@ import type {
 import { DanmakuOverlay } from './DanmakuOverlay';
 import { DanmakuSettingsPopover } from './DanmakuSettingsPopover';
 
+interface VideoLoudnessNodes {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  analyser: AnalyserNode;
+  agcGain: GainNode;
+  compressor: DynamicsCompressorNode;
+  sampleBuf: Float32Array<ArrayBuffer>;
+  currentGain: number;
+  active: boolean;
+}
+
+let sharedLoudnessCtx: AudioContext | null = null;
+const videoLoudnessMap = new WeakMap<HTMLVideoElement, VideoLoudnessNodes>();
+
+function getOrAttachLoudnessNodes(video: HTMLVideoElement): VideoLoudnessNodes | null {
+  const existing = videoLoudnessMap.get(video);
+  if (existing) return existing;
+  try {
+    const Ctor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    if (!sharedLoudnessCtx || sharedLoudnessCtx.state === 'closed') {
+      sharedLoudnessCtx = new Ctor();
+    }
+    const ctx = sharedLoudnessCtx;
+    // CRITICAL: createMediaElementSource can only be called ONCE per <video> element lifetime
+    const source = ctx.createMediaElementSource(video);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    const agcGain = ctx.createGain();
+    agcGain.gain.value = 1;
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -10;
+    compressor.knee.value = 12;
+    compressor.ratio.value = 4;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.2;
+
+    source.connect(ctx.destination);
+    const nodes: VideoLoudnessNodes = {
+      ctx,
+      source,
+      analyser,
+      agcGain,
+      compressor,
+      sampleBuf: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
+      currentGain: 1,
+      active: false,
+    };
+    videoLoudnessMap.set(video, nodes);
+    return nodes;
+  } catch {
+    return null;
+  }
+}
+
+function resetLoudnessGain(nodes: VideoLoudnessNodes): void {
+  nodes.currentGain = 1;
+  try {
+    nodes.agcGain.gain.cancelScheduledValues(nodes.ctx.currentTime);
+    nodes.agcGain.gain.setValueAtTime(1, nodes.ctx.currentTime);
+  } catch {
+    nodes.agcGain.gain.value = 1;
+  }
+}
+
+function disconnectLoudnessNodes(nodes: VideoLoudnessNodes): void {
+  try {
+    nodes.source.disconnect();
+    nodes.analyser.disconnect();
+    nodes.agcGain.disconnect();
+    nodes.compressor.disconnect();
+  } catch {
+    // Ignore disconnect errors
+  }
+  nodes.active = false;
+}
+
+function setLoudnessRouting(nodes: VideoLoudnessNodes, enable: boolean): void {
+  if (nodes.active === enable) {
+    if (enable) {
+      resetLoudnessGain(nodes);
+    }
+    return;
+  }
+  disconnectLoudnessNodes(nodes);
+  if (enable) {
+    resetLoudnessGain(nodes);
+    nodes.source.connect(nodes.analyser);
+    nodes.source.connect(nodes.agcGain);
+    nodes.agcGain.connect(nodes.compressor);
+    nodes.compressor.connect(nodes.ctx.destination);
+    nodes.active = true;
+  } else {
+    nodes.source.connect(nodes.ctx.destination);
+    nodes.active = false;
+  }
+}
+
 interface DirectPlayerProps {
   slotIndex: number;
   platform?: PlatformId;
@@ -40,6 +140,7 @@ interface DirectPlayerProps {
   hlsUrl?: string;
   muted: boolean;
   volume?: number;
+  volumeNormalize?: boolean;
   fitMode?: VideoFitMode;
   isObscured?: boolean;
   isPriorityPane?: boolean;
@@ -85,6 +186,7 @@ export function DirectPlayer({
   hlsUrl,
   muted,
   volume: controlledVolume = 1,
+  volumeNormalize = false,
   fitMode = 'contain',
   isObscured = false,
   isPriorityPane = true,
@@ -326,6 +428,12 @@ export function DirectPlayer({
         window.clearTimeout(cooldownTimerRef.current);
       }
       flushPendingVolumeCommit();
+      if (videoRef.current) {
+        const nodes = videoLoudnessMap.get(videoRef.current);
+        if (nodes) {
+          disconnectLoudnessNodes(nodes);
+        }
+      }
     };
   }, [flushPendingVolumeCommit]);
 
@@ -480,8 +588,62 @@ export function DirectPlayer({
     if (video) {
       video.muted = muted;
       video.volume = volume;
+      if (!muted && sharedLoudnessCtx && sharedLoudnessCtx.state === 'suspended') {
+        void sharedLoudnessCtx.resume().catch(() => {});
+      }
     }
   }, [muted, volume]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (!volumeNormalize) {
+      const existing = videoLoudnessMap.get(video);
+      if (existing) {
+        setLoudnessRouting(existing, false);
+      }
+      return;
+    }
+    const nodes = getOrAttachLoudnessNodes(video);
+    if (!nodes) return;
+    setLoudnessRouting(nodes, true);
+    if (!mutedRef.current && nodes.ctx.state === 'suspended') {
+      void nodes.ctx.resume().catch(() => {});
+    }
+
+    // Smooth loudness leveling (target ~ -18 dBFS, silence gate ~ -48 dBFS, compensated for user volume slider)
+    const TARGET_RMS = 0.126;
+    const SILENCE_GATE_RMS = 0.004;
+    const timer = window.setInterval(() => {
+      if (video.paused || video.muted || video.readyState < 2) return;
+      if (nodes.ctx.state === 'suspended') {
+        void nodes.ctx.resume().catch(() => {});
+        return;
+      }
+      const vVol = video.volume;
+      if (vVol < 0.05) return;
+      nodes.analyser.getFloatTimeDomainData(nodes.sampleBuf);
+      let sumSq = 0;
+      const buf = nodes.sampleBuf;
+      for (let i = 0; i < buf.length; i++) {
+        const s = buf[i];
+        sumSq += s * s;
+      }
+      const measuredRms = Math.sqrt(sumSq / buf.length);
+      const intrinsicRms = measuredRms / vVol;
+      if (!Number.isFinite(intrinsicRms) || intrinsicRms < SILENCE_GATE_RMS) return;
+
+      const desiredGain = Math.max(0.28, Math.min(2.6, TARGET_RMS / intrinsicRms));
+      // Fast attack (0.16s) when taming sudden loud peaks, gentle release (1.6s) when lifting quiet talkers
+      const alpha = desiredGain < nodes.currentGain ? 0.45 : 0.14;
+      nodes.currentGain += (desiredGain - nodes.currentGain) * alpha;
+      nodes.agcGain.gain.setTargetAtTime(nodes.currentGain, nodes.ctx.currentTime, 0.18);
+    }, 260);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [volumeNormalize, streamKey]);
 
   useEffect(() => {
     if (onToggleFullscreen) return;
@@ -660,6 +822,9 @@ export function DirectPlayer({
         setVideoReady(true);
         video.muted = mutedRef.current;
         video.volume = volumeRef.current;
+        if (!mutedRef.current && sharedLoudnessCtx && sharedLoudnessCtx.state === 'suspended') {
+          void sharedLoudnessCtx.resume().catch(() => {});
+        }
         onPlayingRef.current?.();
       }
     };
@@ -1082,6 +1247,7 @@ export function DirectPlayer({
       <video
         ref={videoRef}
         className={`direct-video ${videoReady ? 'is-ready' : ''} ${fitMode === 'cover' ? 'fit-cover' : ''}`}
+        crossOrigin="anonymous"
         autoPlay
         playsInline
         muted={muted}

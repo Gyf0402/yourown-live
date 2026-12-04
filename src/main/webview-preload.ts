@@ -470,7 +470,11 @@ function findQualityTrigger(scopes: ParentNode[]): HTMLElement | null {
     const hit = candidates.find((el) => {
       if (el.children.length > 3) return false;
       const t = cleanText(el.textContent);
-      return t.length > 0 && t.length <= 16 && /^(原画|蓝光|超清|高清|流畅|清晰度|画质|自动)/.test(t);
+      return (
+        t.length > 0 &&
+        t.length <= 16 &&
+        /^(4K|2K|杜比|真彩|原画|蓝光|超清|高清|标清|流畅|清晰度|画质|自动|智能)/i.test(t)
+      );
     });
     if (hit) return hit;
   }

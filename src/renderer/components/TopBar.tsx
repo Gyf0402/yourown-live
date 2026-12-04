@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  AudioLines,
   ChevronDown,
   EyeOff,
   KeyRound,
@@ -40,6 +41,7 @@ interface TopBarProps {
   onToggleAlwaysOnTop: () => void;
   onToggleAutoQuality: () => void;
   onToggleHideGifts: () => void;
+  onToggleVolumeNormalize: () => void;
   onToggleDanmaku: () => void;
   onChangeDanmakuArea: (area: DanmakuArea) => void;
   onChangeDanmakuOpacity: (opacity: number) => void;
@@ -129,6 +131,7 @@ export function TopBar({
   onToggleAlwaysOnTop,
   onToggleAutoQuality,
   onToggleHideGifts,
+  onToggleVolumeNormalize,
   onToggleDanmaku,
   onChangeDanmakuArea,
   onChangeDanmakuOpacity,
@@ -307,6 +310,22 @@ export function TopBar({
                   <span>隐藏礼物动画、横幅与 PK</span>
                 </span>
                 <span className={`switch ${settings.hideGiftEffects ? 'on' : ''}`} />
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={Boolean(settings.volumeNormalize)}
+                className={`menu-switch-row ${settings.volumeNormalize ? 'on' : ''}`}
+                onClick={onToggleVolumeNormalize}
+              >
+                <span className="menu-switch-icon">
+                  <AudioLines size={15} />
+                </span>
+                <span className="menu-switch-text">
+                  <strong>跨房音量均衡</strong>
+                  <span>自动平衡不同主播声音大小</span>
+                </span>
+                <span className={`switch ${settings.volumeNormalize ? 'on' : ''}`} />
               </button>
             </div>
           )}

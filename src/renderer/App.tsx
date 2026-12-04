@@ -60,6 +60,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   soloSlotIndex: null,
   autoHighestQuality: true,
   hideGiftEffects: true,
+  volumeNormalize: false,
   danmakuEnabled: true,
   danmakuArea: 'half',
   danmakuOpacity: 0.85,
@@ -1236,6 +1237,12 @@ export function App() {
           setSettings((prev) => ({
             ...prev,
             hideGiftEffects: !prev.hideGiftEffects,
+          }))
+        }
+        onToggleVolumeNormalize={() =>
+          setSettings((prev) => ({
+            ...prev,
+            volumeNormalize: !prev.volumeNormalize,
           }))
         }
         onToggleDanmaku={() =>

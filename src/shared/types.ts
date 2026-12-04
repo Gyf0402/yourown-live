@@ -90,6 +90,7 @@ export interface AppSettings {
   soloSlotIndex: number | null;
   autoHighestQuality: boolean;
   hideGiftEffects: boolean;
+  volumeNormalize?: boolean;
   danmakuEnabled: boolean;
   danmakuArea?: DanmakuArea;
   danmakuOpacity?: number;
@@ -165,6 +166,7 @@ export interface DirectStreamRequest {
   qualityId?: string;
   lineId?: string;
   autoHighestQuality?: boolean;
+  supportsHevc?: boolean;
 }
 
 export interface DirectStreamResult {

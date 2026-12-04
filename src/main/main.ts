@@ -161,6 +161,7 @@ function createDefaultSettings(): AppSettings {
     soloSlotIndex: null,
     autoHighestQuality: true,
     hideGiftEffects: true,
+    volumeNormalize: false,
     danmakuEnabled: true,
     danmakuArea: 'half',
     danmakuOpacity: 0.85,

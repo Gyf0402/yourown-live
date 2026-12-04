@@ -51,6 +51,7 @@ import type {
   WebviewPurifyConfig,
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
+import { supportsMseHevc } from '../codec-probe';
 import { DirectPlayer } from './DirectPlayer';
 
 // Singleton O(1) danmaku status dispatcher (1 IPC listener total across all 4 panes)
@@ -136,6 +137,7 @@ const FREE_WEB_HD_SCRIPT = `(() => {
     };
 
     if (host.includes('douyin.com') && !host.startsWith('live.')) {
+      if (window.__livehubDouyinBoostUntil && Date.now() < window.__livehubDouyinBoostUntil) return;
       const activeVideo = Array.from(document.querySelectorAll('video'))
         .find((v) => !v.paused && v.readyState >= 2 && v.offsetParent !== null);
       const activeScope =
@@ -146,48 +148,77 @@ const FREE_WEB_HD_SCRIPT = `(() => {
         activeScope.querySelector('.xgplayer-clarity, .xgplayer-definition, [data-e2e="video-player-clarity"], .gear') ||
         document.querySelector('[data-e2e="feed-active-video"] .gear');
       if (!clarityRoot) return;
-      // Track per-video-src so swiping to a new Douyin feed video upgrades blurry "智能/540P/720P" again
-      // without fighting manual user overrides on the same video
-      const videoKey = activeVideo?.currentSrc || activeVideo?.src || location.pathname;
-      if (window.__livehubDouyinHdKey === videoKey) return;
+      // Build a quality-invariant video identity so switching 720P -> 1080P/4K (which swaps currentSrc
+      // and fires media-started-playing) never re-opens the clarity menu on the same video
+      const feedId =
+        activeScope.getAttribute?.('data-aweme-id') ||
+        activeScope.getAttribute?.('data-vid') ||
+        activeScope.querySelector?.('[data-aweme-id]')?.getAttribute?.('data-aweme-id') ||
+        '';
+      const descSnippet = (
+        activeScope.querySelector?.('[data-e2e="video-desc"], [class*="video-info"], [class*="title"]')?.textContent ||
+        ''
+      )
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .slice(0, 40);
+      const videoKey =
+        feedId ||
+        (descSnippet ? location.pathname + '|' + descSnippet : '') ||
+        activeVideo?.currentSrc ||
+        activeVideo?.src ||
+        location.pathname;
+      if (clarityRoot.__livehubCheckedKey === videoKey || window.__livehubDouyinHdKey === videoKey) return;
       const btnText = (clarityRoot.querySelector('.btn, .gear-btn, span')?.textContent || '').trim();
       const curScore = scoreLabel(btnText);
-      if (curScore >= 300) {
+      // Only early-exit at 500 (4K/2160p) so default 1080P (300) can still upgrade to 1080P60 (350) / 2K (400) / 4K (500)
+      if (curScore >= 500) {
+        clarityRoot.__livehubCheckedKey = videoKey;
         window.__livehubDouyinHdKey = videoKey;
         return;
       }
       const tryPick = () => {
-        const items = Array.from(clarityRoot.querySelectorAll('.item, li, [role="menuitem"], .virtual > div'));
+        const items = Array.from(clarityRoot.querySelectorAll('.item, li, [role="menuitem"], .virtual > div')).filter(
+          (el) => scoreLabel((el.textContent || '').replace(/\\s+/g, ' ').trim()) > 0
+        );
+        if (items.length === 0) return false;
         const bestEl = pickBestUnlocked(items, Math.max(curScore, 100));
+        // Always mark checked once real clarity items were inspected — even when 1080P is the video's max —
+        // so 1080P-max videos never repeatedly pop open the clarity menu!
+        clarityRoot.__livehubCheckedKey = videoKey;
+        window.__livehubDouyinHdKey = videoKey;
         if (bestEl) {
+          window.__livehubDouyinBoostUntil = Date.now() + 2200;
           bestEl.click();
-          window.__livehubDouyinHdKey = videoKey;
-          return true;
         }
-        return false;
+        return true;
       };
       if (!tryPick()) {
         clarityRoot.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
         clarityRoot.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
         setTimeout(() => {
-          tryPick();
+          if (!tryPick()) {
+            clarityRoot.__livehubCheckedKey = videoKey;
+            window.__livehubDouyinHdKey = videoKey;
+          }
           clarityRoot.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
         }, 160);
       }
     } else if (host.includes('bilibili.com') && location.pathname.startsWith('/video/')) {
-      const key = location.pathname;
+      const key = location.pathname + location.search;
       if (window.__livehubBiliHdPath === key) return;
       const curEl = document.querySelector('.bpx-player-ctrl-quality-result');
       const curScore = scoreLabel((curEl?.textContent || '').trim());
-      if (curScore >= 300) {
+      if (curScore >= 500) {
         window.__livehubBiliHdPath = key;
         return;
       }
       const items = Array.from(document.querySelectorAll('.bpx-player-ctrl-quality-menu-item'));
+      if (items.length === 0) return;
       const bestEl = pickBestUnlocked(items, Math.max(curScore, 100));
+      window.__livehubBiliHdPath = key;
       if (bestEl) {
         bestEl.click();
-        window.__livehubBiliHdPath = key;
       }
     }
   } catch {}
@@ -280,6 +311,7 @@ interface LivePaneProps {
   webviewPreloadPath: string;
   autoHighestQuality: boolean;
   hideGiftEffects: boolean;
+  volumeNormalize?: boolean;
   danmakuEnabled: boolean;
   danmakuArea: DanmakuArea;
   danmakuOpacity: number;
@@ -351,6 +383,7 @@ export const LivePane = memo(function LivePane({
   webviewPreloadPath,
   autoHighestQuality,
   hideGiftEffects,
+  volumeNormalize = false,
   danmakuEnabled,
   danmakuArea,
   danmakuOpacity,
@@ -752,6 +785,7 @@ export const LivePane = memo(function LivePane({
           qualityId: directQualityId,
           lineId: effectiveLineId,
           autoHighestQuality,
+          supportsHevc: supportsMseHevc(),
         })
         .then((res) => {
           if (cancelled) return;
@@ -2113,6 +2147,7 @@ export const LivePane = memo(function LivePane({
               hlsUrl={directStream.hlsUrl}
               muted={effectiveMuted}
               volume={paneVolume}
+              volumeNormalize={volumeNormalize}
               fitMode={paneFitMode}
               isObscured={isObscured}
               isPriorityPane={isActive || isMaximized || isPlayerFullscreen || !canMaximize}

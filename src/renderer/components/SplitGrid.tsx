@@ -284,6 +284,7 @@ export function SplitGrid({
               webviewPreloadPath={webviewPreloadPath}
               autoHighestQuality={settings.autoHighestQuality}
               hideGiftEffects={settings.hideGiftEffects}
+              volumeNormalize={Boolean(settings.volumeNormalize)}
               danmakuEnabled={settings.danmakuEnabled}
               danmakuArea={settings.danmakuArea ?? 'half'}
               danmakuOpacity={settings.danmakuOpacity ?? 0.85}

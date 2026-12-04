@@ -10,6 +10,11 @@ import type {
   StreamOptionItem,
 } from '../shared/types';
 import { recordDiagnostic } from './diagnostics';
+import {
+  DOUYIN_WEB_BROWSER_VERSION,
+  DOUYIN_WEB_UA,
+  signDouyinAbogus,
+} from './douyin-abogus';
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0';
@@ -32,6 +37,11 @@ const DOUYIN_QUALITY_LABELS: Record<string, string> = {
   origin_60: '原画 60帧',
   origin: '原画',
   ORIGIN: '原画',
+  '4k_60': '4K 60帧',
+  '4k': '4K 超清',
+  '2k_60': '2K 60帧',
+  '2k': '2K 超清',
+  hdr: '真彩 HDR',
   uhd_60: '蓝光 60帧',
   uhd: '蓝光超清',
   FULL_HD1: '蓝光',
@@ -50,6 +60,11 @@ const DOUYIN_QUALITY_LABELS: Record<string, string> = {
 };
 
 const DOUYIN_QUALITY_ORDER = [
+  '4k_60',
+  '4k',
+  '2k_60',
+  '2k',
+  'hdr',
   'origin_60',
   'origin',
   'ORIGIN',
@@ -188,7 +203,7 @@ async function fetchFreshAnonymousDouyinTtwid(): Promise<string> {
   try {
     const resp = await fetch('https://live.douyin.com/', {
       method: 'HEAD',
-      headers: { 'User-Agent': DESKTOP_UA },
+      headers: { 'User-Agent': DOUYIN_WEB_UA },
       signal: controller.signal,
     });
     let setCookies = resp.headers.getSetCookie ? resp.headers.getSetCookie() : [];
@@ -198,7 +213,7 @@ async function fetchFreshAnonymousDouyinTtwid(): Promise<string> {
         .find((pair) => pair.startsWith('ttwid=')) || '';
     if (!ttwid) {
       const getResp = await fetch('https://live.douyin.com/', {
-        headers: { 'User-Agent': DESKTOP_UA },
+        headers: { 'User-Agent': DOUYIN_WEB_UA },
         signal: controller.signal,
       });
       setCookies = getResp.headers.getSetCookie ? getResp.headers.getSetCookie() : [];
@@ -859,6 +874,7 @@ async function extractBilibili(
     };
   };
 
+  const supportsHevc = req.supportsHevc !== false;
   const fetchBiliPlayInfo = async (qnVal: string): Promise<BiliPlayInfoData | undefined> => {
     const playQuery = buildBilibiliWbiQuery(
       {
@@ -869,7 +885,7 @@ async function extractBilibili(
         platform: 'web',
         protocol: '0,1',
         format: '0,1,2',
-        codec: '0,1,2',
+        codec: supportsHevc ? '0,1,2' : '0',
         dolby: 5,
         panorama: 1,
         ptype: 8,
@@ -943,12 +959,25 @@ async function extractBilibili(
         }
       }
     }
-    const flvCodec = sortBestEntry(flvEntries, false)[0];
-    const hlsCodec = sortBestEntry(hlsEntries, true)[0];
+    const usableFlvEntries =
+      !supportsHevc && flvEntries.some((e) => e.codecName === 'avc')
+        ? flvEntries.filter((e) => e.codecName === 'avc')
+        : flvEntries;
+    const usableHlsEntries =
+      !supportsHevc && hlsEntries.some((e) => e.codecName === 'avc')
+        ? hlsEntries.filter((e) => e.codecName === 'avc')
+        : hlsEntries;
+    const flvCodec = sortBestEntry(usableFlvEntries, false)[0];
+    const hlsCodec = sortBestEntry(usableHlsEntries, true)[0];
     const flvExactMatch = Boolean(hasExplicitReqQn && flvCodec && flvCodec.currentQn === requestedQnNum);
     const hlsExactMatch = Boolean(hasExplicitReqQn && hlsCodec && hlsCodec.currentQn === requestedQnNum);
-    // mpegts.js cannot decode non-AVC FLV (HEVC/AV1), so prefer HLS-fMP4 whenever FLV is non-AVC
-    const flvUnsupportedCodec = Boolean(flvCodec && flvCodec.codecName !== 'avc');
+    // mpegts.js v1.7.3+ natively transmuxes both AVC and HEVC (CodecID=12 / Enhanced RTMP hvc1) FLV to fMP4;
+    // only fall back to HLS-fMP4 when FLV is AV1 or when this machine lacks MSE HEVC support.
+    const flvUnsupportedCodec = Boolean(
+      flvCodec &&
+        flvCodec.codecName !== 'avc' &&
+        !(supportsHevc && flvCodec.codecName === 'hevc')
+    );
     const useHlsAsPrimary = Boolean(
       hlsCodec &&
         (!flvCodec ||
@@ -1445,13 +1474,20 @@ async function extractDouyu(
   };
 }
 
-async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResult> {
-  const referer = `https://live.douyin.com/${req.roomId}`;
-  const apiUrl =
-    'https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1' +
+function buildDouyinEnterUrl(webRid: string): string {
+  const query =
+    'aid=6383&app_name=douyin_web&live_id=1' +
     '&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true' +
     '&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32' +
-    `&browser_name=Edge&browser_version=136.0.0.0&web_rid=${encodeURIComponent(req.roomId)}`;
+    `&browser_name=Chrome&browser_version=${DOUYIN_WEB_BROWSER_VERSION}` +
+    `&web_rid=${encodeURIComponent(webRid)}`;
+  const aBogus = signDouyinAbogus(query, '', DOUYIN_WEB_UA);
+  return `https://live.douyin.com/webcast/room/web/enter/?${query}&a_bogus=${encodeURIComponent(aBogus)}`;
+}
+
+async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResult> {
+  const referer = `https://live.douyin.com/${req.roomId}`;
+  const supportsHevc = req.supportsHevc === true;
 
   type DouyinEnterResponse = {
     status_code?: number;
@@ -1490,9 +1526,9 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
 
   const fetchEnterJson = async (forceRefresh: boolean): Promise<DouyinEnterResponse | null> => {
     const cookieHeader = await getDouyinCookieHeader(forceRefresh);
-    const resp = await fetchWithTimeout(apiUrl, {
+    const resp = await fetchWithTimeout(buildDouyinEnterUrl(req.roomId), {
       headers: {
-        'User-Agent': DESKTOP_UA,
+        'User-Agent': DOUYIN_WEB_UA,
         Referer: referer,
         Cookie: cookieHeader,
       },
@@ -1555,7 +1591,8 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   type DouyinNode = { flv?: string; hls?: string; sdk_params?: string };
   const flvMainMap = new Map<string, string>();
   const flvBackupMap = new Map<string, string>();
-  const hlsMap = new Map<string, string>();
+  const hlsMainMap = new Map<string, string>();
+  const hlsBackupMap = new Map<string, string>();
   const bitrateMap = new Map<string, number>();
   const levelMap = new Map<string, number>();
   const labelMap = new Map<string, string>();
@@ -1600,26 +1637,48 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
         // Skip hidden ultra-low 360p 'md' tier when Douyin's own options.qualities excludes it
         if (key === 'md' && optionEnabledKeys.size > 0 && !optionEnabledKeys.has('md')) continue;
 
+        const hasMain = Boolean(val?.main?.flv || val?.main?.hls);
+        const hasBak = Boolean(val?.backup?.flv || val?.backup?.hls);
         const mainSp = parseSdkParams(val?.main?.sdk_params);
         const bakSp = parseSdkParams(val?.backup?.sdk_params);
-        const mainHevc = isHevcCodec(mainSp.VCodec);
-        const bakHevc = isHevcCodec(bakSp.VCodec);
+        const mainHevc = hasMain && isHevcCodec(mainSp.VCodec);
+        const bakHevc = hasBak && isHevcCodec(bakSp.VCodec);
 
         let primaryFlv = toHttps(val?.main?.flv);
         let secondaryFlv = toHttps(val?.backup?.flv);
-        // mpegts.js requires H.264 for FLV: if main is HEVC and backup is H.264, swap them!
-        if (mainHevc && !bakHevc && secondaryFlv) {
-          const tmp = primaryFlv;
-          primaryFlv = secondaryFlv;
-          secondaryFlv = tmp;
-        } else if (mainHevc && (!secondaryFlv || bakHevc)) {
+        let primaryHls = toHttps(val?.main?.hls);
+        let secondaryHls = toHttps(val?.backup?.hls);
+        const allPresentAreHevc =
+          (hasMain || hasBak) && (!hasMain || mainHevc) && (!hasBak || bakHevc);
+        if (allPresentAreHevc) {
           h265OnlySet.add(key);
+        } else if (!supportsHevc) {
+          // Machine lacks MSE HEVC support and this tier mixes H.264 + HEVC across main/backup:
+          // drop the unplayable HEVC side so neither primary nor backup line black-screens.
+          if (mainHevc && !bakHevc) {
+            primaryFlv = secondaryFlv;
+            secondaryFlv = undefined;
+            primaryHls = secondaryHls;
+            secondaryHls = undefined;
+          } else if (!mainHevc && bakHevc) {
+            secondaryFlv = undefined;
+            secondaryHls = undefined;
+          }
+        }
+
+        if (!primaryFlv && secondaryFlv) {
+          primaryFlv = secondaryFlv;
+          secondaryFlv = undefined;
+        }
+        if (!primaryHls && secondaryHls) {
+          primaryHls = secondaryHls;
+          secondaryHls = undefined;
         }
 
         if (primaryFlv) flvMainMap.set(key, primaryFlv);
         if (secondaryFlv && secondaryFlv !== primaryFlv) flvBackupMap.set(key, secondaryFlv);
-        const hlsCandidate = toHttps(val?.main?.hls || val?.backup?.hls);
-        if (hlsCandidate) hlsMap.set(key, hlsCandidate);
+        if (primaryHls) hlsMainMap.set(key, primaryHls);
+        if (secondaryHls && secondaryHls !== primaryHls) hlsBackupMap.set(key, secondaryHls);
 
         if (
           !bitrateMap.has(key) &&
@@ -1634,16 +1693,16 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     }
   }
 
-  if (flvMainMap.size === 0 && hlsMap.size === 0) {
+  if (flvMainMap.size === 0 && hlsMainMap.size === 0) {
     for (const [k, v] of Object.entries(room.stream_url?.flv_pull_url || {})) {
       if (v) flvMainMap.set(k, toHttps(v) || v);
     }
     for (const [k, v] of Object.entries(room.stream_url?.hls_pull_url_map || {})) {
-      if (v) hlsMap.set(k, toHttps(v) || v);
+      if (v) hlsMainMap.set(k, toHttps(v) || v);
     }
   }
 
-  const allKeys = Array.from(new Set([...flvMainMap.keys(), ...hlsMap.keys()])).sort((a, b) => {
+  const rawAllKeys = Array.from(new Set([...flvMainMap.keys(), ...hlsMainMap.keys()])).sort((a, b) => {
     // 1. Prefer Douyin's official options.qualities level descending (handles new 2K/4K/60fps keys automatically!)
     const la = levelMap.get(a);
     const lb = levelMap.get(b);
@@ -1660,6 +1719,10 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     if (ra !== rb) return ra - rb;
     return bb - ba;
   });
+
+  // On machines without MSE HEVC decode support, drop pure-HEVC tiers if playable H.264 tiers exist
+  const h264PlayableKeys = !supportsHevc ? rawAllKeys.filter((k) => !h265OnlySet.has(k)) : rawAllKeys;
+  const allKeys = h264PlayableKeys.length > 0 ? h264PlayableKeys : rawAllKeys;
 
   if (allKeys.length === 0) {
     return {
@@ -1685,9 +1748,13 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
 
   const rawFlvMain = flvMainMap.get(selectedKey);
   const rawFlvBackup = flvBackupMap.get(selectedKey);
-  const rawHls = hlsMap.get(selectedKey);
-  const forceHlsForHevc = h265OnlySet.has(selectedKey) && Boolean(rawHls);
-  const preferHls = req.lineId === 'hls' || forceHlsForHevc;
+  const rawHlsMain = hlsMainMap.get(selectedKey);
+  const rawHlsBackup = hlsBackupMap.get(selectedKey);
+  // Unlock low-latency HEVC FLV via mpegts.js 1.8+ whenever MSE HEVC is supported;
+  // only force HLS if this machine lacks MSE HEVC and the room only offers HEVC.
+  const forceHlsForHevc = !supportsHevc && h265OnlySet.has(selectedKey) && Boolean(rawHlsMain || rawHlsBackup);
+  const preferBackupHls = req.lineId === 'hls-backup' && Boolean(rawHlsBackup);
+  const preferHls = req.lineId === 'hls' || preferBackupHls || forceHlsForHevc;
   const preferBackupFlv = req.lineId === 'flv-backup' && Boolean(rawFlvBackup);
 
   const selectedFlv = preferHls
@@ -1695,6 +1762,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     : preferBackupFlv
       ? rawFlvBackup
       : rawFlvMain || rawFlvBackup;
+  const selectedHls = preferBackupHls ? rawHlsBackup : rawHlsMain || rawHlsBackup;
 
   const qualities: StreamOptionItem[] = allKeys.map((k) => ({
     id: k,
@@ -1709,11 +1777,18 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   if (rawFlvBackup && !forceHlsForHevc) {
     lines.push({ id: 'flv-backup', label: '极速 FLV 备线', active: !preferHls && preferBackupFlv });
   }
-  if (rawHls) {
+  if (rawHlsMain) {
     lines.push({
       id: 'hls',
-      label: forceHlsForHevc ? 'HEVC HLS' : '稳定 HLS',
-      active: preferHls || !selectedFlv,
+      label: rawHlsBackup ? '稳定 HLS 主线' : forceHlsForHevc ? 'HEVC HLS' : '稳定 HLS',
+      active: (preferHls || !selectedFlv) && !preferBackupHls,
+    });
+  }
+  if (rawHlsBackup) {
+    lines.push({
+      id: 'hls-backup',
+      label: '稳定 HLS 备线',
+      active: preferBackupHls || (!selectedFlv && !rawHlsMain),
     });
   }
 
@@ -1726,7 +1801,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     anchorName,
     category,
     flvUrl: selectedFlv,
-    hlsUrl: rawHls,
+    hlsUrl: selectedHls,
     referer: 'https://live.douyin.com/',
     qualities,
     lines,
@@ -1900,19 +1975,14 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
         if (!item.roomId || item.roomId === 'home' || !/^\d+$/.test(item.roomId)) {
           return { status: 'unknown', checkedAt };
         }
-        const enterUrl =
-          `https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1` +
-          `&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true` +
-          `&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32` +
-          `&browser_name=Edge&browser_version=136.0.0.0&web_rid=${encodeURIComponent(item.roomId)}`;
 
         const queryEnter = async (forceRefreshCookie: boolean) => {
           const cookieHeader = await getDouyinCookieHeader(forceRefreshCookie);
           const resp = await fetchWithTimeout(
-            enterUrl,
+            buildDouyinEnterUrl(item.roomId),
             {
               headers: {
-                'User-Agent': DESKTOP_UA,
+                'User-Agent': DOUYIN_WEB_UA,
                 Referer: `https://live.douyin.com/${item.roomId}`,
                 Accept: 'application/json, text/plain, */*',
                 Cookie: cookieHeader,

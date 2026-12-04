@@ -20,6 +20,7 @@ import type {
   DiagnosticLogEntry,
   PlatformId,
 } from '../../shared/types';
+import { supportsMseHevc } from '../codec-probe';
 
 interface LoginModalProps {
   bossKeyShortcut: string;
@@ -51,10 +52,7 @@ function probeCodecs(): CodecProbeResult {
   const mseH264 =
     typeof MediaSource !== 'undefined' &&
     MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"');
-  const mseHevc =
-    typeof MediaSource !== 'undefined' &&
-    (MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
-      MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"'));
+  const mseHevc = supportsMseHevc();
   return { h264, hevc, av1, mseH264, mseHevc, userAgent: navigator.userAgent };
 }
 
@@ -179,11 +177,16 @@ export function LoginModal({
   };
 
   const handleCopyLogs = async () => {
-    const text = logs
+    const codecSummary = `MSE H.264:${codecInfo.mseH264 ? '支持' : '不支持'} | MSE HEVC:${codecInfo.mseHevc ? '支持' : '不支持'} | AV1:${codecInfo.av1 ? '支持' : '不支持'}`;
+    const header = appInfo
+      ? `[环境] YourOwn Live v${appInfo.version} | Electron ${appInfo.electron} | Chrome ${appInfo.chrome} | ${codecSummary}`
+      : `[环境] ${codecSummary}`;
+    const body = logs
       .map((l) => `[${formatTime(l.ts)}] [${l.level.toUpperCase()}] [${l.source}] ${l.message}`)
       .join('\n');
+    const text = body ? `${header}\n${body}` : `${header}\n（暂无诊断日志）`;
     try {
-      await navigator.clipboard.writeText(text || '（暂无诊断日志）');
+      await navigator.clipboard.writeText(text);
       setStatusMsg('诊断日志已复制到剪贴板');
     } catch {
       setStatusMsg('复制失败');
