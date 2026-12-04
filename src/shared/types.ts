@@ -165,6 +165,7 @@ export interface DirectStreamRequest {
   qualityId?: string;
   lineId?: string;
   autoHighestQuality?: boolean;
+  supportsHevc?: boolean;
 }
 
 export interface DirectStreamResult {
@@ -176,6 +177,7 @@ export interface DirectStreamResult {
   anchorName?: string;
   category?: string;
   flvUrl?: string;
+  flvFallbackUrl?: string;
   hlsUrl?: string;
   referer: string;
   qualities: StreamOptionItem[];

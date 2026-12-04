@@ -18,8 +18,8 @@ const mobileRates = [
   { iBitRate: 2000, sDisplayName: '超清' },
 ];
 const desktopRates = [
-  { iBitRate: 0, sDisplayName: '蓝光30M', iCodecType: 0 },
-  { iBitRate: 20000, sDisplayName: '蓝光20M', iCodecType: 0 },
+  { iBitRate: 0, sDisplayName: '蓝光30M', iCodecType: 0, iHEVCBitRate: 0 },
+  { iBitRate: 20000, sDisplayName: '蓝光20M', iCodecType: 0, iHEVCBitRate: -1 },
   ...mobileRates,
 ];
 function mobileResponse(rates = mobileRates, liveStatus = 'ON') {
@@ -78,6 +78,54 @@ test('manual 20M and CDN choices reach both FLV and HLS URLs', async (t) => {
     assert.equal(new URL(url).searchParams.get('ratio'), '20000');
     assert.equal(new URL(url).searchParams.get('codec'), '264');
   }
+});
+
+test('HEVC-capable clients keep the desktop imgplus stream and an H.264 fallback', async (t) => {
+  const { session } = mockSources(t);
+  const result = await resolveDirectStream({ ...request, supportsHevc: true }, session);
+  assert.equal(result.ok, true);
+  assert.equal(result.qualities.find(q => q.active).label, '蓝光30M');
+  assert.equal(new URL(result.flvUrl).pathname, '/live/test-stream-imgplus.flv');
+  assert.equal(new URL(result.flvUrl).searchParams.get('codec'), '265');
+  assert.equal(new URL(result.flvUrl).searchParams.has('ratio'), false);
+  assert.equal(new URL(result.flvFallbackUrl).pathname, '/live/test-stream.flv');
+  assert.equal(new URL(result.flvFallbackUrl).searchParams.get('codec'), '264');
+  assert.equal(new URL(result.hlsUrl).searchParams.get('codec'), '264');
+});
+
+test('HEVC quality mapping uses the advertised HEVC bitrate on the selected CDN', async (t) => {
+  const rates = [...desktopRates, { iBitRate: 6000, iHEVCBitRate: 4000, sDisplayName: '蓝光6M' }];
+  const { session } = mockSources(t, { desktop: desktopPage(rates, [cdn(), cdn('backup-imgplus', 'TX')]) });
+  const result = await resolveDirectStream({ ...request, supportsHevc: true, qualityId: '6000', lineId: 'TX' }, session);
+  assert.equal(result.qualities.find(q => q.active).id, '6000');
+  assert.equal(new URL(result.flvUrl).pathname, '/live/backup-imgplus.flv');
+  assert.equal(new URL(result.flvUrl).searchParams.get('ratio'), '4000');
+  assert.equal(new URL(result.flvFallbackUrl).searchParams.get('ratio'), '6000');
+});
+
+test('qualities without an HEVC variant stay on H.264 even on capable clients', async (t) => {
+  const { session } = mockSources(t);
+  for (const qualityId of ['20000', '8000']) {
+    const result = await resolveDirectStream({ ...request, supportsHevc: true, qualityId }, session);
+    assert.equal(new URL(result.flvUrl).searchParams.get('codec'), '264');
+    assert.equal(new URL(result.flvUrl).searchParams.get('ratio'), qualityId);
+    assert.equal(result.flvFallbackUrl, undefined);
+  }
+});
+
+test('clients without HEVC support retain full-bitrate H.264 origin', async (t) => {
+  const { session } = mockSources(t);
+  const result = await resolveDirectStream({ ...request, supportsHevc: false }, session);
+  assert.equal(new URL(result.flvUrl).pathname, '/live/test-stream.flv');
+  assert.equal(new URL(result.flvUrl).searchParams.get('codec'), '264');
+  assert.equal(result.flvFallbackUrl, undefined);
+});
+
+test('mobile fallback does not guess an HEVC variant', async (t) => {
+  const { session } = mockSources(t, { desktop: '' });
+  const result = await resolveDirectStream({ ...request, supportsHevc: true }, session);
+  assert.equal(new URL(result.flvUrl).searchParams.get('codec'), '264');
+  assert.equal(result.flvFallbackUrl, undefined);
 });
 
 test('H.264 playback does not advertise HEVC-only tiers or duplicate bitrate IDs', async (t) => {

@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
+import { HuyaHevcLoader } from '../player/huya-hevc-loader';
 import type {
   DanmakuArea,
   DanmakuMode,
@@ -37,6 +38,7 @@ interface DirectPlayerProps {
   isPlatformLoggedIn?: boolean;
   streamKey?: string;
   flvUrl?: string;
+  flvFallbackUrl?: string;
   hlsUrl?: string;
   muted: boolean;
   volume?: number;
@@ -82,6 +84,7 @@ export function DirectPlayer({
   isPlatformLoggedIn = false,
   streamKey = '',
   flvUrl,
+  flvFallbackUrl,
   hlsUrl,
   muted,
   volume: controlledVolume = 1,
@@ -128,6 +131,7 @@ export function DirectPlayer({
   const playbackButtonTimerRef = useRef<number | null>(null);
   const [playbackButtonVisible, setPlaybackButtonVisible] = useState(false);
   const [useHlsFallback, setUseHlsFallback] = useState(false);
+  const [useFlvFallback, setUseFlvFallback] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [pauseSuspended, setPauseSuspended] = useState(false);
   const pauseSuspendedRef = useRef(false);
@@ -468,12 +472,13 @@ export function DirectPlayer({
       // Keep last decoded frame frozen on poster and keep videoReady=true so the screen NEVER flashes black!
       captureFreezePoster();
     } else {
+      setUseFlvFallback(false);
       setVideoReady(false);
       if (videoRef.current) {
         videoRef.current.removeAttribute('poster');
       }
     }
-  }, [streamKey, flvUrl, hlsUrl, reloadToken, captureFreezePoster]);
+  }, [streamKey, flvUrl, flvFallbackUrl, hlsUrl, reloadToken, captureFreezePoster]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -583,7 +588,9 @@ export function DirectPlayer({
 
     const shouldUseFlv = Boolean(flvUrl) && !useHlsFallback && mpegts.isSupported();
     const activeProtocol: 'FLV' | 'HLS' = shouldUseFlv ? 'FLV' : 'HLS';
-    const targetUrl = shouldUseFlv ? flvUrl : hlsUrl;
+    const targetUrl = shouldUseFlv
+      ? (useFlvFallback && flvFallbackUrl ? flvFallbackUrl : flvUrl)
+      : hlsUrl;
 
     if (!targetUrl) {
       onErrorRef.current?.('当前清晰度暂无可用直连流地址');
@@ -615,6 +622,25 @@ export function DirectPlayer({
         onAutoReconnectRef.current(reason);
       } else {
         onErrorRef.current?.(`直播流连接已断开（${reason}），正在重连`);
+      }
+    };
+
+    const tryFlvFallback = () => {
+      if (!shouldUseFlv || !flvFallbackUrl || useFlvFallback || disposed || userPausedRef.current) {
+        return false;
+      }
+      // Some drivers report HEVC support but fail to decode. Stay on H.264 for this room
+      // after a failed attempt, including later URL refreshes and pause/resume.
+      reconnectTriggered = true;
+      captureFreezePoster();
+      setUseFlvFallback(true);
+      return true;
+    };
+
+    const handleMediaError = () => {
+      if (video.error?.code === MediaError.MEDIA_ERR_DECODE ||
+          video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+        tryFlvFallback();
       }
     };
 
@@ -708,6 +734,7 @@ export function DirectPlayer({
     video.addEventListener('canplay', handlePlaying);
     video.addEventListener('pause', handlePause);
     video.addEventListener('ended', handleEnded);
+    video.addEventListener('error', handleMediaError);
     document.addEventListener('visibilitychange', handleVisibility);
 
     if (shouldUseFlv) {
@@ -721,6 +748,8 @@ export function DirectPlayer({
           },
           {
             enableWorker: false,
+            ...(platform === 'huya' && flvFallbackUrl && !useFlvFallback
+              ? { customLoader: HuyaHevcLoader } : {}),
             enableStashBuffer: true,
             stashInitialSize: 128 * 1024,
             // Critical for continuous live FLV: prevent mpegts.js LoadingController from pausing/aborting HTTP stream
@@ -753,12 +782,14 @@ export function DirectPlayer({
         // If EOF fires before ~6s of healthy playback, mark as 'early-eof' so LivePane switches CDN line immediately.
         flvPlayer.on(mpegts.Events.LOADING_COMPLETE, () => {
           if (!disposed && !userPausedRef.current) {
+            if (healthyTicks < 4 && tryFlvFallback()) return;
             triggerSeamlessReconnect(healthyTicks < 4 ? 'early-eof' : 'flv-eof');
           }
         });
 
         flvPlayer.on(mpegts.Events.ERROR, (errType: string, errDetail: string) => {
           if (disposed) return;
+          if (healthyTicks < 4 && tryFlvFallback()) return;
           // After healthy long playback, an FLV error is usually a CDN edge reset or expired signed URL.
           // NEVER fall back to the stale hlsUrl captured 30-60 minutes ago (which is also expired -> 403 loop)!
           // Instead fetch a fresh signed FLV URL immediately for zero-black-screen seamless resume.
@@ -774,7 +805,9 @@ export function DirectPlayer({
           onErrorRef.current?.(`FLV 播放中断 (${errType}: ${errDetail})`);
         });
       } catch (e) {
-        if (hlsUrl && !useHlsFallback) {
+        if (tryFlvFallback()) {
+          // Retry the compatible FLV before changing protocols.
+        } else if (hlsUrl && !useHlsFallback) {
           setUseHlsFallback(true);
         } else {
           onErrorRef.current?.(e instanceof Error ? e.message : 'FLV 播放器初始化失败');
@@ -912,6 +945,7 @@ export function DirectPlayer({
           startupTicks += 1;
           if (startupTicks >= 5) {
             startupTicks = 0;
+            if (tryFlvFallback()) return;
             if (shouldUseFlv && hlsUrl && !useHlsFallback) {
               setUseHlsFallback(true);
               return;
@@ -964,6 +998,7 @@ export function DirectPlayer({
       video.removeEventListener('canplay', handlePlaying);
       video.removeEventListener('pause', handlePause);
       video.removeEventListener('ended', handleEnded);
+      video.removeEventListener('error', handleMediaError);
       document.removeEventListener('visibilitychange', handleVisibility);
       if (flvPlayer) {
         try {
@@ -990,7 +1025,7 @@ export function DirectPlayer({
         // Ignore
       }
     };
-  }, [flvUrl, hlsUrl, useHlsFallback, reloadToken, suspended, pauseSuspended]);
+  }, [platform, flvUrl, flvFallbackUrl, hlsUrl, useFlvFallback, useHlsFallback, reloadToken, suspended, pauseSuspended]);
 
   useEffect(() => {
     if (!dmPanelOpen) return;

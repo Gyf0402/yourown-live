@@ -239,7 +239,8 @@ async function getDouyinCookieHeader(forceRefresh = false): Promise<string> {
 function buildHuyaAntiCode(
   streamName: string,
   rawAntiCode: string,
-  ratioBitrate?: string
+  ratioBitrate?: string,
+  codec: '264' | '265' = '264'
 ): string {
   const params = new URLSearchParams(rawAntiCode.replace(/&amp;/g, '&'));
   const fmRaw = params.get('fm');
@@ -275,7 +276,7 @@ function buildHuyaAntiCode(
     t,
     sv: '2401090219',
     sdk_sid: String(Date.now()),
-    codec: '264',
+    codec,
   });
   if (ratioBitrate && ratioBitrate !== '0') {
     out.set('ratio', ratioBitrate);
@@ -318,6 +319,7 @@ interface HuyaBitRate {
   iBitRate: number;
   sDisplayName: string;
   iCodecType?: number;
+  iHEVCBitRate?: number;
 }
 
 async function fetchHuyaDesktopStream(roomId: string, liveSession: Session): Promise<{
@@ -359,7 +361,7 @@ async function fetchHuyaDesktopStream(roomId: string, liveSession: Session): Pro
         const cdnList = (stream.data?.[0]?.gameStreamInfoList || []).filter(
           (c) => Boolean(c.sFlvUrl || c.sHlsUrl)
         );
-        // The direct FLV path requests H.264. HEVC-only/HDR tiers need a different playback path.
+        // Keep qualities with an H.264 fallback; HEVC-only/HDR tiers need separate handling.
         const rateArray = (stream.vMultiStreamInfo || []).filter(
           (r) => (r.iCodecType ?? 0) === 0 && Number.isFinite(r.iBitRate) && r.iBitRate >= 0
         );
@@ -469,9 +471,9 @@ async function extractHuya(
   const selectedCdn =
     (req.lineId && cdnList.find((c) => c.sCdnType === req.lineId)) || cdnList[0];
 
-  // For PC/gaming rooms with >= 4M Blu-ray tiers, Huya's mobile API appends '-imgplus' which caps
-  // origin streams at 8Mbps instead of true 10~30Mbps PC origin. For low-bitrate/mobile rooms
-  // (no >= 4000 rate tier), keep '-imgplus' so their 60fps boosted stream is preserved.
+  // H.264 origin without '-imgplus' preserves the full source bitrate. The desktop player's
+  // HEVC imgplus stream has different processing and can look sharper at a lower bitrate.
+  // Keep H.264 as a fallback and for clients that cannot decode HEVC.
   const hasHighBitrateTier = rateArray.some((r) => r.iBitRate >= 4000);
   const effectiveStreamName =
     selectedQualityId === '0' && hasHighBitrateTier
@@ -483,7 +485,16 @@ async function extractHuya(
     selectedCdn.sFlvAntiCode,
     selectedQualityId
   );
-  const flvUrl = `${selectedCdn.sFlvUrl.replace(/^http:/, 'https:')}/${effectiveStreamName}.${selectedCdn.sFlvUrlSuffix}?${flvAnti}`;
+  const h264FlvUrl = `${selectedCdn.sFlvUrl.replace(/^http:/, 'https:')}/${effectiveStreamName}.${selectedCdn.sFlvUrlSuffix}?${flvAnti}`;
+  const selectedRate = rateArray.find((r) => String(r.iBitRate) === selectedQualityId);
+  const hevcBitrate = selectedRate?.iHEVCBitRate;
+  const useHevc = Boolean(
+    req.supportsHevc && desktopStream &&
+    typeof hevcBitrate === 'number' && Number.isFinite(hevcBitrate) && hevcBitrate >= 0
+  );
+  const flvUrl = useHevc
+    ? `${selectedCdn.sFlvUrl.replace(/^http:/, 'https:')}/${selectedCdn.sStreamName}.${selectedCdn.sFlvUrlSuffix}?${buildHuyaAntiCode(selectedCdn.sStreamName, selectedCdn.sFlvAntiCode, String(hevcBitrate), '265')}`
+    : h264FlvUrl;
 
   let hlsUrl: string | undefined;
   if (selectedCdn.sHlsUrl && selectedCdn.sHlsUrlSuffix && selectedCdn.sHlsAntiCode) {
@@ -522,6 +533,7 @@ async function extractHuya(
     anchorName,
     category,
     flvUrl,
+    ...(useHevc ? { flvFallbackUrl: h264FlvUrl } : {}),
     hlsUrl,
     referer,
     qualities,
