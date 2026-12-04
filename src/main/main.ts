@@ -974,12 +974,12 @@ function createMainWindow(initialState: PersistedState): void {
     minHeight: 620,
     title: 'YourOwn Live — 打造你的纯净无广告直播看播台',
     icon: createTrayIconImage(256),
-    backgroundColor: startDark ? '#0e1116' : '#f5f5f7',
+    backgroundColor: startDark ? '#0c0c0f' : '#f3f3f6',
     titleBarStyle: 'hidden',
     titleBarOverlay: {
       color: '#00000000',
-      symbolColor: startDark ? '#f5f5f7' : '#1d1d1f',
-      height: 50,
+      symbolColor: startDark ? '#ececef' : '#18181b',
+      height: 48,
     },
     show: true,
     webPreferences: {
@@ -1798,11 +1798,11 @@ async function resolveShortLiveInput(
   ipcMain.handle('livehub:set-window-theme', (_event, isDark: boolean) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     try {
-      mainWindow.setBackgroundColor(isDark ? '#0e1116' : '#f5f5f7');
+      mainWindow.setBackgroundColor(isDark ? '#0c0c0f' : '#f3f3f6');
       mainWindow.setTitleBarOverlay({
         color: '#00000000',
-        symbolColor: isDark ? '#f5f5f7' : '#1d1d1f',
-        height: 50,
+        symbolColor: isDark ? '#ececef' : '#18181b',
+        height: 48,
       });
     } catch {
       // Ignore on unsupported platforms

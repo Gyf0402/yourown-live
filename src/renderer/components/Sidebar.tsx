@@ -2,13 +2,16 @@ import { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Check,
-  KeyRound,
+  Link2,
+  ListOrdered,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Settings2,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
@@ -116,6 +119,7 @@ export function Sidebar({
   const [editingGroupTab, setEditingGroupTab] = useState<string | null>(null);
   const [editingGroupTabValue, setEditingGroupTabValue] = useState('');
   const [onlyLiveFilter, setOnlyLiveFilter] = useState(false);
+  const [addOptionsOpen, setAddOptionsOpen] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: 'before' | 'after' } | null>(null);
 
@@ -353,43 +357,23 @@ export function Sidebar({
     }
   };
 
+  const addExpanded =
+    addOptionsOpen ||
+    rawInput.trim().length > 0 ||
+    customName.trim().length > 0 ||
+    selectedPlatform !== 'auto';
+
   return (
     <aside className="sidebar">
-      <div className="sidebar-section">
-        <form className="add-form" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="platform-mode-row">
-            <button
-              type="button"
-              className={`platform-mode-pill ${selectedPlatform === 'auto' ? 'active' : ''}`}
-              onClick={() => setSelectedPlatform('auto')}
-            >
-              自动
-            </button>
-            {CHANNEL_PLATFORM_LIST.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={`platform-mode-pill ${selectedPlatform === p.id ? 'active' : ''}`}
-                style={
-                  selectedPlatform === p.id
-                    ? { color: p.color, borderColor: p.color, background: p.bgTint }
-                    : undefined
-                }
-                onClick={() => setSelectedPlatform(p.id)}
-                title={
-                  p.id === 'web'
-                    ? '添加任意网页（抖音 / B站 / 小红书等，自动复用应用内登录 Cookie）'
-                    : `指定添加 ${p.name} 房间号或链接`
-                }
-              >
-                {p.shortName}
-              </button>
-            ))}
-          </div>
-
-          <div className="input-row">
+      <div className="sidebar-section add-section">
+        <form
+          className={`add-form ${addExpanded ? 'is-expanded' : ''}`}
+          onSubmit={(e) => void handleSubmit(e)}
+        >
+          <div className="smart-input">
+            <Link2 size={14} className="smart-input-icon" aria-hidden="true" />
             <input
-              className="text-input"
+              className="smart-input-field"
               value={rawInput}
               onChange={(e) => {
                 setRawInput(e.target.value);
@@ -398,59 +382,100 @@ export function Sidebar({
               }}
               placeholder={
                 selectedPlatform === 'auto'
-                  ? '粘贴直播间 / 任意网址 / 抖音口令'
+                  ? '粘贴直播间 / 网址 / 抖音口令'
                   : selectedPlatform === 'web'
-                    ? '输入任意网址，如 douyin.com / bilibili.com'
+                    ? '输入任意网址，如 douyin.com'
                     : `输入${getChannelPlatformMeta(selectedPlatform).shortName}房间号或链接`
               }
             />
             <button
-              type="submit"
-              className="primary-btn"
-              disabled={resolving}
-              title="添加到收藏并打开"
+              type="button"
+              className={`smart-input-opt ${addExpanded ? 'active' : ''}`}
+              onClick={() => setAddOptionsOpen((v) => !v)}
+              title="更多选项：指定平台 / 备注名 / 分组"
+              aria-expanded={addExpanded}
             >
-              <Plus size={14} />
-              <span>{resolving ? '解析中' : '添加'}</span>
+              <SlidersHorizontal size={13} />
+            </button>
+            <button
+              type="submit"
+              className="smart-input-submit"
+              disabled={resolving}
+              title="添加到收藏并打开 (Enter)"
+            >
+              {resolving ? <RefreshCw size={14} className="spin-icon" /> : <Plus size={15} />}
             </button>
           </div>
 
-          <div className="input-row">
-            <input
-              className="text-input"
-              value={customName}
-              onChange={(e) => setCustomName(e.target.value)}
-              placeholder={
-                selectedPlatform === 'web' ? '网站备注名（可选）' : '主播 / 网站备注名（可选）'
-              }
-            />
-            <select
-              className="select-input"
-              value={
-                selectedGroup === AUTO_GROUP_VALUE || selectableGroups.includes(selectedGroup)
-                  ? selectedGroup
-                  : AUTO_GROUP_VALUE
-              }
-              onChange={(e) => setSelectedGroup(e.target.value)}
-              title="选择添加后的分组（选「自动分组」将按直播分区自动匹配已有分组）"
-            >
-              <option value={AUTO_GROUP_VALUE}>自动分组</option>
-              {selectableGroups.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-            </select>
-          </div>
+          {addExpanded && (
+            <div className="add-options">
+              <div className="platform-mode-row">
+                <button
+                  type="button"
+                  className={`platform-mode-pill ${selectedPlatform === 'auto' ? 'active' : ''}`}
+                  onClick={() => setSelectedPlatform('auto')}
+                >
+                  自动识别
+                </button>
+                {CHANNEL_PLATFORM_LIST.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`platform-mode-pill ${selectedPlatform === p.id ? 'active' : ''}`}
+                    style={
+                      selectedPlatform === p.id
+                        ? ({ '--pill-color': p.color, '--pill-bg': p.bgTint } as React.CSSProperties)
+                        : undefined
+                    }
+                    onClick={() => setSelectedPlatform(p.id)}
+                    title={
+                      p.id === 'web'
+                        ? '添加任意网页（抖音 / B站 / 小红书等，自动复用应用内登录 Cookie）'
+                        : `指定添加 ${p.name} 房间号或链接`
+                    }
+                  >
+                    {p.shortName}
+                  </button>
+                ))}
+              </div>
+
+              <div className="input-row">
+                <input
+                  className="text-input"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  placeholder={selectedPlatform === 'web' ? '网站备注名（可选）' : '备注名（可选）'}
+                />
+                <select
+                  className="select-input"
+                  value={
+                    selectedGroup === AUTO_GROUP_VALUE || selectableGroups.includes(selectedGroup)
+                      ? selectedGroup
+                      : AUTO_GROUP_VALUE
+                  }
+                  onChange={(e) => setSelectedGroup(e.target.value)}
+                  title="选择添加后的分组（选「自动分组」将按直播分区自动匹配已有分组）"
+                >
+                  <option value={AUTO_GROUP_VALUE}>自动分组</option>
+                  {selectableGroups.map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
 
           {pendingRoomId && (
             <div className="platform-picker">
+              <span className="platform-picker-label">选择平台</span>
               {PLATFORM_LIST.map((p) => (
                 <button
                   key={p.id}
                   type="button"
                   className="platform-chip"
-                  style={{ color: p.color, background: p.bgTint, borderColor: p.color }}
+                  style={{ color: p.color, background: p.bgTint }}
                   onClick={() => handlePickPlatform(p.id)}
                 >
                   {p.shortName}
@@ -463,24 +488,35 @@ export function Sidebar({
         </form>
       </div>
 
-      <div className="sidebar-section">
-        <div className="input-row" style={{ alignItems: 'center' }}>
-          <div style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center' }}>
-            <Search
-              size={13}
-              style={{ position: 'absolute', left: 9, color: 'var(--text-muted)', pointerEvents: 'none' }}
-            />
-            <input
-              className="text-input"
-              style={{ paddingLeft: 28, height: 29 }}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="筛选主播 / 房间号..."
-            />
-          </div>
+      <div className="sidebar-section filter-section">
+        <div className="search-field">
+          <Search size={13} className="search-field-icon" aria-hidden="true" />
+          <input
+            className="search-field-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索主播 / 房间号 / 标题"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="search-field-clear"
+              onClick={() => setSearchQuery('')}
+              title="清除搜索"
+            >
+              <X size={11} />
+            </button>
+          )}
         </div>
 
-        <div className="group-tabs">
+        <div
+          className="group-tabs"
+          onWheel={(e) => {
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              e.currentTarget.scrollLeft += e.deltaY;
+            }
+          }}
+        >
           {groups.map((g) => {
             const canEditOrDelete = g !== '全部';
             const isRenamingThis = editingGroupTab === g;
@@ -607,7 +643,7 @@ export function Sidebar({
             {onlyLiveFilter && <span className="live-filter-tag">仅开播</span>}
           </button>
 
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <div className="live-status-actions">
             <button
               type="button"
               className={`sort-mode-btn ${channelSortMode === 'custom' ? 'active' : ''}`}
@@ -620,7 +656,7 @@ export function Sidebar({
                   : '当前：开播优先 + 同状态内按你的自定义拖拽顺序排（点击切纯自定义顺序）'
               }
             >
-              <ArrowUpDown size={11} />
+              {channelSortMode === 'custom' ? <ListOrdered size={13} /> : <ArrowUpDown size={13} />}
               <span>{channelSortMode === 'custom' ? '自定义' : '开播序'}</span>
             </button>
 
@@ -629,10 +665,9 @@ export function Sidebar({
               className={`status-refresh-btn ${checkingStatuses ? 'spinning' : ''}`}
               onClick={onRefreshLiveStatuses}
               disabled={checkingStatuses}
-              title="立即重新检测全部直播间开播状态"
+              title={checkingStatuses ? '正在检测开播状态…' : '立即重新检测全部直播间开播状态'}
             >
-              <RefreshCw size={12} />
-              <span>{checkingStatuses ? '检测中' : '测开播'}</span>
+              <RefreshCw size={13} />
             </button>
           </div>
         </div>
@@ -640,10 +675,18 @@ export function Sidebar({
 
       <div className="channel-list">
         {filteredChannels.length === 0 ? (
-          <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 }}>
-            {onlyLiveFilter
-              ? '当前暂无开播中的收藏主播，点击上方按钮可查看全部'
-              : '暂无匹配收藏，粘贴直播间或任意网址（抖音/B站等）即可加入'}
+          <div className="channel-empty">
+            <div className="channel-empty-icon">
+              {onlyLiveFilter || searchQuery ? <Search size={18} /> : <Link2 size={18} />}
+            </div>
+            <div className="channel-empty-title">
+              {onlyLiveFilter ? '暂无开播中的主播' : searchQuery ? '没有匹配的收藏' : '还没有收藏'}
+            </div>
+            <div className="channel-empty-sub">
+              {onlyLiveFilter
+                ? '点击上方「开播」可查看全部收藏'
+                : '在上方粘贴直播间链接或任意网址（抖音 / B站等）即可加入'}
+            </div>
           </div>
         ) : (
           filteredChannels.map((channel, index) => {
@@ -687,13 +730,6 @@ export function Sidebar({
                 }`}
                 style={{ '--stagger': `${Math.min(index, 10) * 32}ms` } as React.CSSProperties}
                 draggable={!isEditing}
-                onMouseMove={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const x = ((e.clientX - rect.left) / rect.width) * 100;
-                  const y = ((e.clientY - rect.top) / rect.height) * 100;
-                  e.currentTarget.style.setProperty('--mx', `${x.toFixed(1)}%`);
-                  e.currentTarget.style.setProperty('--my', `${y.toFixed(1)}%`);
-                }}
                 onDragStart={(e) => {
                   if (isEditing) return;
                   e.dataTransfer.setData(
@@ -747,7 +783,7 @@ export function Sidebar({
                 }
               >
                 <span
-                  className="platform-badge"
+                  className={`channel-avatar ${liveState === 'live' ? 'is-live' : ''}`}
                   style={{ color: meta.color, background: meta.bgTint }}
                 >
                   {meta.shortName}
@@ -822,16 +858,10 @@ export function Sidebar({
                         {channel.name}
                       </div>
                       {liveState === 'live' && (
-                        <span className="live-status-pill live">
-                          <span className="live-dot live" />
-                          直播中
-                        </span>
+                        <span className="live-status-pill live">LIVE</span>
                       )}
                       {liveState === 'replay' && (
-                        <span className="live-status-pill replay">
-                          <span className="live-dot replay" />
-                          轮播
-                        </span>
+                        <span className="live-status-pill replay">轮播</span>
                       )}
                       {liveState === 'offline' && (
                         <span className="live-status-pill offline">未开播</span>
@@ -930,19 +960,6 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-auth-footer">
-        <div className="sidebar-auth-header">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <KeyRound size={12} />
-            <span>账号登录（解锁高画质）</span>
-          </span>
-          <button
-            style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 500 }}
-            onClick={onOpenLoginModal}
-          >
-            管理
-          </button>
-        </div>
-
         <div className="sidebar-auth-grid">
           {PLATFORM_LIST.map((p) => {
             const info = authStatus[p.id];
@@ -950,21 +967,26 @@ export function Sidebar({
               <button
                 key={p.id}
                 className={`sidebar-auth-pill ${info?.loggedIn ? 'logged-in' : ''}`}
+                style={{ '--pf-color': p.color } as React.CSSProperties}
                 onClick={() => onLoginPlatform(p.id)}
                 title={
                   info?.loggedIn
                     ? `${p.name} 已登录（${info.accountHint || 'Cookie 已生效'}），点击可管理或切换账号`
-                    : `点击打开 ${p.name} 登录窗口，解锁蓝光/原画`
+                    : `${p.name} 未登录 · 点击扫码登录解锁蓝光 / 原画`
                 }
               >
-                <span style={{ color: p.color, fontWeight: 600 }}>{p.shortName}</span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: info?.loggedIn ? 'var(--success)' : 'var(--text-muted)' }}>
-                  <span className={`auth-dot ${info?.loggedIn ? 'online' : ''}`} />
-                  {info?.loggedIn ? '已登' : '登录'}
-                </span>
+                <span className={`auth-dot ${info?.loggedIn ? 'online' : ''}`} />
+                <span className="sidebar-auth-name">{p.shortName}</span>
               </button>
             );
           })}
+          <button
+            className="sidebar-auth-manage"
+            onClick={onOpenLoginModal}
+            title="账号登录管理 · 收藏备份 · 连接诊断"
+          >
+            <Settings2 size={14} />
+          </button>
         </div>
       </div>
 

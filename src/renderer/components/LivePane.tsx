@@ -11,6 +11,7 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
+  MonitorPlay,
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
@@ -1906,8 +1907,7 @@ export const LivePane = memo(function LivePane({
           <div className="pane-toolbar-right" onClick={(e) => e.stopPropagation()}>
             {channels.length > 0 && (
               <select
-                className="pane-btn"
-                style={{ maxWidth: 112 }}
+                className="pane-btn pane-channel-select"
                 value={pane.channelId ?? ''}
                 onChange={(e) => {
                   const chosen = channels.find((c) => c.id === e.target.value);
@@ -1980,7 +1980,7 @@ export const LivePane = memo(function LivePane({
 
                 {(streamOptions.qualities.length > 0 || streamOptions.lines.length > 0) && (
                   <button
-                    className="pane-btn"
+                    className="pane-btn hud-optional"
                     onClick={() => void handleProbeStreamOptions()}
                     title="重新探测画质与线路"
                   >
@@ -2051,7 +2051,7 @@ export const LivePane = memo(function LivePane({
 
                 {pane.slotIndex > 0 && !isMaximized && (
                   <button
-                    className="pane-btn"
+                    className="pane-btn hud-optional"
                     onClick={() => onSwapPanes(pane.slotIndex, 0)}
                     title="切为主屏（与 1 号主画面互换）"
                   >
@@ -2390,9 +2390,12 @@ export const LivePane = memo(function LivePane({
       ) : (
         <div className="pane-empty">
           <div className="pane-empty-card">
+            <div className="pane-empty-icon" aria-hidden="true">
+              <MonitorPlay size={22} strokeWidth={1.8} />
+            </div>
             <div className="pane-empty-title">画面 {pane.slotIndex + 1}</div>
             <div className="pane-empty-sub">
-              从左侧点击或拖拽主播/网页到此窗格，或直接粘贴直播间链接与任意网址（抖音 / B站等，自动复用登录 Cookie）
+              点击或拖拽左侧主播到这里，也可以直接粘贴直播间链接或任意网址
             </div>
             <form className="pane-quick-form" onSubmit={(e) => void handleQuickSubmit(e)}>
               <input
@@ -2416,7 +2419,7 @@ export const LivePane = memo(function LivePane({
                     key={p.id}
                     type="button"
                     className="platform-chip"
-                    style={{ color: p.color, background: p.bgTint, borderColor: p.color }}
+                    style={{ color: p.color, background: p.bgTint }}
                     onClick={() => handleQuickPickPlatform(p.id)}
                   >
                     {p.shortName}
@@ -2435,7 +2438,7 @@ export const LivePane = memo(function LivePane({
                       className="quick-channel-chip"
                       onClick={() => onLoadChannelInPane(pane.slotIndex, ch)}
                     >
-                      <span style={{ color: meta.color, fontWeight: 600 }}>{meta.shortName}</span>
+                      <span style={{ color: meta.color, fontWeight: 700 }}>{meta.shortName}</span>
                       <span>{ch.name}</span>
                     </button>
                   );

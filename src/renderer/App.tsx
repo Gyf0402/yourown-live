@@ -1163,12 +1163,6 @@ export function App() {
         fullscreenSlotIndex !== null ? 'is-player-fullscreen' : ''
       }`}
     >
-      <div className="ambient-aurora" aria-hidden="true">
-        <span className="aurora-orb orb-1" />
-        <span className="aurora-orb orb-2" />
-        <span className="aurora-orb orb-3" />
-      </div>
-
       {splashStage !== 'gone' && (
         <div
           className={`boot-curtain ${splashStage === 'leaving' ? 'is-leaving' : ''}`}

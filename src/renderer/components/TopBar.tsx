@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  ChevronDown,
   EyeOff,
   KeyRound,
   MessageSquare,
@@ -10,12 +11,13 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
-  SlidersHorizontal,
+  PinOff,
   Sparkles,
   Sun,
   Tv,
   Volume2,
   VolumeX,
+  Wand2,
 } from 'lucide-react';
 import { LAYOUT_CONFIGS, PLATFORM_LIST, resolveBossKeyShortcut } from '../../shared/platforms';
 import type {
@@ -60,6 +62,64 @@ const THEME_LABELS: Record<ThemeMode, string> = {
   system: '跟随系统',
 };
 
+/** Miniature split-screen glyph (16×12) used by the layout switcher. */
+function LayoutGlyph({ mode }: { mode: LayoutMode }) {
+  const rects: Array<[number, number, number, number]> =
+    mode === '1x1'
+      ? [[1, 1, 14, 10]]
+      : mode === '1x2'
+        ? [
+            [1, 1, 6.5, 10],
+            [8.5, 1, 6.5, 10],
+          ]
+        : mode === '2x1'
+          ? [
+              [1, 1, 14, 4.5],
+              [1, 6.5, 14, 4.5],
+            ]
+          : mode === '1+2'
+            ? [
+                [1, 1, 8, 10],
+                [10, 1, 5, 4.5],
+                [10, 6.5, 5, 4.5],
+              ]
+            : [
+                [1, 1, 6.5, 4.5],
+                [8.5, 1, 6.5, 4.5],
+                [1, 6.5, 6.5, 4.5],
+                [8.5, 6.5, 6.5, 4.5],
+              ];
+  return (
+    <svg className="layout-glyph" width="16" height="12" viewBox="0 0 16 12" aria-hidden="true">
+      {rects.map(([x, y, w, h], i) => (
+        <rect key={i} x={x} y={y} width={w} height={h} rx={1.6} />
+      ))}
+    </svg>
+  );
+}
+
+function usePopoverDismiss(
+  open: boolean,
+  ref: React.RefObject<HTMLDivElement | null>,
+  close: () => void
+) {
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) close();
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, ref, close]);
+}
+
 export function TopBar({
   settings,
   authStatus,
@@ -84,7 +144,9 @@ export function TopBar({
 }: TopBarProps) {
   const loggedInCount = PLATFORM_LIST.filter((p) => authStatus[p.id]?.loggedIn).length;
   const [dmMenuOpen, setDmMenuOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
   const dmPopoverRef = useRef<HTMLDivElement | null>(null);
+  const prefsRef = useRef<HTMLDivElement | null>(null);
 
   const danmakuArea: DanmakuArea = settings.danmakuArea ?? 'half';
   const danmakuOpacity = settings.danmakuOpacity ?? 0.85;
@@ -100,33 +162,21 @@ export function TopBar({
       ? '聊天流'
       : (DANMAKU_AREA_OPTIONS.find((o) => o.id === danmakuArea)?.label ?? '半屏');
 
-  useEffect(() => {
-    if (!dmMenuOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      if (dmPopoverRef.current && !dmPopoverRef.current.contains(e.target as Node)) {
-        setDmMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDmMenuOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [dmMenuOpen]);
+  usePopoverDismiss(dmMenuOpen, dmPopoverRef, () => setDmMenuOpen(false));
+  usePopoverDismiss(prefsOpen, prefsRef, () => setPrefsOpen(false));
+
+  const prefsActiveCount = Number(settings.autoHighestQuality) + Number(settings.hideGiftEffects);
 
   return (
     <header className="topbar">
       <div className="topbar-left">
         <button
-          className="icon-btn"
+          className="tb-btn"
           onClick={onToggleSidebar}
-          title={settings.sidebarCollapsed ? '展开主播管理栏' : '折叠主播管理栏'}
+          data-tip={settings.sidebarCollapsed ? '展开主播栏' : '收起主播栏'}
+          aria-label={settings.sidebarCollapsed ? '展开主播管理栏' : '折叠主播管理栏'}
         >
-          {settings.sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          {settings.sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
         </button>
 
         <div className="brand">
@@ -137,15 +187,19 @@ export function TopBar({
           <span className="brand-chip">PURE</span>
         </div>
 
+        <span className="tb-sep" aria-hidden="true" />
+
         <div className="layout-group" role="group" aria-label="分屏布局">
           {LAYOUT_ORDER.map((mode) => (
             <button
               key={mode}
               className={`layout-pill ${settings.layout === mode ? 'active' : ''}`}
               onClick={() => onChangeLayout(mode)}
-              title={LAYOUT_CONFIGS[mode].description}
+              data-tip={LAYOUT_CONFIGS[mode].description}
+              aria-label={LAYOUT_CONFIGS[mode].description}
+              aria-pressed={settings.layout === mode}
             >
-              {LAYOUT_CONFIGS[mode].label}
+              <LayoutGlyph mode={mode} />
             </button>
           ))}
         </div>
@@ -153,51 +207,37 @@ export function TopBar({
 
       <div className="topbar-right">
         <button
-          className={`icon-btn danger ${settings.globalMuted ? 'active' : ''}`}
+          className={`tb-btn is-danger ${settings.globalMuted ? 'active' : ''}`}
           onClick={onToggleGlobalMute}
-          title="全局一键静音 / 恢复声音"
+          data-tip={settings.globalMuted ? '已全局静音 · 点击恢复' : '全局静音'}
+          aria-label="全局一键静音 / 恢复声音"
         >
-          {settings.globalMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
-          <span>{settings.globalMuted ? '已全静音' : '全静音'}</span>
-        </button>
-
-        <button
-          className={`icon-btn ${settings.autoHighestQuality ? 'active' : ''}`}
-          onClick={onToggleAutoQuality}
-          title="进房尝试自动切换最高画质（原画/蓝光）"
-        >
-          <Tv size={14} />
-          <span>最高画质</span>
-        </button>
-
-        <button
-          className={`icon-btn ${settings.hideGiftEffects ? 'active' : ''}`}
-          onClick={onToggleHideGifts}
-          title="屏蔽礼物动画、横幅与 PK 特效"
-        >
-          <Sparkles size={14} />
-          <span>去礼物特效</span>
+          {settings.globalMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
         </button>
 
         <div className="dm-control-anchor" ref={dmPopoverRef}>
-          <button
-            className={`icon-btn ${settings.danmakuEnabled ? 'active' : ''}`}
-            onClick={onToggleDanmaku}
-            title="全局默认开启/隐藏弹幕层"
-          >
-            {settings.danmakuEnabled ? <MessageSquare size={14} /> : <MessageSquareOff size={14} />}
-            <span>{settings.danmakuEnabled ? '弹幕开' : '弹幕关'}</span>
-          </button>
-          <button
-            className={`icon-btn ${dmMenuOpen ? 'active' : ''}`}
-            onClick={() => setDmMenuOpen((v) => !v)}
-            title="设置弹幕模式、显示区域、透明度、字号、速度与屏蔽词"
-          >
-            <SlidersHorizontal size={13} />
-            <span>
-              {areaLabel} · {Math.round(danmakuOpacity * 100)}%
-            </span>
-          </button>
+          <div className="tb-split">
+            <button
+              className={`tb-btn ${settings.danmakuEnabled ? '' : 'is-off'}`}
+              onClick={onToggleDanmaku}
+              data-tip={settings.danmakuEnabled ? `弹幕已开 · ${areaLabel} ${Math.round(danmakuOpacity * 100)}%` : '弹幕已关'}
+              aria-label="全局默认开启/隐藏弹幕层"
+            >
+              {settings.danmakuEnabled ? <MessageSquare size={17} /> : <MessageSquareOff size={17} />}
+            </button>
+            <button
+              className={`tb-btn tb-caret ${dmMenuOpen ? 'active' : ''}`}
+              onClick={() => {
+                setPrefsOpen(false);
+                setDmMenuOpen((v) => !v);
+              }}
+              aria-expanded={dmMenuOpen}
+              data-tip="弹幕样式"
+              aria-label="设置弹幕模式、显示区域、透明度、字号、速度与屏蔽词"
+            >
+              <ChevronDown size={13} />
+            </button>
+          </div>
 
           {dmMenuOpen && (
             <DanmakuSettingsPopover
@@ -218,62 +258,125 @@ export function TopBar({
           )}
         </div>
 
-        <button
-          className={`icon-btn ${theme === 'dark' ? 'active' : ''}`}
-          onClick={onCycleTheme}
-          title={`当前外观：${THEME_LABELS[theme]}（点击切换 浅色 / 暗色观影 / 跟随系统）`}
-        >
-          {theme === 'dark' ? (
-            <Moon size={14} />
-          ) : theme === 'system' ? (
-            <Monitor size={14} />
-          ) : (
-            <Sun size={14} />
+        <div className="dm-control-anchor" ref={prefsRef}>
+          <button
+            className={`tb-btn ${prefsOpen ? 'active' : ''}`}
+            onClick={() => {
+              setDmMenuOpen(false);
+              setPrefsOpen((v) => !v);
+            }}
+            aria-expanded={prefsOpen}
+            data-tip={`画面偏好 · 已开启 ${prefsActiveCount} 项`}
+            aria-label="画面偏好：自动最高画质、屏蔽礼物特效"
+          >
+            <Wand2 size={17} />
+            {prefsActiveCount > 0 && !prefsOpen && <span className="tb-badge" />}
+          </button>
+
+          {prefsOpen && (
+            <div className="menu-popover" role="menu">
+              <div className="menu-popover-title">画面偏好</div>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={settings.autoHighestQuality}
+                className={`menu-switch-row ${settings.autoHighestQuality ? 'on' : ''}`}
+                onClick={onToggleAutoQuality}
+              >
+                <span className="menu-switch-icon">
+                  <Tv size={15} />
+                </span>
+                <span className="menu-switch-text">
+                  <strong>自动最高画质</strong>
+                  <span>进房自动切原画 / 蓝光</span>
+                </span>
+                <span className={`switch ${settings.autoHighestQuality ? 'on' : ''}`} />
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={settings.hideGiftEffects}
+                className={`menu-switch-row ${settings.hideGiftEffects ? 'on' : ''}`}
+                onClick={onToggleHideGifts}
+              >
+                <span className="menu-switch-icon">
+                  <Sparkles size={15} />
+                </span>
+                <span className="menu-switch-text">
+                  <strong>屏蔽礼物特效</strong>
+                  <span>隐藏礼物动画、横幅与 PK</span>
+                </span>
+                <span className={`switch ${settings.hideGiftEffects ? 'on' : ''}`} />
+              </button>
+            </div>
           )}
-          <span>{THEME_LABELS[theme]}</span>
+        </div>
+
+        <button
+          className="tb-btn"
+          onClick={onCycleTheme}
+          data-tip={`外观：${THEME_LABELS[theme]}`}
+          aria-label={`当前外观：${THEME_LABELS[theme]}（点击切换 浅色 / 暗色观影 / 跟随系统）`}
+        >
+          {theme === 'dark' ? <Moon size={17} /> : theme === 'system' ? <Monitor size={17} /> : <Sun size={17} />}
         </button>
 
         <button
-          className={`icon-btn warning ${settings.alwaysOnTop ? 'active' : ''}`}
+          className={`tb-btn ${settings.alwaysOnTop ? 'active' : ''}`}
           onClick={onToggleAlwaysOnTop}
-          title="窗口置顶"
+          data-tip={settings.alwaysOnTop ? '已置顶 · 点击取消' : '窗口置顶'}
+          aria-label="窗口置顶"
         >
-          <Pin size={14} />
-          <span>置顶</span>
+          {settings.alwaysOnTop ? <Pin size={17} /> : <PinOff size={17} />}
         </button>
 
         <button
-          className="icon-btn"
+          className="tb-btn"
           onClick={onBossHide}
-          title={
-            bossKeyShortcut
-              ? `老板键 (${bossKeyShortcut})：一键静音并隐藏窗口`
-              : '老板键（快捷键已禁用）：点击一键静音并隐藏窗口'
-          }
+          data-tip={bossKeyShortcut ? `老板键 ${bossKeyShortcut}` : '老板键（快捷键已禁用）'}
+          aria-label="老板键：一键静音并隐藏窗口"
         >
-          <EyeOff size={14} />
-          <span>{bossKeyShortcut ? `老板键 (${bossKeyShortcut})` : '老板键'}</span>
+          <EyeOff size={17} />
         </button>
+
+        <span className="tb-sep" aria-hidden="true" />
 
         {availableUpdateVersion && (
           <button
-            className="icon-btn update-available-pill"
+            className="update-available-pill"
             onClick={onOpenUpdateModal}
             title={`发现新版本 v${availableUpdateVersion}，点击查看更新日志并一键下载安装`}
           >
             <ArrowUpCircle size={14} />
-            <span>新版本 v{availableUpdateVersion}</span>
+            <span>v{availableUpdateVersion}</span>
           </button>
         )}
 
         <button
-          className={`icon-btn ${loggedInCount > 0 ? 'active' : 'warning active'}`}
+          className={`account-btn ${loggedInCount > 0 ? '' : 'is-cta'}`}
           onClick={onOpenLoginModal}
-          title="四平台账号登录、收藏备份、检查更新与连接诊断"
+          data-tip="账号登录 · 备份 · 诊断 · 更新"
+          data-tip-align="end"
         >
-          <span className={`auth-dot ${loggedInCount > 0 ? 'online' : ''}`} />
-          <KeyRound size={14} />
-          <span>{loggedInCount > 0 ? `账号 (${loggedInCount}/4)` : '登录解锁高画质'}</span>
+          {loggedInCount > 0 ? (
+            <>
+              <span className="account-dots" aria-hidden="true">
+                {PLATFORM_LIST.map((p) => (
+                  <i
+                    key={p.id}
+                    style={authStatus[p.id]?.loggedIn ? { background: p.color } : undefined}
+                  />
+                ))}
+              </span>
+              <span>账号</span>
+              <span className="account-count">{loggedInCount}/4</span>
+            </>
+          ) : (
+            <>
+              <KeyRound size={14} />
+              <span>登录解锁原画</span>
+            </>
+          )}
         </button>
       </div>
     </header>

@@ -1,0 +1,152 @@
+/* =============================================================================
+ * YourOwn Live — Design Tokens
+ * Graphite neutrals · single indigo accent · LIVE red · 4px spacing rhythm
+ * Every component reads from these variables, so light/dark only swap tokens.
+ * ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-app: #f3f3f6;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f7f7f9;
+  --bg-sunken: #ececf0;
+  --bg-hover: rgba(17, 17, 26, 0.05);
+  --bg-active: rgba(17, 17, 26, 0.085);
+  --bg-track: rgba(17, 17, 26, 0.06);
+  --bg-overlay: rgba(10, 10, 14, 0.38);
+
+  /* Lines */
+  --border: rgba(17, 17, 26, 0.08);
+  --border-strong: rgba(17, 17, 26, 0.14);
+  --divider: rgba(17, 17, 26, 0.06);
+
+  /* Text */
+  --text-1: #18181b;
+  --text-2: #55555e;
+  --text-3: #8d8d97;
+  --text-on-accent: #ffffff;
+
+  /* Brand + semantic */
+  --accent: #5b57e8;
+  --accent-hover: #4b47d6;
+  --accent-soft: rgba(91, 87, 232, 0.1);
+  --accent-soft-2: rgba(91, 87, 232, 0.18);
+  --accent-ring: rgba(91, 87, 232, 0.28);
+  --accent-text: #4a46d4;
+
+  --live: #f0284a;
+  --live-soft: rgba(240, 40, 74, 0.1);
+  --success: #16a34a;
+  --success-soft: rgba(22, 163, 74, 0.1);
+  --warning: #c26a05;
+  --warning-soft: rgba(234, 140, 20, 0.12);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+
+  /* Elevation */
+  --shadow-1: 0 1px 2px rgba(17, 17, 26, 0.05);
+  --shadow-2: 0 1px 2px rgba(17, 17, 26, 0.04), 0 6px 18px -6px rgba(17, 17, 26, 0.12);
+  --shadow-3: 0 2px 6px rgba(17, 17, 26, 0.06), 0 22px 56px -14px rgba(17, 17, 26, 0.26);
+  --inner-hi: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+
+  /* Pattern for empty canvases */
+  --dot-color: rgba(17, 17, 26, 0.075);
+
+  /* Player HUD (always dark glass over video, in both themes) */
+  --hud-bg: rgba(16, 16, 20, 0.62);
+  --hud-bg-solid: rgba(22, 22, 27, 0.94);
+  --hud-border: rgba(255, 255, 255, 0.1);
+  --hud-hover: rgba(255, 255, 255, 0.12);
+  --hud-active: rgba(255, 255, 255, 0.18);
+  --hud-text: rgba(255, 255, 255, 0.94);
+  --hud-text-2: rgba(255, 255, 255, 0.64);
+  --hud-accent: #8b88ff;
+
+  /* Shape */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --r-pill: 999px;
+
+  /* Sizing */
+  --topbar-h: 48px;
+  --sidebar-w: 288px;
+  --ctl-h: 30px;
+  --ctl-h-sm: 26px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --spring-bounce: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --dur-fast: 0.12s;
+  --dur: 0.18s;
+  --dur-slow: 0.32s;
+
+  /* Type */
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'HarmonyOS Sans SC', 'MiSans', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'Cascadia Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* ---- Legacy aliases (older markup / inline styles still reference these) ---- */
+  --bg-root: var(--bg-app);
+  --bg-panel: var(--bg-surface);
+  --bg-elevated: var(--bg-surface);
+  --bg-glass-track: var(--bg-track);
+  --border-subtle: var(--border);
+  --text-primary: var(--text-1);
+  --text-secondary: var(--text-2);
+  --text-muted: var(--text-3);
+  --success-dot: #22c55e;
+  --radius-sm: var(--r-sm);
+  --radius-md: var(--r-md);
+  --radius-lg: var(--r-lg);
+  --specular-top: var(--inner-hi);
+}
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-app: #0c0c0f;
+  --bg-surface: #151519;
+  --bg-surface-2: #1b1b20;
+  --bg-sunken: #09090b;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --bg-track: rgba(255, 255, 255, 0.06);
+  --bg-overlay: rgba(0, 0, 0, 0.55);
+
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --divider: rgba(255, 255, 255, 0.055);
+
+  --text-1: #ececef;
+  --text-2: #a3a3ad;
+  --text-3: #6c6c77;
+
+  --accent: #7471ff;
+  --accent-hover: #8885ff;
+  --accent-soft: rgba(116, 113, 255, 0.14);
+  --accent-soft-2: rgba(116, 113, 255, 0.24);
+  --accent-ring: rgba(116, 113, 255, 0.38);
+  --accent-text: #a5a3ff;
+
+  --live: #ff3d5e;
+  --live-soft: rgba(255, 61, 94, 0.14);
+  --success: #3ddc84;
+  --success-soft: rgba(61, 220, 132, 0.12);
+  --warning: #f5b544;
+  --warning-soft: rgba(245, 181, 68, 0.13);
+  --danger: #ff6b6b;
+  --danger-soft: rgba(255, 107, 107, 0.13);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px -8px rgba(0, 0, 0, 0.6);
+  --shadow-3: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 28px 64px -12px rgba(0, 0, 0, 0.75);
+  --inner-hi: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+
+  --dot-color: rgba(255, 255, 255, 0.06);
+}

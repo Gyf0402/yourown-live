@@ -1178,6 +1178,7 @@ export function DirectPlayer({
               max={1}
               step={0.05}
               value={muted ? 0 : volume}
+              style={{ '--val': `${Math.round((muted ? 0 : volume) * 100)}%` } as React.CSSProperties}
               title={`音量 ${Math.round((muted ? 0 : volume) * 100)}%（滚轮也可微调）`}
               onChange={(e) => {
                 const next = Number(e.target.value);

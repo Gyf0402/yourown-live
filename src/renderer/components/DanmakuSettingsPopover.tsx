@@ -13,6 +13,12 @@ export const DANMAKU_MODE_OPTIONS: Array<{ id: DanmakuMode; label: string }> = [
   { id: 'chat', label: '迷你聊天流' },
 ];
 
+/** Inline CSS var driving the filled portion of custom range tracks. */
+function sliderFill(value: number, min: number, max: number): React.CSSProperties {
+  const pct = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
+  return { '--val': `${pct}%` } as React.CSSProperties;
+}
+
 interface DanmakuSettingsPopoverProps {
   variant: 'topbar' | 'player';
   area: DanmakuArea;
@@ -111,6 +117,7 @@ export function DanmakuSettingsPopover({
           max={100}
           step={5}
           value={Math.round(opacity * 100)}
+          style={sliderFill(Math.round(opacity * 100), 15, 100)}
           onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
         />
       </div>
@@ -127,6 +134,7 @@ export function DanmakuSettingsPopover({
           max={28}
           step={1}
           value={fontSize}
+          style={sliderFill(fontSize, 12, 28)}
           onChange={(e) => onChangeFontSize(Number(e.target.value))}
         />
       </div>
@@ -144,6 +152,7 @@ export function DanmakuSettingsPopover({
             max={160}
             step={10}
             value={Math.round(speed * 100)}
+            style={sliderFill(Math.round(speed * 100), 60, 160)}
             onChange={(e) => onChangeSpeed(Number(e.target.value) / 100)}
           />
         </div>

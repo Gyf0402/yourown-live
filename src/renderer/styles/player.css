@@ -1,0 +1,645 @@
+/* =============================================================================
+ * Direct player: video surface, bottom scrim controls, danmaku, composer
+ * ========================================================================== */
+
+.direct-player-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  outline: none;
+}
+
+.direct-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(1.012);
+  transition:
+    opacity 0.4s var(--ease),
+    transform 0.5s var(--spring);
+}
+
+.direct-video.is-ready {
+  opacity: 1;
+  transform: none;
+}
+
+.direct-video.fit-cover {
+  object-fit: cover;
+}
+
+/* ---------------------------------------------------------------------------
+ * Danmaku layers
+ * ------------------------------------------------------------------------ */
+.danmaku-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 12;
+  overflow: hidden;
+  pointer-events: none;
+  container-type: inline-size;
+  user-select: none;
+  transition:
+    opacity 0.16s ease,
+    height 0.2s ease;
+}
+
+.danmaku-item {
+  position: absolute;
+  left: 0;
+  white-space: nowrap;
+  font-size: clamp(14px, 2.2cqw, 22px);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+  color: #fff;
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.92),
+    1px 0 2px rgba(0, 0, 0, 0.85),
+    -1px 0 2px rgba(0, 0, 0, 0.85),
+    0 -1px 2px rgba(0, 0, 0, 0.85),
+    0 2px 6px rgba(0, 0, 0, 0.55);
+  will-change: transform;
+  animation-name: livehub-dm-fly;
+  animation-timing-function: linear;
+  animation-fill-mode: both;
+}
+
+.danmaku-layer.is-paused .danmaku-item,
+.direct-player-root.is-paused .danmaku-item {
+  animation-play-state: paused;
+}
+
+.danmaku-canvas-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  z-index: 12;
+  pointer-events: none;
+  user-select: none;
+  transition: height 0.2s var(--spring);
+}
+
+/* Mini chat stream */
+.danmaku-chat-panel {
+  position: absolute;
+  left: 10px;
+  bottom: 56px;
+  z-index: 13;
+  width: min(300px, 46%);
+  max-height: 44%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--r-md);
+  background: rgba(14, 14, 18, 0.5);
+  border: 1px solid var(--hud-border);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  transition:
+    opacity 0.18s ease,
+    background 0.18s ease;
+}
+
+.danmaku-chat-panel:hover {
+  background: rgba(14, 14, 18, 0.78);
+}
+
+.danmaku-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.danmaku-chat-row {
+  flex-shrink: 0;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.94);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+  word-break: break-word;
+}
+
+.danmaku-chat-user {
+  color: #b3b1ff;
+  font-weight: 600;
+}
+
+.danmaku-chat-empty {
+  padding: 2px 0;
+  font-size: 11.5px;
+  color: var(--hud-text-2);
+}
+
+.danmaku-chat-composer {
+  flex-shrink: 0;
+  padding: 6px 7px;
+  border-top: 1px solid var(--hud-border);
+  background: rgba(8, 8, 12, 0.4);
+}
+
+.danmaku-chat-composer-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.danmaku-chat-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hud-border);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 11.5px;
+  outline: none;
+  user-select: text;
+  transition:
+    border-color var(--dur) ease,
+    background var(--dur) ease;
+}
+
+.danmaku-chat-input::placeholder {
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.danmaku-chat-input:focus {
+  border-color: var(--hud-accent);
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.danmaku-chat-send-btn {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  color: #fff;
+  background: var(--accent);
+  transition:
+    opacity var(--dur) ease,
+    filter var(--dur) ease;
+}
+
+.danmaku-chat-send-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.danmaku-chat-send-btn:disabled {
+  opacity: 0.4;
+}
+
+.danmaku-chat-helper-btn {
+  width: 100%;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: var(--r-sm);
+  font-size: 11px;
+  font-weight: 500;
+  color: #d4d2ff;
+  background: rgba(116, 113, 255, 0.24);
+  border: 1px solid rgba(160, 158, 255, 0.3);
+  transition: background var(--dur) ease;
+}
+
+.danmaku-chat-helper-btn:hover {
+  background: rgba(116, 113, 255, 0.36);
+}
+
+.danmaku-chat-helper-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 1px 2px;
+  font-size: 10.5px;
+  color: var(--hud-text-2);
+}
+
+.danmaku-chat-switch-btn {
+  height: 22px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  color: var(--hud-text);
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--hud-border);
+  transition: background var(--dur) ease;
+}
+
+.danmaku-chat-switch-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+/* ---------------------------------------------------------------------------
+ * Center pause button & HUD toast
+ * ------------------------------------------------------------------------ */
+.direct-pause-center {
+  position: absolute;
+  z-index: 15;
+  width: 60px;
+  height: 60px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(20, 20, 24, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  animation: livehub-pop-in 0.26s var(--spring-bounce) backwards;
+  transition:
+    transform var(--dur) var(--spring),
+    background var(--dur) ease;
+}
+
+.direct-pause-center:hover {
+  transform: scale(1.07);
+  background: rgba(20, 20, 24, 0.72);
+}
+
+.direct-hud-toast {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 22;
+  transform: translate(-50%, -50%);
+  padding: 8px 16px;
+  border-radius: var(--r-pill);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(16, 16, 20, 0.78);
+  border: 1px solid var(--hud-border);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
+  pointer-events: none;
+  animation: livehub-fade-in 0.14s ease both;
+}
+
+/* ---------------------------------------------------------------------------
+ * Bottom control scrim (YouTube/Twitch style, revealed on hover)
+ * ------------------------------------------------------------------------ */
+.direct-controls-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 28px 10px 8px;
+  background: linear-gradient(0deg, rgba(0, 0, 0, 0.7) 0%, rgba(0, 0, 0, 0.32) 55%, transparent 100%);
+  color: var(--hud-text);
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition:
+    opacity 0.22s var(--ease),
+    transform 0.22s var(--ease);
+}
+
+.direct-player-root:hover .direct-controls-bar,
+.direct-player-root.is-paused .direct-controls-bar,
+.direct-player-root.dm-menu-open .direct-controls-bar,
+.direct-controls-bar:focus-within {
+  opacity: 1;
+  transform: none;
+}
+
+.direct-player-root:hover .direct-controls-bar > *,
+.direct-player-root.is-paused .direct-controls-bar > *,
+.direct-player-root.dm-menu-open .direct-controls-bar > *,
+.direct-controls-bar:focus-within > * {
+  pointer-events: auto;
+}
+
+/* While the danmaku menu/composer is open, lift the strip above the top HUD and fade the HUD */
+.direct-player-root.dm-menu-open .direct-controls-bar {
+  z-index: 26;
+}
+
+.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar {
+  opacity: 0 !important;
+}
+
+.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar > * {
+  pointer-events: none !important;
+}
+
+.direct-controls-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.direct-ctrl-btn {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  color: var(--hud-text);
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    transform var(--dur-fast) ease;
+}
+
+.direct-ctrl-btn:hover {
+  background: var(--hud-hover);
+}
+
+.direct-ctrl-btn:active {
+  transform: scale(0.92);
+}
+
+.direct-ctrl-btn.dm-active {
+  color: var(--hud-accent);
+}
+
+.direct-ctrl-btn.dm-active:hover {
+  background: rgba(139, 136, 255, 0.18);
+}
+
+.direct-volume-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+}
+
+/* Custom range sliders (--val is set inline as a percentage) */
+.direct-volume-slider,
+.dm-opacity-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 99px;
+  cursor: pointer;
+  outline: none;
+}
+
+.direct-volume-slider {
+  width: 76px;
+  background: linear-gradient(90deg, #fff 0 var(--val, 50%), rgba(255, 255, 255, 0.24) var(--val, 50%) 100%);
+}
+
+.dm-opacity-slider {
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0 var(--val, 50%),
+    var(--bg-active) var(--val, 50%) 100%
+  );
+}
+
+.direct-volume-slider::-webkit-slider-thumb,
+.dm-opacity-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  border: none;
+  box-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.15),
+    0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform var(--dur-fast) ease;
+}
+
+.direct-volume-slider:hover::-webkit-slider-thumb,
+.dm-opacity-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+.direct-live-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  margin-right: 4px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--hud-text);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.direct-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--live);
+  box-shadow: 0 0 0 2px rgba(255, 61, 94, 0.3);
+  animation: livehub-pulse 2s ease-in-out infinite;
+}
+
+.direct-dm-status-pill {
+  height: 24px;
+  padding: 0 9px;
+  margin-right: 4px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #ffe2a8;
+  background: rgba(245, 170, 40, 0.26);
+  transition: background var(--dur) ease;
+}
+
+.direct-dm-status-pill:hover {
+  background: rgba(245, 170, 40, 0.4);
+}
+
+.direct-dm-settings-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Narrow panes: trim secondary controls */
+@container pane (max-width: 460px) {
+  .direct-volume-slider {
+    width: 54px;
+  }
+
+  .direct-live-tag {
+    display: none;
+  }
+}
+
+@container pane (max-width: 340px) {
+  .direct-volume-slider {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Floating danmaku composer
+ * ------------------------------------------------------------------------ */
+.direct-dm-composer {
+  position: absolute;
+  left: 50%;
+  bottom: 56px;
+  z-index: 21;
+  transform: translateX(-50%);
+  width: min(440px, calc(100% - 24px));
+  padding: 6px;
+  border-radius: var(--r-lg);
+  background: var(--hud-bg-solid);
+  border: 1px solid var(--hud-border);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  /* centered via translateX(-50%), so only fade (a transform keyframe would undo centering) */
+  animation: livehub-fade-in 0.16s ease both;
+}
+
+.direct-dm-composer-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.direct-dm-composer-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 12.5px;
+  outline: none;
+  user-select: text;
+  transition:
+    border-color var(--dur) ease,
+    background var(--dur) ease;
+}
+
+.direct-dm-composer-input::placeholder {
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.direct-dm-composer-input:focus {
+  border-color: var(--hud-accent);
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.direct-dm-composer-send,
+.direct-dm-composer-action-btn.primary {
+  color: #fff;
+  background: var(--accent);
+  border: 1px solid transparent;
+}
+
+.direct-dm-composer-send {
+  height: 32px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px;
+  border-radius: var(--r-md);
+  font-size: 12px;
+  font-weight: 600;
+  transition:
+    filter var(--dur) ease,
+    opacity var(--dur) ease;
+}
+
+.direct-dm-composer-send:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.direct-dm-composer-send:disabled {
+  opacity: 0.45;
+}
+
+.direct-dm-composer-close {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  color: var(--hud-text-2);
+}
+
+.direct-dm-composer-close:hover {
+  color: #fff;
+  background: var(--hud-hover);
+}
+
+.direct-dm-composer-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 2px 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.direct-dm-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.direct-dm-composer-action-btn {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--hud-border);
+}
+
+.direct-dm-composer-action-btn:hover {
+  filter: brightness(1.12);
+}
