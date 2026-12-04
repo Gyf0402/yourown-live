@@ -91,7 +91,7 @@
   transition: height 0.2s var(--spring);
 }
 
-/* Mini chat stream */
+/* Mini chat stream (crisp high-opacity tint without constant 60fps video blur shader) */
 .danmaku-chat-panel {
   position: absolute;
   left: 10px;
@@ -103,17 +103,16 @@
   flex-direction: column;
   overflow: hidden;
   border-radius: var(--r-md);
-  background: rgba(14, 14, 18, 0.5);
+  background: rgba(14, 14, 18, 0.72);
   border: 1px solid var(--hud-border);
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   transition:
     opacity 0.18s ease,
     background 0.18s ease;
 }
 
 .danmaku-chat-panel:hover {
-  background: rgba(14, 14, 18, 0.78);
+  background: rgba(14, 14, 18, 0.86);
 }
 
 .danmaku-chat-scroll {
@@ -464,12 +463,26 @@
 }
 
 .direct-live-dot {
+  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--live);
-  box-shadow: 0 0 0 2px rgba(255, 61, 94, 0.3);
-  animation: livehub-pulse 2s ease-in-out infinite;
+}
+
+.direct-live-dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--live);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: livehub-pulse 2s ease-out infinite;
+}
+
+.direct-player-root:not(:hover):not(.is-paused) .direct-live-dot::after {
+  animation: none;
 }
 
 .direct-dm-status-pill {

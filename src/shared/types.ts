@@ -59,6 +59,12 @@ export interface Channel {
   createdAt: number;
 }
 
+export interface ChannelQuickOption {
+  id: string;
+  platform: ChannelPlatform;
+  name: string;
+}
+
 export interface PaneSlot {
   slotIndex: number;
   channelId: string | null;

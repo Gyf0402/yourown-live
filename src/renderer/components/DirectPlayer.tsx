@@ -42,6 +42,7 @@ interface DirectPlayerProps {
   volume?: number;
   fitMode?: VideoFitMode;
   isObscured?: boolean;
+  isPriorityPane?: boolean;
   suspended?: boolean;
   reloadToken: number;
   danmakuEnabled?: boolean;
@@ -86,6 +87,7 @@ export function DirectPlayer({
   volume: controlledVolume = 1,
   fitMode = 'contain',
   isObscured = false,
+  isPriorityPane = true,
   suspended = false,
   reloadToken,
   danmakuEnabled = true,
@@ -148,21 +150,72 @@ export function DirectPlayer({
   const composerRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
   const cooldownTimerRef = useRef<number | null>(null);
+  const volumeCommitTimerRef = useRef<number | null>(null);
+  const pendingVolumeCommitRef = useRef<number | null>(null);
+  const playerHoveredRef = useRef(false);
+  const latestBadgeTextRef = useRef<string>('FLV');
 
-  const volume = Math.max(0, Math.min(1, Number.isFinite(controlledVolume) ? controlledVolume : 1));
+  const propVolume = Math.max(0, Math.min(1, Number.isFinite(controlledVolume) ? controlledVolume : 1));
+  const [localVolume, setLocalVolume] = useState(propVolume);
+  const volume = localVolume;
   const mutedRef = useRef(muted);
   const volumeRef = useRef(volume);
+  const dmPanelOpenRef = useRef(dmPanelOpen);
+  const composerOpenRef = useRef(composerOpen);
   const userPausedRef = useRef(false);
   const onPlayingRef = useRef(onPlaying);
   const onStatsRef = useRef(onStats);
   const onErrorRef = useRef(onError);
   const onAutoReconnectRef = useRef(onAutoReconnect);
+  const onChangeVolumeRef = useRef(onChangeVolume);
   mutedRef.current = muted;
   volumeRef.current = volume;
+  dmPanelOpenRef.current = dmPanelOpen;
+  composerOpenRef.current = composerOpen;
   onPlayingRef.current = onPlaying;
   onStatsRef.current = onStats;
   onErrorRef.current = onError;
   onAutoReconnectRef.current = onAutoReconnect;
+  onChangeVolumeRef.current = onChangeVolume;
+
+  useEffect(() => {
+    if (volumeCommitTimerRef.current === null) {
+      setLocalVolume(propVolume);
+    }
+  }, [propVolume]);
+
+  const flushPendingVolumeCommit = useCallback(() => {
+    if (volumeCommitTimerRef.current !== null) {
+      window.clearTimeout(volumeCommitTimerRef.current);
+      volumeCommitTimerRef.current = null;
+    }
+    if (pendingVolumeCommitRef.current !== null) {
+      const val = pendingVolumeCommitRef.current;
+      pendingVolumeCommitRef.current = null;
+      onChangeVolumeRef.current?.(val);
+    }
+  }, []);
+
+  const commitVolumeSmooth = useCallback((next: number) => {
+    const clamped = Math.max(0, Math.min(1, next));
+    setLocalVolume(clamped);
+    volumeRef.current = clamped;
+    if (videoRef.current) {
+      videoRef.current.volume = clamped;
+    }
+    pendingVolumeCommitRef.current = clamped;
+    if (volumeCommitTimerRef.current !== null) {
+      window.clearTimeout(volumeCommitTimerRef.current);
+    }
+    volumeCommitTimerRef.current = window.setTimeout(() => {
+      volumeCommitTimerRef.current = null;
+      const val = pendingVolumeCommitRef.current;
+      pendingVolumeCommitRef.current = null;
+      if (val !== null) {
+        onChangeVolumeRef.current?.(val);
+      }
+    }, 240);
+  }, []);
 
   const showHud = useCallback((msg: string) => {
     setHudToast(msg);
@@ -240,8 +293,9 @@ export function DirectPlayer({
       if (cooldownTimerRef.current !== null) {
         window.clearTimeout(cooldownTimerRef.current);
       }
+      flushPendingVolumeCommit();
     };
-  }, []);
+  }, [flushPendingVolumeCommit]);
 
   const handleSendDanmaku = useCallback(
     async (rawText: string): Promise<SendDanmakuResult> => {
@@ -337,7 +391,7 @@ export function DirectPlayer({
     (delta: number) => {
       const base = mutedRef.current ? 0 : volumeRef.current;
       const next = Math.max(0, Math.min(1, Math.round((base + delta) * 20) / 20));
-      onChangeVolume?.(next);
+      commitVolumeSmooth(next);
       if (next > 0 && mutedRef.current) {
         onToggleMute();
       } else if (next === 0 && !mutedRef.current) {
@@ -345,7 +399,7 @@ export function DirectPlayer({
       }
       showHud(next === 0 ? '已静音' : `音量 ${Math.round(next * 100)}%`);
     },
-    [onChangeVolume, onToggleMute, showHud]
+    [commitVolumeSmooth, onToggleMute, showHud]
   );
 
   const captureFreezePoster = useCallback(() => {
@@ -517,6 +571,7 @@ export function DirectPlayer({
 
     video.muted = mutedRef.current;
     video.volume = volumeRef.current;
+    latestBadgeTextRef.current = activeProtocol;
     setLiveBadge(activeProtocol);
 
     const triggerSeamlessReconnect = (reason: string) => {
@@ -852,11 +907,20 @@ export function DirectPlayer({
       const resolution =
         v.videoWidth && v.videoHeight ? `${v.videoWidth}×${v.videoHeight}` : undefined;
       const resTag = v.videoHeight ? `${Math.min(v.videoWidth, v.videoHeight)}P` : '';
-      const nextBadge = [resTag, activeProtocol, latencySec !== null ? `${latencySec}s` : '']
+      const roundedLatency = latencySec !== null ? Math.round(latencySec) : null;
+      const nextBadge = [resTag, activeProtocol, roundedLatency !== null ? `${roundedLatency}s` : '']
         .filter(Boolean)
         .join(' · ');
-      setLiveBadge((prev) => (prev === nextBadge ? prev : nextBadge));
-      onStatsRef.current?.({ protocol: activeProtocol, latencySec, resolution });
+      latestBadgeTextRef.current = nextBadge;
+      const controlsVisible =
+        playerHoveredRef.current ||
+        userPausedRef.current ||
+        dmPanelOpenRef.current ||
+        composerOpenRef.current;
+      if (controlsVisible) {
+        setLiveBadge((prev) => (prev === nextBadge ? prev : nextBadge));
+      }
+      onStatsRef.current?.({ protocol: activeProtocol, latencySec: roundedLatency, resolution });
     }, 1500);
 
     return () => {
@@ -917,6 +981,14 @@ export function DirectPlayer({
         isIdleHidden ? 'is-idle' : ''
       } ${dmPanelOpen || composerOpen ? 'dm-menu-open' : ''}`}
       tabIndex={0}
+      onMouseEnter={() => {
+        playerHoveredRef.current = true;
+        const latest = latestBadgeTextRef.current;
+        setLiveBadge((prev) => (prev === latest ? prev : latest));
+      }}
+      onMouseLeave={() => {
+        playerHoveredRef.current = false;
+      }}
       onMouseMove={() => {
         if (isFullscreen) wakeControls();
       }}
@@ -1004,6 +1076,7 @@ export function DirectPlayer({
         enabled={danmakuEnabled && !suspended}
         paused={isPaused}
         isObscured={isObscured}
+        isPriorityPane={isPriorityPane}
         area={danmakuArea}
         opacity={danmakuOpacity}
         fontSize={danmakuFontSize}
@@ -1182,13 +1255,16 @@ export function DirectPlayer({
               title={`音量 ${Math.round((muted ? 0 : volume) * 100)}%（滚轮也可微调）`}
               onChange={(e) => {
                 const next = Number(e.target.value);
-                onChangeVolume?.(next);
+                commitVolumeSmooth(next);
                 if (next > 0 && muted) {
                   onToggleMute();
                 } else if (next === 0 && !muted) {
                   onToggleMute();
                 }
               }}
+              onMouseUp={flushPendingVolumeCommit}
+              onTouchEnd={flushPendingVolumeCommit}
+              onKeyUp={flushPendingVolumeCommit}
             />
           </div>
         </div>

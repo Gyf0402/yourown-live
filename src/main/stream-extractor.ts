@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { BrowserWindow } from 'electron';
+import vm from 'node:vm';
 import type { Session } from 'electron';
 import type {
   DirectStreamRequest,
@@ -1052,185 +1052,60 @@ async function extractBilibili(
   };
 }
 
-// Isolated sandboxed hidden renderer for Douyu ub98484234 signing (no Node access, idle auto-cleanup)
-let douyuSignerWin: BrowserWindow | null = null;
-let douyuSignerReady: Promise<BrowserWindow> | null = null;
-let douyuSignerIdleTimer: NodeJS.Timeout | null = null;
+// Zero-process sandboxed VM for Douyu ub98484234 signing + pre-compiled Context cache (zero V8 script churn)
+const DOUYU_ENC_CACHE_TTL_MS = 20 * 60 * 1000;
+const MAX_DOUYU_ENC_CONTEXTS = 32;
+const DOUYU_CALL_SCRIPT = new vm.Script('String(ub98484234(__rid, __did, __tt))');
 
-const PURE_JS_MD5_SOURCE = `
-function __md5(str) {
-  const bytes = new TextEncoder().encode(String(str));
-  const len = bytes.length;
-  const words = [];
-  for (let i = 0; i < len; i++) {
-    words[i >> 2] = (words[i >> 2] || 0) | (bytes[i] << ((i % 4) * 8));
-  }
-  words[len >> 2] = (words[len >> 2] || 0) | (0x80 << ((len % 4) * 8));
-  const totalWords = (((len + 8) >> 6) + 1) * 16;
-  while (words.length < totalWords) words.push(0);
-  words[totalWords - 2] = (len * 8) >>> 0;
-  words[totalWords - 1] = Math.floor((len * 8) / 0x100000000) >>> 0;
-
-  const K = [
-    0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
-    0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
-    0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
-    0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
-    0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
-    0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
-    0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
-    0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
-  ];
-  const S = [
-    7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
-    5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
-    4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
-    6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
-  ];
-
-  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-  for (let i = 0; i < words.length; i += 16) {
-    let A = a0, B = b0, C = c0, D = d0;
-    for (let j = 0; j < 64; j++) {
-      let F, g;
-      if (j < 16) { F = (B & C) | ((~B) & D); g = j; }
-      else if (j < 32) { F = (D & B) | ((~D) & C); g = (5 * j + 1) % 16; }
-      else if (j < 48) { F = B ^ C ^ D; g = (3 * j + 5) % 16; }
-      else { F = C ^ (B | (~D)); g = (7 * j) % 16; }
-      const sum = (A + F + K[j] + (words[i + g] >>> 0)) >>> 0;
-      A = D; D = C; C = B;
-      B = (B + ((sum << S[j]) | (sum >>> (32 - S[j])))) >>> 0;
-    }
-    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
-  }
-  const toHex = (n) => {
-    let out = '';
-    for (let k = 0; k < 4; k++) out += ((n >>> (k * 8)) & 0xff).toString(16).padStart(2, '0');
-    return out;
-  };
-  return toHex(a0) + toHex(b0) + toHex(c0) + toHex(d0);
+interface DouyuCompiledSigner {
+  ctx: vm.Context;
+  expiresAt: number;
 }
-window.CryptoJS = { MD5: (s) => ({ toString: () => __md5(s) }) };
-true;
-`;
 
-function touchDouyuSignerIdle(): void {
-  if (douyuSignerIdleTimer) clearTimeout(douyuSignerIdleTimer);
-  douyuSignerIdleTimer = setTimeout(() => {
-    douyuSignerIdleTimer = null;
-    if (douyuSignerWin && !douyuSignerWin.isDestroyed()) {
-      try {
-        douyuSignerWin.destroy();
-      } catch {
-        // Ignore
-      }
-      douyuSignerWin = null;
-    }
-  }, 20_000);
-}
+const douyuSignerCache = new Map<string, DouyuCompiledSigner>();
 
 export function cleanupStreamExtractor(): void {
-  if (douyuSignerIdleTimer) {
-    clearTimeout(douyuSignerIdleTimer);
-    douyuSignerIdleTimer = null;
-  }
-  if (douyuSignerWin && !douyuSignerWin.isDestroyed()) {
-    try {
-      douyuSignerWin.destroy();
-    } catch {
-      // Ignore
-    }
-    douyuSignerWin = null;
-  }
+  douyuSignerCache.clear();
 }
 
-async function getDouyuSignerWindow(): Promise<BrowserWindow> {
-  if (douyuSignerWin && !douyuSignerWin.isDestroyed()) {
-    touchDouyuSignerIdle();
-    return douyuSignerWin;
-  }
-  if (douyuSignerReady) return douyuSignerReady;
-
-  douyuSignerReady = (async () => {
-    const win = new BrowserWindow({
-      width: 64,
-      height: 64,
-      show: false,
-      webPreferences: {
-        partition: 'douyu-signer',
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        images: false,
+function compileDouyuSignerContext(jsCode: string, rid: string): vm.Context | null {
+  try {
+    const sandbox = Object.assign(Object.create(null) as Record<string, unknown>, {
+      __rid: rid,
+      __did: '',
+      __tt: 0,
+      CryptoJS: {
+        MD5: (s: unknown) => ({
+          toString: () => md5(String(s ?? '')),
+        }),
       },
     });
-    try {
-      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-      // Use about:blank instead of data:text/html to avoid Electron ERR_FAILED (-2) races
-      await win.loadURL('about:blank');
-      win.webContents.on('will-navigate', (event) => {
-        event.preventDefault();
-      });
-      win.webContents.on('render-process-gone', () => {
-        if (douyuSignerWin === win) douyuSignerWin = null;
-      });
-      await win.webContents.executeJavaScript(PURE_JS_MD5_SOURCE);
-    } catch (err) {
-      try {
-        if (!win.isDestroyed()) win.destroy();
-      } catch {
-        // Ignore
-      }
-      throw err;
-    }
-    win.on('closed', () => {
-      if (douyuSignerWin === win) douyuSignerWin = null;
-    });
-    douyuSignerWin = win;
-    touchDouyuSignerIdle();
-    return win;
-  })().finally(() => {
-    douyuSignerReady = null;
-  });
-
-  return douyuSignerReady;
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(jsCode, ctx, { timeout: 500 });
+    return ctx;
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      'stream',
+      `[douyu#${rid}] 签名脚本编译异常：${err instanceof Error ? err.message : String(err)}`
+    );
+    return null;
+  }
 }
 
-async function runDouyuSignInSandbox(
-  jsCode: string,
+function runDouyuSignWithContext(
+  ctx: vm.Context,
   rid: string,
   did: string,
   tt: number
-): Promise<string> {
+): string {
   try {
-    const win = await getDouyuSignerWindow();
-    touchDouyuSignerIdle();
-    const script = `${jsCode};\nString(ub98484234(${JSON.stringify(rid)}, ${JSON.stringify(did)}, ${tt}));`;
-    let timeoutTimer: NodeJS.Timeout | null = null;
-    let timedOut = false;
-    try {
-      const result = await Promise.race<string>([
-        win.webContents.executeJavaScript(script) as Promise<string>,
-        new Promise<string>((_, reject) => {
-          timeoutTimer = setTimeout(() => {
-            timedOut = true;
-            reject(new Error('斗鱼签名执行超时'));
-          }, 3000);
-        }),
-      ]);
-      touchDouyuSignerIdle();
-      return String(result || '');
-    } finally {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (timedOut && !win.isDestroyed()) {
-        try {
-          win.destroy();
-        } catch {
-          // Ignore
-        }
-        if (douyuSignerWin === win) douyuSignerWin = null;
-      }
-    }
+    const env = ctx as Record<string, unknown>;
+    env.__rid = rid;
+    env.__did = did;
+    env.__tt = tt;
+    const result = DOUYU_CALL_SCRIPT.runInContext(ctx, { timeout: 500 });
+    return String(result || '');
   } catch (err) {
     recordDiagnostic(
       'warn',
@@ -1316,12 +1191,39 @@ async function extractDouyu(
     };
   }
 
-  const encRes = await douyuFetchJson<{ data?: Record<string, string> }>(
-    `https://www.douyu.com/swf_api/homeH5Enc?rids=${encodeURIComponent(rid)}`
-  );
+  const getDouyuSigner = async (
+    forceRefresh = false
+  ): Promise<{ ctx: vm.Context | null; fromCache: boolean }> => {
+    const now = Date.now();
+    const cached = !forceRefresh ? douyuSignerCache.get(rid) : undefined;
+    if (cached && now < cached.expiresAt) {
+      // Promote MRU
+      douyuSignerCache.delete(rid);
+      douyuSignerCache.set(rid, cached);
+      return { ctx: cached.ctx, fromCache: true };
+    }
+    douyuSignerCache.delete(rid);
+    const encRes = await douyuFetchJson<{ data?: Record<string, string> }>(
+      `https://www.douyu.com/swf_api/homeH5Enc?rids=${encodeURIComponent(rid)}`
+    );
+    const freshCode = encRes?.data?.[`room${rid}`] || '';
+    if (!freshCode) {
+      return { ctx: null, fromCache: false };
+    }
+    const compiledCtx = compileDouyuSignerContext(freshCode, rid);
+    if (compiledCtx) {
+      while (douyuSignerCache.size >= MAX_DOUYU_ENC_CONTEXTS) {
+        const oldestKey = douyuSignerCache.keys().next().value;
+        if (!oldestKey) break;
+        douyuSignerCache.delete(oldestKey);
+      }
+      douyuSignerCache.set(rid, { ctx: compiledCtx, expiresAt: now + DOUYU_ENC_CACHE_TTL_MS });
+    }
+    return { ctx: compiledCtx, fromCache: false };
+  };
 
-  const jsCode = encRes?.data?.[`room${rid}`];
-  if (!jsCode) {
+  let { ctx: signerCtx, fromCache: usedCachedEnc } = await getDouyuSigner(false);
+  if (!signerCtx) {
     return {
       ok: false,
       platform: 'douyu',
@@ -1338,8 +1240,7 @@ async function extractDouyu(
   }
 
   const did = cookieDid || '10000000000000000000000000001501';
-  const tt = Math.floor(Date.now() / 1000);
-  const signQuery = await runDouyuSignInSandbox(jsCode, rid, did, tt);
+  let signQuery = runDouyuSignWithContext(signerCtx, rid, did, Math.floor(Date.now() / 1000));
 
   const targetRate = req.qualityId ?? (req.autoHighestQuality !== false ? '0' : '2');
   const targetCdn = req.lineId || '';
@@ -1368,9 +1269,20 @@ async function extractDouyu(
     });
   };
 
-  let playRes = await requestDouyuPlay(targetRate);
+  let playRes = signQuery ? await requestDouyuPlay(targetRate) : null;
+  if (usedCachedEnc && (!playRes || (playRes.error !== 0 && playRes.error !== -5))) {
+    douyuSignerCache.delete(rid);
+    const refreshed = await getDouyuSigner(true);
+    if (refreshed.ctx) {
+      signerCtx = refreshed.ctx;
+      signQuery = runDouyuSignWithContext(signerCtx, rid, did, Math.floor(Date.now() / 1000));
+      if (signQuery) {
+        playRes = await requestDouyuPlay(targetRate);
+      }
+    }
+  }
 
-  if (playRes?.error !== 0 || !playRes.data?.rtmp_url || !playRes.data?.rtmp_live) {
+  if (!playRes || playRes.error !== 0 || !playRes.data?.rtmp_url || !playRes.data?.rtmp_live) {
     const isOffline = playRes?.error === -5;
     return {
       ok: false,
@@ -1391,7 +1303,8 @@ async function extractDouyu(
   // probe intermediate bitrates from highest to lowest (e.g. 蓝光8M -> 蓝光4M -> 超清) until we unlock the sharpest stream.
   if (!req.qualityId && req.autoHighestQuality !== false && targetRate === '0') {
     const initialRates = playRes.data.multirates || [];
-    const curIdx = initialRates.findIndex((m) => m.rate === playRes.data?.rate);
+    const initialRateVal = playRes.data.rate;
+    const curIdx = initialRates.findIndex((m) => m.rate === initialRateVal);
     if (curIdx > 1) {
       const candidates = initialRates
         .slice(0, curIdx)

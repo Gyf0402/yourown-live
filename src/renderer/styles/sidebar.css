@@ -487,8 +487,19 @@ html[data-theme='dark'] .group-tab.active {
 }
 
 .live-dot.live {
+  position: relative;
   background: var(--live);
-  animation: livehub-pulse 2s ease-in-out infinite;
+}
+
+.live-dot.live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--live);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: livehub-pulse 2s ease-out infinite;
 }
 
 .live-dot.replay {

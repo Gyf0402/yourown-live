@@ -78,8 +78,8 @@
 }
 
 /* Pause invisible pulse animations when the sidebar is hidden */
-.sidebar-shell.collapsed .live-dot.live,
-.app-shell.is-player-fullscreen .live-dot.live,
+.sidebar-shell.collapsed .live-dot.live::after,
+.app-shell.is-player-fullscreen .live-dot.live::after,
 .sidebar-shell.collapsed .eq-bars i,
 .app-shell.is-player-fullscreen .eq-bars i {
   animation: none !important;
@@ -98,12 +98,14 @@
 }
 
 @keyframes livehub-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--live) 55%, transparent);
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
   }
-  50% {
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--live) 0%, transparent);
+  70%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
   }
 }
 
@@ -309,7 +311,9 @@
   .stream-loader-beam,
   .eq-bars i,
   .live-dot.live,
-  .direct-live-dot {
+  .live-dot.live::after,
+  .direct-live-dot,
+  .direct-live-dot::after {
     animation: none !important;
   }
 

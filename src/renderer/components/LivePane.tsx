@@ -37,6 +37,7 @@ import type {
   AuthStatusMap,
   Channel,
   ChannelPlatform,
+  ChannelQuickOption,
   DanmakuArea,
   DanmakuMode,
   DanmakuStatusEvent,
@@ -51,6 +52,31 @@ import type {
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
 import { DirectPlayer } from './DirectPlayer';
+
+// Singleton O(1) danmaku status dispatcher (1 IPC listener total across all 4 panes)
+const slotStatusListeners = new Map<number, (ev: DanmakuStatusEvent) => void>();
+let sharedStatusUnsub: (() => void) | null = null;
+
+function subscribeSlotDanmakuStatus(
+  slotIndex: number,
+  listener: (ev: DanmakuStatusEvent) => void
+): () => void {
+  slotStatusListeners.set(slotIndex, listener);
+  if (!sharedStatusUnsub && typeof window.livehub?.onDanmakuStatus === 'function') {
+    sharedStatusUnsub = window.livehub.onDanmakuStatus((ev) => {
+      slotStatusListeners.get(ev.slotIndex)?.(ev);
+    });
+  }
+  return () => {
+    if (slotStatusListeners.get(slotIndex) === listener) {
+      slotStatusListeners.delete(slotIndex);
+    }
+    if (slotStatusListeners.size === 0 && sharedStatusUnsub) {
+      sharedStatusUnsub();
+      sharedStatusUnsub = null;
+    }
+  };
+}
 
 const WEB_DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0';
@@ -250,7 +276,7 @@ interface LivePaneProps {
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
   slotReloadTick: number;
-  channels: Channel[];
+  channelOptions: ReadonlyArray<ChannelQuickOption>;
   webviewPreloadPath: string;
   autoHighestQuality: boolean;
   hideGiftEffects: boolean;
@@ -295,6 +321,7 @@ interface LivePaneProps {
     explicitPlatform?: ChannelPlatform | null
   ) => void;
   onLoadChannelInPane: (slotIndex: number, channel: Channel) => void;
+  onSelectChannelId: (slotIndex: number, channelId: string) => void;
   onToggleMute: (slotIndex: number) => void;
   onToggleSolo: (slotIndex: number) => void;
   onToggleMode: (slotIndex: number, mode: PaneViewMode) => void;
@@ -320,7 +347,7 @@ export const LivePane = memo(function LivePane({
   authStatus,
   reloadEpochs,
   slotReloadTick,
-  channels,
+  channelOptions,
   webviewPreloadPath,
   autoHighestQuality,
   hideGiftEffects,
@@ -345,6 +372,7 @@ export const LivePane = memo(function LivePane({
   onSelectPane,
   onLoadUrlInPane,
   onLoadChannelInPane,
+  onSelectChannelId,
   onToggleMute,
   onToggleSolo,
   onToggleMode,
@@ -661,14 +689,9 @@ export const LivePane = memo(function LivePane({
       return;
     }
 
-    const unsubStatus =
-      typeof window.livehub.onDanmakuStatus === 'function'
-        ? window.livehub.onDanmakuStatus((ev) => {
-            if (ev.slotIndex === pane.slotIndex) {
-              setDanmakuStatus(ev);
-            }
-          })
-        : () => {};
+    const unsubStatus = subscribeSlotDanmakuStatus(pane.slotIndex, (ev) => {
+      setDanmakuStatus(ev);
+    });
 
     void window.livehub.startDanmaku(pane.slotIndex, parsedTarget.platform, parsedTarget.roomId);
 
@@ -1905,20 +1928,21 @@ export const LivePane = memo(function LivePane({
           </div>
 
           <div className="pane-toolbar-right" onClick={(e) => e.stopPropagation()}>
-            {channels.length > 0 && (
+            {channelOptions.length > 0 && (
               <select
                 className="pane-btn pane-channel-select"
                 value={pane.channelId ?? ''}
                 onChange={(e) => {
-                  const chosen = channels.find((c) => c.id === e.target.value);
-                  if (chosen) onLoadChannelInPane(pane.slotIndex, chosen);
+                  if (e.target.value) {
+                    onSelectChannelId(pane.slotIndex, e.target.value);
+                  }
                 }}
                 title="快速切换收藏主播或网页"
               >
                 <option value="" disabled>
                   切换收藏
                 </option>
-                {channels.map((ch) => (
+                {channelOptions.map((ch) => (
                   <option key={ch.id} value={ch.id}>
                     [{getChannelPlatformMeta(ch.platform).shortName}] {ch.name}
                   </option>
@@ -2091,6 +2115,7 @@ export const LivePane = memo(function LivePane({
               volume={paneVolume}
               fitMode={paneFitMode}
               isObscured={isObscured}
+              isPriorityPane={isActive || isMaximized || isPlayerFullscreen || !canMaximize}
               suspended={hiddenSuspended}
               reloadToken={directStreamSeq}
               danmakuEnabled={localDanmakuOn}
@@ -2428,15 +2453,15 @@ export const LivePane = memo(function LivePane({
               </div>
             )}
             {quickError && <div className="form-hint">{quickError}</div>}
-            {channels.length > 0 && (
+            {channelOptions.length > 0 && (
               <div className="pane-quick-chips">
-                {channels.slice(0, 6).map((ch) => {
+                {channelOptions.slice(0, 6).map((ch) => {
                   const meta = getChannelPlatformMeta(ch.platform);
                   return (
                     <button
                       key={ch.id}
                       className="quick-channel-chip"
-                      onClick={() => onLoadChannelInPane(pane.slotIndex, ch)}
+                      onClick={() => onSelectChannelId(pane.slotIndex, ch.id)}
                     >
                       <span style={{ color: meta.color, fontWeight: 700 }}>{meta.shortName}</span>
                       <span>{ch.name}</span>
