@@ -15,6 +15,7 @@ export function supportsMseHevc(): boolean {
       return false;
     }
     cachedMseHevc =
+      MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L150.B0"') ||
       MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"') ||
       MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"') ||
       MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"') ||

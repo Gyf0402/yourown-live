@@ -1817,6 +1817,7 @@ async function resolveShortLiveInput(
     const result = await resolveDirectStream(req, liveSession);
     if (result.ok) {
       registerStreamHost(result.flvUrl, result.referer);
+      registerStreamHost(result.flvFallbackUrl, result.referer);
       registerStreamHost(result.hlsUrl, result.referer);
     }
     return result;

@@ -205,6 +205,7 @@ export interface DirectStreamResult {
   anchorName?: string;
   category?: string;
   flvUrl?: string;
+  flvFallbackUrl?: string;
   hlsUrl?: string;
   referer: string;
   qualities: StreamOptionItem[];

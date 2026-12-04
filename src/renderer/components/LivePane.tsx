@@ -472,6 +472,7 @@ export const LivePane = memo(function LivePane({
 
   const directQualityId = pane.preferredQualityId;
   const directLineId = pane.preferredLineId;
+  const supportsHevc = useMemo(() => supportsMseHevc(), []);
   const localDanmakuOn = pane.danmakuEnabled ?? danmakuEnabled;
   const paneVolume = pane.volume ?? 1;
   const paneFitMode: VideoFitMode = pane.fitMode ?? 'contain';
@@ -785,7 +786,7 @@ export const LivePane = memo(function LivePane({
           qualityId: directQualityId,
           lineId: effectiveLineId,
           autoHighestQuality,
-          supportsHevc: supportsMseHevc(),
+          supportsHevc,
           supportedCodecs: getClientFlvCodecCapabilities(),
         })
         .then((res) => {
@@ -884,6 +885,7 @@ export const LivePane = memo(function LivePane({
     directLineId,
     autoHighestQuality,
     directReloadTick,
+    supportsHevc,
     platformReloadEpoch,
     pane.slotIndex,
   ]);
@@ -2145,6 +2147,7 @@ export const LivePane = memo(function LivePane({
               isPlatformLoggedIn={isPlatformLoggedIn}
               streamKey={parsedTarget ? `${parsedTarget.platform}:${parsedTarget.roomId}` : pane.url || ''}
               flvUrl={directStream.flvUrl}
+              flvFallbackUrl={directStream.flvFallbackUrl}
               hlsUrl={directStream.hlsUrl}
               muted={effectiveMuted}
               volume={paneVolume}
