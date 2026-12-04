@@ -509,14 +509,7 @@ export function Sidebar({
           )}
         </div>
 
-        <div
-          className="group-tabs"
-          onWheel={(e) => {
-            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-              e.currentTarget.scrollLeft += e.deltaY;
-            }
-          }}
-        >
+        <div className="group-tabs">
           {groups.map((g) => {
             const canEditOrDelete = g !== '全部';
             const isRenamingThis = editingGroupTab === g;
