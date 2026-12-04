@@ -121,10 +121,12 @@ export function DirectPlayer({
 }: DirectPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const clickTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const controlsHoveredRef = useRef(false);
+  const playbackButtonHoveredRef = useRef(false);
+  const playbackButtonTimerRef = useRef<number | null>(null);
+  const [playbackButtonVisible, setPlaybackButtonVisible] = useState(false);
   const [useHlsFallback, setUseHlsFallback] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [pauseSuspended, setPauseSuspended] = useState(false);
@@ -248,6 +250,39 @@ export function DirectPlayer({
     scheduleIdleHide();
   }, [scheduleIdleHide]);
 
+  const hidePlaybackButton = useCallback(() => {
+    if (playbackButtonTimerRef.current !== null) {
+      window.clearTimeout(playbackButtonTimerRef.current);
+      playbackButtonTimerRef.current = null;
+    }
+    playbackButtonHoveredRef.current = false;
+    setPlaybackButtonVisible(false);
+  }, []);
+
+  const wakePlaybackButton = useCallback(() => {
+    if (playbackButtonTimerRef.current !== null) {
+      window.clearTimeout(playbackButtonTimerRef.current);
+      playbackButtonTimerRef.current = null;
+    }
+    setPlaybackButtonVisible(true);
+    if (!playbackButtonHoveredRef.current) {
+      playbackButtonTimerRef.current = window.setTimeout(() => {
+        playbackButtonTimerRef.current = null;
+        setPlaybackButtonVisible(false);
+      }, 2000);
+    }
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('blur', hidePlaybackButton);
+    return () => {
+      window.removeEventListener('blur', hidePlaybackButton);
+      if (playbackButtonTimerRef.current !== null) {
+        window.clearTimeout(playbackButtonTimerRef.current);
+      }
+    };
+  }, [hidePlaybackButton]);
+
   useEffect(() => {
     if (!isFullscreen) {
       if (idleTimerRef.current !== null) {
@@ -278,9 +313,6 @@ export function DirectPlayer({
 
   useEffect(() => {
     return () => {
-      if (clickTimerRef.current !== null) {
-        window.clearTimeout(clickTimerRef.current);
-      }
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
       }
@@ -983,13 +1015,16 @@ export function DirectPlayer({
       tabIndex={0}
       onMouseEnter={() => {
         playerHoveredRef.current = true;
+        wakePlaybackButton();
         const latest = latestBadgeTextRef.current;
         setLiveBadge((prev) => (prev === latest ? prev : latest));
       }}
       onMouseLeave={() => {
         playerHoveredRef.current = false;
+        hidePlaybackButton();
       }}
       onMouseMove={() => {
+        wakePlaybackButton();
         if (isFullscreen) wakeControls();
       }}
       onMouseDown={() => {
@@ -1017,7 +1052,10 @@ export function DirectPlayer({
           setDmPanelOpen(false);
           return;
         }
-        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        if (
+          target?.closest('button') || tag === 'input' || tag === 'textarea' ||
+          tag === 'select' || target?.isContentEditable
+        ) {
           return;
         }
         if (e.key === 'Enter' && platform) {
@@ -1027,8 +1065,8 @@ export function DirectPlayer({
           return;
         }
         if (e.code === 'Space') {
+          // Playback changes only through the center button, including its native keyboard action.
           e.preventDefault();
-          togglePlayPause();
         } else if (e.key === 'f' || e.key === 'F') {
           e.preventDefault();
           toggleFullscreen();
@@ -1047,23 +1085,8 @@ export function DirectPlayer({
         autoPlay
         playsInline
         muted={muted}
-        onClick={() => {
-          if (clickTimerRef.current !== null) {
-            window.clearTimeout(clickTimerRef.current);
-            clickTimerRef.current = null;
-            return;
-          }
-          clickTimerRef.current = window.setTimeout(() => {
-            clickTimerRef.current = null;
-            togglePlayPause();
-          }, 190);
-        }}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          if (clickTimerRef.current !== null) {
-            window.clearTimeout(clickTimerRef.current);
-            clickTimerRef.current = null;
-          }
           toggleFullscreen();
         }}
       />
@@ -1192,15 +1215,31 @@ export function DirectPlayer({
 
       {hudToast && <div className="direct-hud-toast">{hudToast}</div>}
 
-      {isPaused && (
-        <button
-          className="direct-pause-center"
-          onClick={togglePlayPause}
-          title="继续播放直播"
-        >
+      <button
+        type="button"
+        className={`direct-playback-center ${playbackButtonVisible ? 'is-visible' : ''}`}
+        aria-label={isPaused ? '继续播放直播' : '暂停直播'}
+        title={isPaused ? '继续播放直播' : '暂停直播'}
+        onMouseEnter={() => {
+          playbackButtonHoveredRef.current = true;
+          wakePlaybackButton();
+        }}
+        onMouseLeave={() => {
+          playbackButtonHoveredRef.current = false;
+          wakePlaybackButton();
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          togglePlayPause();
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        {isPaused ? (
           <Play size={26} fill="currentColor" style={{ marginLeft: 3 }} />
-        </button>
-      )}
+        ) : (
+          <Pause size={26} fill="currentColor" />
+        )}
+      </button>
 
       <div
         className="direct-controls-bar"
@@ -1220,14 +1259,6 @@ export function DirectPlayer({
         onDoubleClick={(e) => e.stopPropagation()}
       >
         <div className="direct-controls-group">
-          <button
-            className="direct-ctrl-btn"
-            onClick={togglePlayPause}
-            title={isPaused ? '继续播放 (Space)' : '暂停画面 (Space)'}
-          >
-            {isPaused ? <Play size={14} fill="currentColor" /> : <Pause size={14} />}
-          </button>
-
           <button
             className="direct-ctrl-btn"
             onClick={onReload}
