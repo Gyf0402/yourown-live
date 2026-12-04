@@ -181,3 +181,90 @@ test('offline rooms do not request a desktop player config', async (t) => {
   assert.deepEqual(result.qualities, []);
   assert.equal(calls.length, 0);
 });
+
+const tournamentRates = [
+  { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1, iCompatibleFlag: 24576, iHEVCBitRate: 14100 },
+  { iBitRate: 14000, sDisplayName: '2K', iCodecType: 1, iCompatibleFlag: 0, iHEVCBitRate: 14000 },
+  { iBitRate: 0, sDisplayName: '蓝光10M', iCodecType: 0, iCompatibleFlag: 0, iHEVCBitRate: 0 },
+  { iBitRate: 8000, sDisplayName: '蓝光8M', iCodecType: 0, iCompatibleFlag: 0, iHEVCBitRate: -1 },
+  { iBitRate: 4000, sDisplayName: '蓝光4M', iCodecType: 0, iCompatibleFlag: 0, iHEVCBitRate: -1 },
+];
+
+test('HEVC-capable clients unlock tournament SDR 2K above 蓝光10M while excluding HDR and keeping clean AVC fallback', async (t) => {
+  const { session } = mockSources(t, { desktop: desktopPage(tournamentRates) });
+  const result = await resolveDirectStream({ ...request, supportsHevc: true }, session);
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.qualities.map((q) => ({ id: q.id, label: q.label, active: q.active })),
+    [
+      { id: '14000', label: '2K', active: true },
+      { id: '0', label: '蓝光10M', active: false },
+      { id: '8000', label: '蓝光8M', active: false },
+      { id: '4000', label: '蓝光4M', active: false },
+    ]
+  );
+  assert.equal(new URL(result.flvUrl).pathname, '/live/test-stream-imgplus.flv');
+  assert.equal(new URL(result.flvUrl).searchParams.get('codec'), '265');
+  assert.equal(new URL(result.flvUrl).searchParams.get('ratio'), '14000');
+
+  assert.equal(result.flvFallbackQualityId, '0');
+  assert.equal(new URL(result.flvFallbackUrl).pathname, '/live/test-stream.flv');
+  assert.equal(new URL(result.flvFallbackUrl).searchParams.get('codec'), '264');
+  assert.equal(new URL(result.flvFallbackUrl).searchParams.has('ratio'), false);
+
+  assert.equal(new URL(result.hlsUrl).pathname, '/live/test-stream.m3u8');
+  assert.equal(new URL(result.hlsUrl).searchParams.get('codec'), '264');
+  assert.equal(new URL(result.hlsUrl).searchParams.has('ratio'), false);
+});
+
+test('tournament rooms respect autoHighestQuality=false and explicit 蓝光10M selection', async (t) => {
+  const { session } = mockSources(t, { desktop: desktopPage(tournamentRates) });
+  const secondTier = await resolveDirectStream(
+    { ...request, supportsHevc: true, autoHighestQuality: false },
+    session
+  );
+  assert.equal(secondTier.qualities.find((q) => q.active).id, '0');
+  assert.equal(secondTier.qualities.find((q) => q.active).label, '蓝光10M');
+  assert.equal(secondTier.flvFallbackQualityId, undefined);
+  assert.equal(new URL(secondTier.flvUrl).searchParams.get('codec'), '265');
+  assert.equal(new URL(secondTier.flvUrl).searchParams.has('ratio'), false);
+
+  const explicitOrigin = await resolveDirectStream(
+    { ...request, supportsHevc: true, qualityId: '0' },
+    session
+  );
+  assert.equal(explicitOrigin.qualities.find((q) => q.active).id, '0');
+  assert.equal(new URL(explicitOrigin.flvFallbackUrl).pathname, '/live/test-stream.flv');
+});
+
+test('incompatible or incomplete iCodecType=1 entries are excluded even on HEVC-capable clients', async (t) => {
+  const { session } = mockSources(t, {
+    desktop: desktopPage([
+      { iBitRate: 14100, sDisplayName: '2K HDR', iCodecType: 1, iCompatibleFlag: 24576, iHEVCBitRate: 14100 },
+      { iBitRate: 14200, sDisplayName: '未知兼容标志', iCodecType: 1, iHEVCBitRate: 14200 },
+      { iBitRate: 14300, sDisplayName: '无效码率', iCodecType: 1, iCompatibleFlag: 0, iHEVCBitRate: 0 },
+      ...desktopRates,
+    ]),
+  });
+  const result = await resolveDirectStream({ ...request, supportsHevc: true }, session);
+  assert.deepEqual(
+    result.qualities.map((q) => q.id),
+    desktopRates.map((r) => String(r.iBitRate))
+  );
+});
+
+test('HLS-only CDN node succeeds without throwing when FLV fields are empty', async (t) => {
+  const hlsOnlyCdn = {
+    ...cdn(),
+    sFlvUrl: '',
+    sFlvUrlSuffix: '',
+    sFlvAntiCode: '',
+  };
+  const { session } = mockSources(t, { desktop: desktopPage(tournamentRates, [hlsOnlyCdn]) });
+  const result = await resolveDirectStream({ ...request, supportsHevc: true }, session);
+  assert.equal(result.ok, true);
+  assert.equal(result.flvUrl, undefined);
+  assert.equal(result.flvFallbackUrl, undefined);
+  assert.equal(new URL(result.hlsUrl).pathname, '/live/test-stream.m3u8');
+  assert.equal(new URL(result.hlsUrl).searchParams.get('codec'), '264');
+});

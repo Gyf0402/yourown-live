@@ -444,6 +444,8 @@ export const LivePane = memo(function LivePane({
   const [directStream, setDirectStream] = useState<DirectStreamResult | null>(null);
   const [directReloadTick, setDirectReloadTick] = useState(0);
   const [directStreamSeq, setDirectStreamSeq] = useState(0);
+  const [fallbackResetSeq, setFallbackResetSeq] = useState(0);
+  const fallbackQualityIdRef = useRef<string | null>(null);
   const silentReconnectRef = useRef(false);
   const [directStats, setDirectStats] = useState<{
     protocol: 'FLV' | 'HLS';
@@ -616,6 +618,7 @@ export const LivePane = memo(function LivePane({
     stableLineIdRef.current = null;
     playingSinceRef.current = null;
     silentReconnectRef.current = false;
+    fallbackQualityIdRef.current = null;
     pendingQualityRef.current = null;
     if (retryTimerRef.current !== null) {
       window.clearTimeout(retryTimerRef.current);
@@ -647,6 +650,8 @@ export const LivePane = memo(function LivePane({
       stableLineIdRef.current = null;
       playingSinceRef.current = null;
       silentReconnectRef.current = false;
+      fallbackQualityIdRef.current = null;
+      setFallbackResetSeq((s) => s + 1);
       setDirectPlayError(null);
       setDirectReloadTick((n) => n + 1);
     } else if (webviewRef.current) {
@@ -793,7 +798,20 @@ export const LivePane = memo(function LivePane({
           if (cancelled) return;
           setDirectStream(res);
           setDirectStreamSeq((s) => s + 1);
-          setStreamOptions({ qualities: res.qualities || [], lines: res.lines || [] });
+          const fbId = fallbackQualityIdRef.current;
+          const preserveFallbackActive = Boolean(
+            fbId &&
+              res.flvFallbackUrl &&
+              res.flvFallbackQualityId === fbId &&
+              (res.qualities || []).some((q) => q.id === fbId)
+          );
+          if (!preserveFallbackActive) {
+            fallbackQualityIdRef.current = null;
+          }
+          const effectiveQualities = preserveFallbackActive
+            ? (res.qualities || []).map((q) => ({ ...q, active: q.id === fbId }))
+            : res.qualities || [];
+          setStreamOptions({ qualities: effectiveQualities, lines: res.lines || [] });
           if (res.anchorName || res.title) {
             const displayTitle = res.anchorName
               ? res.title && res.title !== res.anchorName
@@ -1380,6 +1398,8 @@ export const LivePane = memo(function LivePane({
       stableLineIdRef.current = null;
       playingSinceRef.current = null;
       silentReconnectRef.current = false;
+      fallbackQualityIdRef.current = null;
+      setFallbackResetSeq((s) => s + 1);
       setDirectPlayError(null);
       setDirectReloadTick((n) => n + 1);
       return;
@@ -1496,6 +1516,8 @@ export const LivePane = memo(function LivePane({
       stableLineIdRef.current = null;
       playingSinceRef.current = null;
       silentReconnectRef.current = false;
+      fallbackQualityIdRef.current = null;
+      setFallbackResetSeq((s) => s + 1);
       pendingQualityRef.current = chosen
         ? { id: chosen.id, label: chosen.label }
         : { id: labelOrId, label: labelOrId };
@@ -2157,6 +2179,7 @@ export const LivePane = memo(function LivePane({
               isPriorityPane={isActive || isMaximized || isPlayerFullscreen || !canMaximize}
               suspended={hiddenSuspended}
               reloadToken={directStreamSeq}
+              fallbackResetToken={fallbackResetSeq}
               danmakuEnabled={localDanmakuOn}
               danmakuArea={danmakuArea}
               danmakuOpacity={danmakuOpacity}
@@ -2196,6 +2219,21 @@ export const LivePane = memo(function LivePane({
               onReload={handleReload}
               isFullscreen={isPlayerFullscreen}
               onToggleFullscreen={() => onToggleFullscreen(pane.slotIndex)}
+              onFlvFallback={() => {
+                const fbId = directStream.flvFallbackQualityId;
+                if (fbId && streamOptions.qualities.some((q) => q.id === fbId)) {
+                  fallbackQualityIdRef.current = fbId;
+                  const fbLabel =
+                    streamOptions.qualities.find((q) => q.id === fbId)?.label || fbId;
+                  setStreamOptions((prev) => ({
+                    ...prev,
+                    qualities: prev.qualities.map((q) => ({ ...q, active: q.id === fbId })),
+                  }));
+                  showTempHint(`当前硬解异常，已自动切换兼容画质「${fbLabel}」`, 3200);
+                } else {
+                  showTempHint('当前硬解异常，已自动切换兼容 H.264 流', 3000);
+                }
+              }}
               onAutoReconnect={(reason) => {
                 if (reason === 'resume-from-pause') {
                   if (retryTimerRef.current !== null) {

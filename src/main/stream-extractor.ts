@@ -346,10 +346,15 @@ interface HuyaBitRate {
   iBitRate: number;
   sDisplayName: string;
   iCodecType?: number;
+  iCompatibleFlag?: number;
   iHEVCBitRate?: number;
 }
 
-async function fetchHuyaDesktopStream(roomId: string, liveSession: Session): Promise<{
+async function fetchHuyaDesktopStream(
+  roomId: string,
+  liveSession: Session,
+  hevcSupported: boolean
+): Promise<{
   cdnList: HuyaStreamInfo[];
   rateArray: HuyaBitRate[];
 } | null> {
@@ -386,13 +391,30 @@ async function fetchHuyaDesktopStream(roomId: string, liveSession: Session): Pro
           vMultiStreamInfo?: HuyaBitRate[];
         };
         const cdnList = (stream.data?.[0]?.gameStreamInfoList || []).filter(
-          (c) => Boolean(c.sFlvUrl || c.sHlsUrl)
+          (c) =>
+            Boolean(c.sFlvUrl && c.sFlvUrlSuffix && c.sFlvAntiCode) ||
+            Boolean(c.sHlsUrl && c.sHlsUrlSuffix && c.sHlsAntiCode)
         );
-        // Keep qualities with an H.264 fallback; HEVC-only/HDR tiers need separate handling.
-        const rateArray = (stream.vMultiStreamInfo || []).filter(
+        const allRates = stream.vMultiStreamInfo || [];
+        const hasAvcFallback = allRates.some(
           (r) => (r.iCodecType ?? 0) === 0 && Number.isFinite(r.iBitRate) && r.iBitRate >= 0
         );
-        return cdnList.length && rateArray.length ? { cdnList, rateArray } : null;
+        // Keep H.264 qualities plus (on HEVC-capable clients) explicit SDR HEVC-only tiers such as tournament 2K
+        // (`iCodecType === 1 && iCompatibleFlag === 0 && iHEVCBitRate > 0`), while excluding PQ HDR (`iCompatibleFlag !== 0`).
+        const rateArray = allRates.filter((r) => {
+          if (!Number.isFinite(r.iBitRate) || r.iBitRate < 0) return false;
+          if ((r.iCodecType ?? 0) === 0) return true;
+          return (
+            hevcSupported &&
+            r.iCodecType === 1 &&
+            r.iCompatibleFlag === 0 &&
+            r.iBitRate > 0 &&
+            typeof r.iHEVCBitRate === 'number' &&
+            Number.isFinite(r.iHEVCBitRate) &&
+            r.iHEVCBitRate > 0
+          );
+        });
+        return cdnList.length && hasAvcFallback && rateArray.length ? { cdnList, rateArray } : null;
       }
     }
   } catch {
@@ -454,12 +476,18 @@ async function extractHuya(
     };
   }
 
-  // Mobile rateArray can omit the origin label (e.g. 蓝光30M, bitrate 0) and PC-only tiers.
+  const hevcSupported = Boolean(req.supportedCodecs?.hevcFlv ?? req.supportsHevc);
+
+  // Mobile rateArray can omit the origin label (e.g. 蓝光30M, bitrate 0) and PC-only / 2K tiers.
   // Use the same Chromium session as platform login to read the desktop player's stream config.
-  const desktopStream = await fetchHuyaDesktopStream(req.roomId, liveSession);
-  const cdnList = desktopStream?.cdnList || (data.stream?.baseSteamInfoList || []).filter(
-    (c) => Boolean(c.sFlvUrl || c.sHlsUrl)
-  );
+  const desktopStream = await fetchHuyaDesktopStream(req.roomId, liveSession, hevcSupported);
+  const cdnList =
+    desktopStream?.cdnList ||
+    (data.stream?.baseSteamInfoList || []).filter(
+      (c) =>
+        Boolean(c.sFlvUrl && c.sFlvUrlSuffix && c.sFlvAntiCode) ||
+        Boolean(c.sHlsUrl && c.sHlsUrlSuffix && c.sHlsAntiCode)
+    );
   if (cdnList.length === 0) {
     return {
       ok: false,
@@ -477,15 +505,49 @@ async function extractHuya(
   }
 
   const rateArray = desktopStream?.rateArray || data.stream?.flv?.rateArray || [];
-  const zeroRate = rateArray.find((r) => r.iBitRate === 0);
-  const rawQualities: Array<{ id: string; label: string }> = [
-    { id: '0', label: zeroRate?.sDisplayName || '原画' },
-  ];
+  type HuyaTierMeta = {
+    id: string;
+    label: string;
+    hasAvc: boolean;
+    hevcBitrate?: number;
+  };
+  const tierMap = new Map<string, HuyaTierMeta>();
+  const rawQualities: HuyaTierMeta[] = [];
   for (const r of rateArray) {
     const id = String(r.iBitRate);
-    if (!rawQualities.some((q) => q.id === id)) {
-      rawQualities.push({ id, label: r.sDisplayName || `${r.iBitRate}K` });
+    const isAvc = (r.iCodecType ?? 0) === 0;
+    const validHevcBr =
+      typeof r.iHEVCBitRate === 'number' &&
+      Number.isFinite(r.iHEVCBitRate) &&
+      (id === '0' ? r.iHEVCBitRate >= 0 : r.iHEVCBitRate > 0)
+        ? r.iHEVCBitRate
+        : undefined;
+    const existing = tierMap.get(id);
+    if (existing) {
+      if (isAvc) existing.hasAvc = true;
+      if (existing.hevcBitrate === undefined && validHevcBr !== undefined) {
+        existing.hevcBitrate = validHevcBr;
+      }
+      if (!existing.label && r.sDisplayName) {
+        existing.label = r.sDisplayName;
+      }
+    } else {
+      const meta: HuyaTierMeta = {
+        id,
+        label: r.sDisplayName || (id === '0' ? '原画' : `${r.iBitRate}K`),
+        hasAvc: isAvc,
+        hevcBitrate: validHevcBr,
+      };
+      tierMap.set(id, meta);
+      rawQualities.push(meta);
     }
+  }
+  // Preserve desktop published order when `0` is already listed (e.g. tournament `2K (14000)` above `蓝光10M (0)`);
+  // synthesize `0` at the top only when absent (such as mobile `rateArray`).
+  if (!tierMap.has('0')) {
+    const synthZero: HuyaTierMeta = { id: '0', label: '原画', hasAvc: true };
+    tierMap.set('0', synthZero);
+    rawQualities.unshift(synthZero);
   }
 
   const selectedQualityId =
@@ -498,27 +560,37 @@ async function extractHuya(
   const selectedCdn =
     (req.lineId && cdnList.find((c) => c.sCdnType === req.lineId)) || cdnList[0];
 
-  // H.264 origin without '-imgplus' preserves the full source bitrate. The desktop player's
-  // HEVC imgplus stream has different processing and can look sharper at a lower bitrate.
-  // Keep H.264 as a fallback and for clients that cannot decode HEVC.
-  const hasHighBitrateTier = rateArray.some((r) => r.iBitRate >= 4000);
-  const effectiveStreamName =
-    selectedQualityId === '0' && hasHighBitrateTier
+  // Compute high-bitrate origin stripping strictly from AVC tiers so HEVC-only tiers never alter H.264 stream names.
+  const hasHighBitrateTier = rawQualities.some((q) => q.hasAvc && Number(q.id) >= 4000);
+  const selectedTier = tierMap.get(selectedQualityId);
+  // HEVC-only tiers (like tournament 2K `14000`) fall back to AVC origin (`0`), never polluting H.264 URLs with `ratio=14000`.
+  const avcFallbackQualityId = selectedTier?.hasAvc ? selectedQualityId : '0';
+  const effectiveAvcStreamName =
+    avcFallbackQualityId === '0' && hasHighBitrateTier
       ? selectedCdn.sStreamName.replace(/-imgplus$/, '')
       : selectedCdn.sStreamName;
 
-  const flvAnti = buildHuyaAntiCode(
-    effectiveStreamName,
-    selectedCdn.sFlvAntiCode,
-    selectedQualityId
-  );
-  const h264FlvUrl = `${selectedCdn.sFlvUrl.replace(/^http:/, 'https:')}/${effectiveStreamName}.${selectedCdn.sFlvUrlSuffix}?${flvAnti}`;
-  const selectedRate = rateArray.find((r) => String(r.iBitRate) === selectedQualityId);
-  const hevcBitrate = selectedRate?.iHEVCBitRate;
-  const hevcSupported = Boolean(req.supportedCodecs?.hevcFlv ?? req.supportsHevc);
+  let h264FlvUrl: string | undefined;
+  if (selectedCdn.sFlvUrl && selectedCdn.sFlvUrlSuffix && selectedCdn.sFlvAntiCode) {
+    const flvAnti = buildHuyaAntiCode(
+      effectiveAvcStreamName,
+      selectedCdn.sFlvAntiCode,
+      avcFallbackQualityId,
+      '264'
+    );
+    h264FlvUrl = `${selectedCdn.sFlvUrl.replace(/^http:/, 'https:')}/${effectiveAvcStreamName}.${selectedCdn.sFlvUrlSuffix}?${flvAnti}`;
+  }
+
+  const hevcBitrate = selectedTier?.hevcBitrate;
   const useHevc = Boolean(
-    hevcSupported && desktopStream &&
-    typeof hevcBitrate === 'number' && Number.isFinite(hevcBitrate) && hevcBitrate >= 0
+    hevcSupported &&
+      desktopStream &&
+      selectedCdn.sFlvUrl &&
+      selectedCdn.sFlvUrlSuffix &&
+      selectedCdn.sFlvAntiCode &&
+      typeof hevcBitrate === 'number' &&
+      Number.isFinite(hevcBitrate) &&
+      hevcBitrate >= 0
   );
   const flvUrl = useHevc
     ? `${selectedCdn.sFlvUrl.replace(/^http:/, 'https:')}/${selectedCdn.sStreamName}.${selectedCdn.sFlvUrlSuffix}?${buildHuyaAntiCode(selectedCdn.sStreamName, selectedCdn.sFlvAntiCode, String(hevcBitrate), '265')}`
@@ -527,11 +599,28 @@ async function extractHuya(
   let hlsUrl: string | undefined;
   if (selectedCdn.sHlsUrl && selectedCdn.sHlsUrlSuffix && selectedCdn.sHlsAntiCode) {
     const hlsAnti = buildHuyaAntiCode(
-      effectiveStreamName,
+      effectiveAvcStreamName,
       selectedCdn.sHlsAntiCode,
-      selectedQualityId
+      avcFallbackQualityId,
+      '264'
     );
-    hlsUrl = `${selectedCdn.sHlsUrl.replace(/^http:/, 'https:')}/${effectiveStreamName}.${selectedCdn.sHlsUrlSuffix}?${hlsAnti}`;
+    hlsUrl = `${selectedCdn.sHlsUrl.replace(/^http:/, 'https:')}/${effectiveAvcStreamName}.${selectedCdn.sHlsUrlSuffix}?${hlsAnti}`;
+  }
+
+  if (!flvUrl && !hlsUrl) {
+    return {
+      ok: false,
+      platform: 'huya',
+      roomId: req.roomId,
+      status: 'error',
+      title,
+      anchorName,
+      category,
+      referer,
+      qualities: [],
+      lines: [],
+      error: '未获取到虎牙可用协议流地址',
+    };
   }
 
   const qualities: StreamOptionItem[] = rawQualities.map((q) => ({
@@ -561,7 +650,10 @@ async function extractHuya(
     anchorName,
     category,
     flvUrl,
-    ...(useHevc ? { flvFallbackUrl: h264FlvUrl } : {}),
+    ...(useHevc && h264FlvUrl ? { flvFallbackUrl: h264FlvUrl } : {}),
+    ...(useHevc && h264FlvUrl && avcFallbackQualityId !== selectedQualityId
+      ? { flvFallbackQualityId: avcFallbackQualityId }
+      : {}),
     hlsUrl,
     referer,
     qualities,
@@ -889,7 +981,7 @@ async function extractBilibili(
     live_status?: number;
     playurl_info?: {
       playurl?: {
-        g_qn_desc?: Array<{ qn: number; desc: string; eotf?: number }>;
+        g_qn_desc?: Array<{ qn: number; desc: string; eotf?: number; hdr_type?: number }>;
         stream?: Array<{
           protocol_name: string;
           format: Array<{
@@ -900,6 +992,11 @@ async function extractBilibili(
               accept_qn: number[];
               base_url: string;
               url_info: Array<{ host: string; extra: string }>;
+              hdr_type?: number;
+              dolby_type?: number;
+              drm?: boolean;
+              video_codecs?: { base?: string };
+              video_color_info?: { colorspace?: string };
             }>;
           }>;
         }>;
@@ -912,7 +1009,10 @@ async function extractBilibili(
       ? Boolean(req.supportedCodecs.hevcFlv)
       : req.supportsHevc !== false;
   const supportsAv1 = Boolean(req.supportedCodecs?.av1Flv);
-  const fetchBiliPlayInfo = async (qnVal: string): Promise<BiliPlayInfoData | undefined> => {
+  const reqCodecs = ['0', ...(supportsHevc ? ['1'] : []), ...(supportsAv1 ? ['2'] : [])].join(',');
+  const fetchBiliPlayInfo = async (
+    qnVal: string
+  ): Promise<{ code?: number; message?: string; data?: BiliPlayInfoData } | null> => {
     const playQuery = buildBilibiliWbiQuery(
       {
         room_id: realRid,
@@ -922,19 +1022,23 @@ async function extractBilibili(
         platform: 'web',
         protocol: '0,1',
         format: '0,1,2',
-        codec: supportsHevc || supportsAv1 ? '0,1,2' : '0',
+        codec: reqCodecs,
         dolby: 5,
         panorama: 1,
         ptype: 8,
       },
       wbiKeys
     );
-    const playResp = await sessionFetchWithTimeout(
-      liveSession,
-      `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${playQuery}`,
-      5500
-    ).then((r) => r.json());
-    return (playResp as { code?: number; data?: BiliPlayInfoData })?.data;
+    try {
+      const playResp = await sessionFetchWithTimeout(
+        liveSession,
+        `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${playQuery}`,
+        5500
+      ).then((r) => r.json());
+      return (playResp as { code?: number; message?: string; data?: BiliPlayInfoData }) || null;
+    } catch {
+      return null;
+    }
   };
 
   type CodecEntry = {
@@ -943,6 +1047,8 @@ async function extractBilibili(
     currentQn: number;
     acceptQn: number[];
     urls: string[];
+    isHdr: boolean;
+    drm: boolean;
   };
 
   const requestedQnNum = req.qualityId ? Number(req.qualityId) : NaN;
@@ -967,12 +1073,21 @@ async function extractBilibili(
       return codecPriority(a.codecName) - codecPriority(b.codecName);
     });
 
+  const canPlayCodec = (codecName: string) =>
+    codecName === 'avc' ||
+    (codecName === 'hevc' && supportsHevc) ||
+    (codecName === 'av1' && supportsAv1);
+
   const parseBiliStreams = (data: BiliPlayInfoData | undefined) => {
     const playurl = data?.playurl_info?.playurl;
     const descMap = new Map<number, string>();
+    const hdrQnSet = new Set<number>();
     for (const item of playurl?.g_qn_desc || []) {
       if (!descMap.has(item.qn) || item.eotf === 0) {
         descMap.set(item.qn, item.desc);
+      }
+      if ((item.eotf ?? 0) > 0 || (item.hdr_type ?? 0) > 0) {
+        hdrQnSet.add(item.qn);
       }
     }
     const flvEntries: CodecEntry[] = [];
@@ -984,56 +1099,108 @@ async function extractBilibili(
             .sort((a, b) => scoreBilibiliHost(a.host) - scoreBilibiliHost(b.host))
             .map((u) => `${u.host}${cd.base_url}${u.extra}`);
           if (sortedUrls.length === 0) continue;
+          const isHdr = Boolean(
+            (cd.hdr_type && cd.hdr_type > 0) ||
+              (cd.dolby_type && cd.dolby_type > 0) ||
+              /pq|hlg|2020/i.test(cd.video_color_info?.colorspace || '') ||
+              /^(hvc1|hev1)\.2\./i.test(cd.video_codecs?.base || '') ||
+              hdrQnSet.has(cd.current_qn)
+          );
           const entry: CodecEntry = {
             formatName: fmt.format_name,
             codecName: cd.codec_name,
             currentQn: cd.current_qn,
             acceptQn: cd.accept_qn || [],
             urls: sortedUrls,
+            isHdr,
+            drm: Boolean(cd.drm),
           };
           if (fmt.format_name === 'flv') flvEntries.push(entry);
           else hlsEntries.push(entry);
         }
       }
     }
-    // Pre-filter playable entries per MSE codec capability (AVC always, HEVC/AV1 when MSE supports it)
-    const canPlayCodec = (codecName: string) =>
-      codecName === 'avc' ||
-      (codecName === 'hevc' && supportsHevc) ||
-      (codecName === 'av1' && supportsAv1);
-    const usableFlvEntries = flvEntries.some((e) => canPlayCodec(e.codecName))
-      ? flvEntries.filter((e) => canPlayCodec(e.codecName))
-      : flvEntries;
-    const usableHlsEntries = hlsEntries.some((e) => canPlayCodec(e.codecName))
-      ? hlsEntries.filter((e) => canPlayCodec(e.codecName))
-      : hlsEntries;
+
+    // Strictly exclude DRM and unsupported codecs across both protocols (never resurrect unplayable codecs).
+    // In automatic mode, also exclude 10-bit PQ HDR / Dolby streams so 8-bit SDR displays never gray-wash or fail decode.
+    const codecCompatibleFlv = flvEntries.filter((e) => !e.drm && canPlayCodec(e.codecName));
+    const codecCompatibleHls = hlsEntries.filter((e) => !e.drm && canPlayCodec(e.codecName));
+    const sdrFlv = codecCompatibleFlv.filter((e) => !e.isHdr);
+    const sdrHls = codecCompatibleHls.filter((e) => !e.isHdr);
+    const allowHdrExplicit =
+      hasExplicitReqQn &&
+      [...codecCompatibleFlv, ...codecCompatibleHls].some((e) => e.currentQn === requestedQnNum && e.isHdr);
+    const usableFlvEntries = allowHdrExplicit ? codecCompatibleFlv : sdrFlv;
+    const usableHlsEntries = allowHdrExplicit ? codecCompatibleHls : sdrHls;
+
     const flvCodec = sortBestEntry(usableFlvEntries, false)[0];
     const hlsCodec = sortBestEntry(usableHlsEntries, true)[0];
     const flvExactMatch = Boolean(hasExplicitReqQn && flvCodec && flvCodec.currentQn === requestedQnNum);
     const hlsExactMatch = Boolean(hasExplicitReqQn && hlsCodec && hlsCodec.currentQn === requestedQnNum);
-    const flvUnsupportedCodec = Boolean(flvCodec && !canPlayCodec(flvCodec.codecName));
     const useHlsAsPrimary = Boolean(
       hlsCodec &&
         (!flvCodec ||
-          (flvUnsupportedCodec && hlsCodec.currentQn >= flvCodec.currentQn) ||
           (hlsExactMatch && !flvExactMatch) ||
           (!flvExactMatch && hlsCodec.currentQn > flvCodec.currentQn))
     );
     const primary = useHlsAsPrimary ? hlsCodec : flvCodec || hlsCodec;
-    const allAcceptQns = Array.from(
-      new Set([...flvEntries, ...hlsEntries].flatMap((e) => e.acceptQn))
-    ).sort((a, b) => b - a);
-    return { descMap, flvEntries, hlsEntries, flvCodec, hlsCodec, useHlsAsPrimary, primary, allAcceptQns };
+
+    const rawPlayableAcceptQns = Array.from(
+      new Set([...codecCompatibleFlv, ...codecCompatibleHls].flatMap((e) => e.acceptQn))
+    ).filter((qn) => {
+      if (hdrQnSet.has(qn) && (!hasExplicitReqQn || qn !== requestedQnNum)) return false;
+      if (!supportsHevc && !supportsAv1 && qn > 10000) return false;
+      return true;
+    });
+    if (primary && !rawPlayableAcceptQns.includes(primary.currentQn)) {
+      rawPlayableAcceptQns.push(primary.currentQn);
+    }
+    const allAcceptQns = rawPlayableAcceptQns.sort((a, b) => b - a);
+
+    return {
+      descMap,
+      flvEntries,
+      hlsEntries,
+      usableFlvEntries,
+      usableHlsEntries,
+      flvCodec,
+      hlsCodec,
+      useHlsAsPrimary,
+      primary,
+      allAcceptQns,
+    };
   };
 
-  // Step 2: Request getRoomPlayInfo with real long room_id, codec=0,1,2 (AVC/HEVC/AV1), WBI signature, and full Chromium session cookies.
-  let playData = await fetchBiliPlayInfo(targetQn);
+  // Step 2: Request getRoomPlayInfo with real long room_id, supported codecs, WBI signature, and full Chromium session cookies.
+  const firstPlayEnvelope = await fetchBiliPlayInfo(targetQn);
+  let playData = firstPlayEnvelope?.data;
 
   const title = infoData?.title;
   const uid = playData?.uid ?? infoData?.uid ?? cachedRid?.uid;
   const liveStatus = playData?.live_status ?? infoData?.live_status;
 
-  if (!playData || liveStatus !== 1) {
+  // Distinguish transient API error/rate-limit on a confirmed-live room (`infoData.live_status === 1`) from genuine offline!
+  if (!playData || (firstPlayEnvelope?.code !== undefined && firstPlayEnvelope.code !== 0)) {
+    const anchorName = await getBilibiliAnchorName(uid);
+    const confirmedLive = infoData?.live_status === 1;
+    return {
+      ok: false,
+      platform: 'bilibili',
+      roomId: req.roomId,
+      status: confirmedLive ? 'error' : 'offline',
+      title,
+      anchorName,
+      category,
+      referer,
+      qualities: [],
+      lines: [],
+      error: confirmedLive
+        ? firstPlayEnvelope?.message || 'B站播放接口响应异常，正在重试'
+        : '主播暂未开播',
+    };
+  }
+
+  if (liveStatus !== 1) {
     const anchorName = await getBilibiliAnchorName(uid);
     return {
       ok: false,
@@ -1053,32 +1220,45 @@ async function extractBilibili(
   let parsedStreams = parseBiliStreams(playData);
 
   // Guard against Bilibili's classic getRoomPlayInfo fallback bug: requesting qn=30000 on a room whose
-  // accept_qn only goes up to 10000/20000 (or 250/400 when logged out) can silently drop to qn=150/250.
-  // Retry with the exact highest supported qn from accept_qn so we never settle for a blurry fallback!
-  if (!hasExplicitReqQn && req.autoHighestQuality !== false && parsedStreams.primary && parsedStreams.allAcceptQns.length > 0) {
-    const currentQn = parsedStreams.primary.currentQn;
+  // accept_qn only goes up to 10000/20000 (or 250/400 when logged out, or where 30000 is PQ HDR) can drop
+  // to qn=150/250 or return only HDR. Retry with the highest supported SDR playable qn from accept_qn!
+  if (
+    !hasExplicitReqQn &&
+    req.autoHighestQuality !== false &&
+    parsedStreams.allAcceptQns.length > 0
+  ) {
+    const currentQn = parsedStreams.primary?.currentQn ?? -1;
     const retryCandidates = parsedStreams.allAcceptQns
       .filter((qn) => qn > currentQn && String(qn) !== targetQn && (hasSessdata || qn <= 400))
       .slice(0, 2);
     for (const candidateQn of retryCandidates) {
-      try {
-        const upgradedData = await fetchBiliPlayInfo(String(candidateQn));
-        const upgraded = parseBiliStreams(upgradedData);
-        if (upgraded.primary && upgraded.primary.currentQn > parsedStreams.primary.currentQn) {
-          playData = upgradedData;
-          parsedStreams = upgraded;
-          if (upgraded.primary.currentQn >= candidateQn) break;
-        }
-      } catch {
-        // Keep best stream obtained so far
+      const upgradedEnv = await fetchBiliPlayInfo(String(candidateQn));
+      if (!upgradedEnv?.data || (upgradedEnv.code !== undefined && upgradedEnv.code !== 0)) continue;
+      const upgraded = parseBiliStreams(upgradedEnv.data);
+      const prevQn = parsedStreams.primary?.currentQn ?? -1;
+      if (upgraded.primary && upgraded.primary.currentQn > prevQn) {
+        playData = upgradedEnv.data;
+        parsedStreams = upgraded;
+        if (upgraded.primary.currentQn >= candidateQn) break;
       }
     }
   }
 
-  const { descMap, flvEntries, hlsEntries, flvCodec, hlsCodec, useHlsAsPrimary, primary } = parsedStreams;
+  const {
+    descMap,
+    usableFlvEntries,
+    usableHlsEntries,
+    flvCodec,
+    hlsCodec,
+    useHlsAsPrimary,
+    primary,
+    allAcceptQns,
+  } = parsedStreams;
 
   if (!primary) {
     const anchorName = await getBilibiliAnchorName(uid);
+    const hadRawStreams =
+      parsedStreams.flvEntries.length > 0 || parsedStreams.hlsEntries.length > 0;
     return {
       ok: false,
       platform: 'bilibili',
@@ -1086,18 +1266,16 @@ async function extractBilibili(
       status: 'error',
       title,
       anchorName,
+      category,
       referer,
       qualities: [],
       lines: [],
-      error: '未获取到 B站可用直播流',
+      error: hadRawStreams ? '当前设备不支持该直播间的视频编码格式' : '未获取到 B站可用直播流',
     };
   }
 
-  const activeCodec = useHlsAsPrimary ? hlsCodec : flvCodec;
-  const maxLines = Math.max(
-    useHlsAsPrimary ? 0 : flvCodec?.urls.length || 0,
-    hlsCodec?.urls.length || 0
-  );
+  const activeCodec = primary;
+  const maxLines = Math.max(1, activeCodec.urls.length);
   let lineIdx = Math.min(
     Math.max(0, Number.parseInt(req.lineId || '0', 10) || 0),
     Math.max(0, maxLines - 1)
@@ -1109,10 +1287,10 @@ async function extractBilibili(
     cachedFastBiliHost = null;
   }
   // Run anchor-name lookup in parallel with CDN racing so metadata adds 0ms to startup!
-  const shouldRace = !req.lineId && Boolean(activeCodec && activeCodec.urls.length > 1);
+  const shouldRace = !req.lineId && activeCodec.urls.length > 1;
   const [anchorName, raced] = await Promise.all([
     getBilibiliAnchorName(uid),
-    shouldRace && activeCodec
+    shouldRace
       ? raceFastestBilibiliUrl(activeCodec.urls, {
           'User-Agent': DESKTOP_UA,
           Referer: referer,
@@ -1133,14 +1311,33 @@ async function extractBilibili(
   const flvUrl = useHlsAsPrimary
     ? undefined
     : fastestActiveUrl || flvCodec?.urls[Math.min(lineIdx, flvCodec.urls.length - 1)];
+
+  // When primary stream is non-AVC (whether FLV HEVC/AV1 or HLS HEVC/AV1), keep same-packet SDR AVC FLV/HLS ready for decode fallback!
+  const bestAvcFlv = sortBestEntry(
+    usableFlvEntries.filter((e) => e.codecName === 'avc' && !e.isHdr),
+    false
+  )[0];
+  const bestAvcHls = sortBestEntry(
+    usableHlsEntries.filter((e) => e.codecName === 'avc' && !e.isHdr),
+    true
+  )[0];
+  const primaryIsNonAvc = primary.codecName !== 'avc';
+  const flvFallbackUrl =
+    primaryIsNonAvc && bestAvcFlv
+      ? bestAvcFlv.urls[Math.min(lineIdx, bestAvcFlv.urls.length - 1)]
+      : undefined;
+  const flvFallbackQualityId =
+    flvFallbackUrl && bestAvcFlv && bestAvcFlv.currentQn !== primary.currentQn
+      ? String(bestAvcFlv.currentQn)
+      : undefined;
+
+  const secondaryHlsEntry =
+    !useHlsAsPrimary && primaryIsNonAvc && bestAvcHls ? bestAvcHls : hlsCodec;
   const hlsUrl = useHlsAsPrimary
     ? fastestActiveUrl || hlsCodec?.urls[Math.min(lineIdx, hlsCodec.urls.length - 1)]
-    : hlsCodec?.urls[Math.min(lineIdx, hlsCodec.urls.length - 1)];
+    : secondaryHlsEntry?.urls[Math.min(lineIdx, secondaryHlsEntry.urls.length - 1)];
 
-  const allAcceptQns = Array.from(
-    new Set([...flvEntries, ...hlsEntries].flatMap((e) => e.acceptQn))
-  ).sort((a, b) => b - a);
-  const displayQns = allAcceptQns.length > 0 ? allAcceptQns : primary.acceptQn;
+  const displayQns = allAcceptQns.length > 0 ? allAcceptQns : [primary.currentQn];
 
   const qualities: StreamOptionItem[] = displayQns.map((qn) => ({
     id: String(qn),
@@ -1150,8 +1347,7 @@ async function extractBilibili(
   }));
 
   const lines: StreamOptionItem[] = Array.from({ length: maxLines }, (_, i) => {
-    const sampleUrl =
-      (useHlsAsPrimary ? hlsCodec?.urls[i] : flvCodec?.urls[i] || hlsCodec?.urls[i]) || '';
+    const sampleUrl = activeCodec.urls[i] || '';
     return {
       id: String(i),
       label: labelBilibiliUrl(sampleUrl, i),
@@ -1174,6 +1370,8 @@ async function extractBilibili(
     anchorName,
     category,
     flvUrl,
+    ...(flvFallbackUrl ? { flvFallbackUrl } : {}),
+    ...(flvFallbackQualityId ? { flvFallbackQualityId } : {}),
     hlsUrl,
     referer,
     qualities,
@@ -1522,6 +1720,7 @@ function buildDouyinEnterUrl(webRid: string): string {
 async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResult> {
   const referer = `https://live.douyin.com/${req.roomId}`;
   const supportsHevc = Boolean(req.supportedCodecs?.hevcFlv ?? req.supportsHevc);
+  const supportsAv1 = Boolean(req.supportedCodecs?.av1Flv);
 
   type DouyinEnterResponse = {
     status_code?: number;
@@ -1630,7 +1829,12 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   const bitrateMap = new Map<string, number>();
   const levelMap = new Map<string, number>();
   const labelMap = new Map<string, string>();
-  const h265OnlySet = new Set<string>();
+  const nonAvcOnlySet = new Set<string>();
+  const flvMainNonAvcSet = new Set<string>();
+  const flvBackupNonAvcSet = new Set<string>();
+  const hlsMainNonAvcSet = new Set<string>();
+  const hlsBackupNonAvcSet = new Set<string>();
+  const confirmedAvcFlvMap = new Map<string, string>();
 
   const toHttps = (u?: string) => (u ? u.replace(/^http:\/\//i, 'https://') : undefined);
   const parseSdkParams = (raw?: string): { vbitrate?: number; VCodec?: string; resolution?: string; fps?: number } => {
@@ -1642,11 +1846,23 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     }
   };
   const isHevcCodec = (vcodec?: string) => Boolean(vcodec && /265|hevc|bytevc1/i.test(vcodec));
+  const isAv1Codec = (vcodec?: string) => Boolean(vcodec && /av1/i.test(vcodec));
+  const isConfirmedAvcCodec = (vcodec?: string) => Boolean(vcodec && /264|avc/i.test(vcodec));
+  const canPlayNodeCodec = (vcodec?: string) => {
+    if (isAv1Codec(vcodec)) return supportsAv1;
+    if (isHevcCodec(vcodec)) return supportsHevc;
+    return true;
+  };
 
   const optionQualities = room.stream_url?.live_core_sdk_data?.pull_data?.options?.qualities || [];
   const optionEnabledKeys = new Set<string>();
+  const disabledKeys = new Set<string>();
   for (const q of optionQualities) {
-    if (!q.sdk_key || q.sdk_key === 'ao' || q.disable === 1) continue;
+    if (!q.sdk_key || q.sdk_key === 'ao') continue;
+    if (q.disable === 1) {
+      disabledKeys.add(q.sdk_key);
+      continue;
+    }
     optionEnabledKeys.add(q.sdk_key);
     if (typeof q.level === 'number' && Number.isFinite(q.level)) {
       levelMap.set(q.sdk_key, q.level);
@@ -1655,64 +1871,102 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
       bitrateMap.set(q.sdk_key, q.v_bit_rate);
     }
     if (q.name?.trim()) {
-      const fpsTag = q.fps && q.fps >= 50 && !/60|帧/.test(q.name) ? ' 60帧' : '';
+      const fpsTag =
+        q.fps && q.fps >= 50 && !/\d+\s*帧|fps/i.test(q.name)
+          ? ` ${Math.round(q.fps)}帧`
+          : '';
       labelMap.set(q.sdk_key, `${q.name.trim()}${fpsTag}`);
     }
   }
 
   const sdkRaw = room.stream_url?.live_core_sdk_data?.pull_data?.stream_data;
+  let sawSdkStreamEntries = false;
   if (sdkRaw) {
     try {
       const parsed = JSON.parse(sdkRaw) as {
         data?: Record<string, { main?: DouyinNode; backup?: DouyinNode }>;
       };
       for (const [key, val] of Object.entries(parsed.data || {})) {
-        if (key === 'ao') continue;
+        if (key === 'ao' || disabledKeys.has(key)) continue;
         // Skip hidden ultra-low 360p 'md' tier when Douyin's own options.qualities excludes it
         if (key === 'md' && optionEnabledKeys.size > 0 && !optionEnabledKeys.has('md')) continue;
 
         const hasMain = Boolean(val?.main?.flv || val?.main?.hls);
         const hasBak = Boolean(val?.backup?.flv || val?.backup?.hls);
+        if (hasMain || hasBak) sawSdkStreamEntries = true;
         const mainSp = parseSdkParams(val?.main?.sdk_params);
         const bakSp = parseSdkParams(val?.backup?.sdk_params);
-        const mainHevc = hasMain && isHevcCodec(mainSp.VCodec);
-        const bakHevc = hasBak && isHevcCodec(bakSp.VCodec);
+        const mainNonAvc = hasMain && (isHevcCodec(mainSp.VCodec) || isAv1Codec(mainSp.VCodec));
+        const bakNonAvc = hasBak && (isHevcCodec(bakSp.VCodec) || isAv1Codec(bakSp.VCodec));
+        const mainPlayable = hasMain && canPlayNodeCodec(mainSp.VCodec);
+        const bakPlayable = hasBak && canPlayNodeCodec(bakSp.VCodec);
 
         let primaryFlv = toHttps(val?.main?.flv);
         let secondaryFlv = toHttps(val?.backup?.flv);
         let primaryHls = toHttps(val?.main?.hls);
         let secondaryHls = toHttps(val?.backup?.hls);
-        const allPresentAreHevc =
-          (hasMain || hasBak) && (!hasMain || mainHevc) && (!hasBak || bakHevc);
-        if (allPresentAreHevc) {
-          h265OnlySet.add(key);
-        } else if (!supportsHevc) {
-          // Machine lacks MSE HEVC support and this tier mixes H.264 + HEVC across main/backup:
-          // drop the unplayable HEVC side so neither primary nor backup line black-screens.
-          if (mainHevc && !bakHevc) {
-            primaryFlv = secondaryFlv;
-            secondaryFlv = undefined;
-            primaryHls = secondaryHls;
-            secondaryHls = undefined;
-          } else if (!mainHevc && bakHevc) {
-            secondaryFlv = undefined;
-            secondaryHls = undefined;
-          }
+        let primaryIsNonAvc = mainNonAvc;
+        let secondaryIsNonAvc = bakNonAvc;
+
+        // Record any explicitly declared H.264 FLV on this tier for decode-failure fallback
+        if (primaryFlv && isConfirmedAvcCodec(mainSp.VCodec)) {
+          confirmedAvcFlvMap.set(key, primaryFlv);
+        } else if (secondaryFlv && isConfirmedAvcCodec(bakSp.VCodec)) {
+          confirmedAvcFlvMap.set(key, secondaryFlv);
+        }
+
+        const allPresentNonAvc =
+          (hasMain || hasBak) && (!hasMain || mainNonAvc) && (!hasBak || bakNonAvc);
+        if (allPresentNonAvc) {
+          nonAvcOnlySet.add(key);
+        }
+
+        if (!mainPlayable && bakPlayable && hasBak) {
+          primaryFlv = secondaryFlv;
+          secondaryFlv = undefined;
+          primaryHls = secondaryHls;
+          secondaryHls = undefined;
+          primaryIsNonAvc = secondaryIsNonAvc;
+          secondaryIsNonAvc = false;
+        } else if (mainPlayable && !bakPlayable) {
+          secondaryFlv = undefined;
+          secondaryHls = undefined;
+          secondaryIsNonAvc = false;
+        } else if (!mainPlayable && !bakPlayable) {
+          // Neither main nor backup is supported by MSE; never leak unplayable codecs into FLV or HLS maps
+          primaryFlv = undefined;
+          secondaryFlv = undefined;
+          primaryHls = undefined;
+          secondaryHls = undefined;
         }
 
         if (!primaryFlv && secondaryFlv) {
           primaryFlv = secondaryFlv;
+          primaryIsNonAvc = secondaryIsNonAvc;
           secondaryFlv = undefined;
+          secondaryIsNonAvc = false;
         }
         if (!primaryHls && secondaryHls) {
           primaryHls = secondaryHls;
           secondaryHls = undefined;
         }
 
-        if (primaryFlv) flvMainMap.set(key, primaryFlv);
-        if (secondaryFlv && secondaryFlv !== primaryFlv) flvBackupMap.set(key, secondaryFlv);
-        if (primaryHls) hlsMainMap.set(key, primaryHls);
-        if (secondaryHls && secondaryHls !== primaryHls) hlsBackupMap.set(key, secondaryHls);
+        if (primaryFlv) {
+          flvMainMap.set(key, primaryFlv);
+          if (primaryIsNonAvc) flvMainNonAvcSet.add(key);
+        }
+        if (secondaryFlv && secondaryFlv !== primaryFlv) {
+          flvBackupMap.set(key, secondaryFlv);
+          if (secondaryIsNonAvc) flvBackupNonAvcSet.add(key);
+        }
+        if (primaryHls) {
+          hlsMainMap.set(key, primaryHls);
+          if (primaryIsNonAvc) hlsMainNonAvcSet.add(key);
+        }
+        if (secondaryHls && secondaryHls !== primaryHls) {
+          hlsBackupMap.set(key, secondaryHls);
+          if (secondaryIsNonAvc) hlsBackupNonAvcSet.add(key);
+        }
 
         if (
           !bitrateMap.has(key) &&
@@ -1727,16 +1981,16 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     }
   }
 
-  if (flvMainMap.size === 0 && hlsMainMap.size === 0) {
+  if (!sawSdkStreamEntries && flvMainMap.size === 0 && hlsMainMap.size === 0) {
     for (const [k, v] of Object.entries(room.stream_url?.flv_pull_url || {})) {
-      if (v) flvMainMap.set(k, toHttps(v) || v);
+      if (v && !disabledKeys.has(k)) flvMainMap.set(k, toHttps(v) || v);
     }
     for (const [k, v] of Object.entries(room.stream_url?.hls_pull_url_map || {})) {
-      if (v) hlsMainMap.set(k, toHttps(v) || v);
+      if (v && !disabledKeys.has(k)) hlsMainMap.set(k, toHttps(v) || v);
     }
   }
 
-  const rawAllKeys = Array.from(new Set([...flvMainMap.keys(), ...hlsMainMap.keys()])).sort((a, b) => {
+  const allKeys = Array.from(new Set([...flvMainMap.keys(), ...hlsMainMap.keys()])).sort((a, b) => {
     // 1. Prefer Douyin's official options.qualities level descending (handles new 2K/4K/60fps keys automatically!)
     const la = levelMap.get(a);
     const lb = levelMap.get(b);
@@ -1754,10 +2008,6 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     return bb - ba;
   });
 
-  // On machines without MSE HEVC decode support, drop pure-HEVC tiers if playable H.264 tiers exist
-  const h264PlayableKeys = !supportsHevc ? rawAllKeys.filter((k) => !h265OnlySet.has(k)) : rawAllKeys;
-  const allKeys = h264PlayableKeys.length > 0 ? h264PlayableKeys : rawAllKeys;
-
   if (allKeys.length === 0) {
     return {
       ok: false,
@@ -1769,7 +2019,9 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
       referer,
       qualities: [],
       lines: [],
-      error: '未解析到抖音可用清晰度流',
+      error: sawSdkStreamEntries
+        ? '当前设备不支持该直播间的视频编码格式'
+        : '未解析到抖音可用清晰度流',
     };
   }
 
@@ -1784,11 +2036,15 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   const rawFlvBackup = flvBackupMap.get(selectedKey);
   const rawHlsMain = hlsMainMap.get(selectedKey);
   const rawHlsBackup = hlsBackupMap.get(selectedKey);
-  // Unlock low-latency HEVC FLV via mpegts.js 1.8+ whenever MSE HEVC is supported;
-  // only force HLS if this machine lacks MSE HEVC and the room only offers HEVC.
-  const forceHlsForHevc = !supportsHevc && h265OnlySet.has(selectedKey) && Boolean(rawHlsMain || rawHlsBackup);
+  const hasAnyHls = Boolean(rawHlsMain || rawHlsBackup);
+  const forceHlsForHevc =
+    !supportsHevc && !supportsAv1 && nonAvcOnlySet.has(selectedKey) && hasAnyHls;
+  const hasAnyFlv = Boolean(rawFlvMain || rawFlvBackup) && !forceHlsForHevc;
   const preferBackupHls = req.lineId === 'hls-backup' && Boolean(rawHlsBackup);
-  const preferHls = req.lineId === 'hls' || preferBackupHls || forceHlsForHevc;
+  // Only honor `hls` line preference when the chosen tier actually provides an HLS URL (`hasAnyHls`),
+  // preventing stale `lineId='hls'` from blanking out an FLV-only tier!
+  const preferHls =
+    hasAnyHls && (req.lineId === 'hls' || preferBackupHls || forceHlsForHevc || !hasAnyFlv);
   const preferBackupFlv = req.lineId === 'flv-backup' && Boolean(rawFlvBackup);
 
   const selectedFlv = preferHls
@@ -1797,6 +2053,49 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
       ? rawFlvBackup
       : rawFlvMain || rawFlvBackup;
   const selectedHls = preferBackupHls ? rawHlsBackup : rawHlsMain || rawHlsBackup;
+
+  if (!selectedFlv && !selectedHls) {
+    return {
+      ok: false,
+      platform: 'douyin',
+      roomId: req.roomId,
+      status: 'error',
+      title,
+      anchorName,
+      category,
+      referer: 'https://live.douyin.com/',
+      qualities: [],
+      lines: [],
+      error: '当前清晰度暂无兼容直连流地址',
+    };
+  }
+
+  // Provide a confirmed H.264 FLV fallback whenever the chosen primary stream (FLV or HLS) uses HEVC/AV1
+  const activeStreamNonAvc = preferHls
+    ? preferBackupHls
+      ? hlsBackupNonAvcSet.has(selectedKey)
+      : hlsMainNonAvcSet.has(selectedKey)
+    : preferBackupFlv || !rawFlvMain
+      ? flvBackupNonAvcSet.has(selectedKey)
+      : flvMainNonAvcSet.has(selectedKey);
+
+  let flvFallbackUrl: string | undefined;
+  let flvFallbackQualityId: string | undefined;
+  if (activeStreamNonAvc) {
+    const sameTierAvc = confirmedAvcFlvMap.get(selectedKey);
+    if (sameTierAvc && sameTierAvc !== selectedFlv) {
+      flvFallbackUrl = sameTierAvc;
+    } else {
+      for (const k of allKeys) {
+        const cand = confirmedAvcFlvMap.get(k);
+        if (cand && cand !== selectedFlv) {
+          flvFallbackUrl = cand;
+          if (k !== selectedKey) flvFallbackQualityId = k;
+          break;
+        }
+      }
+    }
+  }
 
   const qualities: StreamOptionItem[] = allKeys.map((k) => ({
     id: k,
@@ -1835,6 +2134,8 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     anchorName,
     category,
     flvUrl: selectedFlv,
+    ...(flvFallbackUrl ? { flvFallbackUrl } : {}),
+    ...(flvFallbackQualityId ? { flvFallbackQualityId } : {}),
     hlsUrl: selectedHls,
     referer: 'https://live.douyin.com/',
     qualities,
