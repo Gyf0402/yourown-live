@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   Check,
@@ -118,6 +118,25 @@ export function Sidebar({
   const [onlyLiveFilter, setOnlyLiveFilter] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: 'before' | 'after' } | null>(null);
+  const cardHoverRectRef = useRef<{
+    el: HTMLElement;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const specularRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{ el: HTMLElement; clientX: number; clientY: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    return () => {
+      if (specularRafRef.current !== null) {
+        window.cancelAnimationFrame(specularRafRef.current);
+      }
+    };
+  }, []);
 
   const liveChannelsTotal = useMemo(
     () => channels.filter((ch) => isLivePlatform(ch.platform)).length,
@@ -687,12 +706,49 @@ export function Sidebar({
                 }`}
                 style={{ '--stagger': `${Math.min(index, 10) * 32}ms` } as React.CSSProperties}
                 draggable={!isEditing}
+                onMouseEnter={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  cardHoverRectRef.current = {
+                    el: e.currentTarget,
+                    left: r.left,
+                    top: r.top,
+                    width: r.width || 1,
+                    height: r.height || 1,
+                  };
+                }}
+                onMouseLeave={(e) => {
+                  if (cardHoverRectRef.current?.el === e.currentTarget) {
+                    cardHoverRectRef.current = null;
+                  }
+                }}
                 onMouseMove={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const x = ((e.clientX - rect.left) / rect.width) * 100;
-                  const y = ((e.clientY - rect.top) / rect.height) * 100;
-                  e.currentTarget.style.setProperty('--mx', `${x.toFixed(1)}%`);
-                  e.currentTarget.style.setProperty('--my', `${y.toFixed(1)}%`);
+                  pendingPointerRef.current = {
+                    el: e.currentTarget,
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                  };
+                  if (specularRafRef.current !== null) return;
+                  specularRafRef.current = window.requestAnimationFrame(() => {
+                    specularRafRef.current = null;
+                    const p = pendingPointerRef.current;
+                    if (!p) return;
+                    let cached = cardHoverRectRef.current;
+                    if (!cached || cached.el !== p.el) {
+                      const r = p.el.getBoundingClientRect();
+                      cached = {
+                        el: p.el,
+                        left: r.left,
+                        top: r.top,
+                        width: r.width || 1,
+                        height: r.height || 1,
+                      };
+                      cardHoverRectRef.current = cached;
+                    }
+                    const x = ((p.clientX - cached.left) / cached.width) * 100;
+                    const y = ((p.clientY - cached.top) / cached.height) * 100;
+                    p.el.style.setProperty('--mx', `${x.toFixed(1)}%`);
+                    p.el.style.setProperty('--my', `${y.toFixed(1)}%`);
+                  });
                 }}
                 onDragStart={(e) => {
                   if (isEditing) return;

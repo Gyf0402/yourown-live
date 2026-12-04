@@ -36,6 +36,13 @@ const DOUYU_COLORS: Record<string, string> = {
   '6': '#f472b6',
 };
 
+// Pre-allocated byte signatures to skip non-chat frames (gifts/likes/joins) before UTF-8/JSON/Protobuf decoding
+const DOUYU_CHAT_SIG = Buffer.from('chatmsg/');
+const BILI_DANMU_SIG = Buffer.from('"DANMU_MSG');
+const BILI_SC_SIG = Buffer.from('"SUPER_CHAT_MESSAGE');
+const DOUYIN_CHAT_SIG = Buffer.from('WebcastChatMessage');
+const MAX_PER_SLOT_BATCH = 20;
+
 function md5(s: string): string {
   return crypto.createHash('md5').update(s).digest('hex');
 }
@@ -423,9 +430,12 @@ async function getDouyinSignerWindow(sdkCode: string): Promise<BrowserWindow> {
       height: 120,
       show: false,
       webPreferences: {
-        contextIsolation: false,
+        partition: 'douyin-signer',
+        sandbox: true,
+        contextIsolation: true,
         nodeIntegration: false,
         images: false,
+        backgroundThrottling: true,
       },
     });
     win.webContents.setUserAgent(DESKTOP_UA);
@@ -543,8 +553,9 @@ export class DanmakuManager {
   private biliRealRidCache = new Map<string, number>();
   private seq = 0;
   private msgSeq = 0;
-  private pendingBatch: DanmakuMessage[] = [];
+  private pendingBySlot = new Map<number, DanmakuMessage[]>();
   private flushTimer: NodeJS.Timeout | null = null;
+  private rendererHidden = false;
   private emitBatch: (batch: DanmakuMessage[]) => void;
   private emitStatus?: (ev: DanmakuStatusEvent) => void;
   private getSession?: () => Session;
@@ -559,6 +570,19 @@ export class DanmakuManager {
     this.emitBatch = emitBatch;
     this.emitStatus = options?.emitStatus;
     this.getSession = options?.getSession;
+  }
+
+  public setRendererHidden(hidden: boolean): void {
+    const next = Boolean(hidden);
+    if (this.rendererHidden === next) return;
+    this.rendererHidden = next;
+    if (next) {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+      }
+      this.pendingBySlot.clear();
+    }
   }
 
   private notifyStatus(
@@ -577,10 +601,19 @@ export class DanmakuManager {
     text: string,
     color?: string
   ): void {
+    if (this.rendererHidden) return;
     const clean = text.replace(/\s+/g, ' ').trim();
     if (!clean) return;
     this.msgSeq += 1;
-    this.pendingBatch.push({
+    let slotQueue = this.pendingBySlot.get(slotIndex);
+    if (!slotQueue) {
+      slotQueue = [];
+      this.pendingBySlot.set(slotIndex, slotQueue);
+    }
+    if (slotQueue.length >= MAX_PER_SLOT_BATCH) {
+      slotQueue.splice(0, slotQueue.length - MAX_PER_SLOT_BATCH + 1);
+    }
+    slotQueue.push({
       id: `dm-${slotIndex}-${this.msgSeq}`,
       slotIndex,
       platform,
@@ -589,14 +622,21 @@ export class DanmakuManager {
       color,
       ts: Date.now(),
     });
-    if (this.pendingBatch.length > 60) {
-      this.pendingBatch.splice(0, this.pendingBatch.length - 60);
-    }
     if (!this.flushTimer) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
-        if (this.pendingBatch.length > 0) {
-          const batch = this.pendingBatch.splice(0, this.pendingBatch.length);
+        if (this.rendererHidden || this.pendingBySlot.size === 0) {
+          this.pendingBySlot.clear();
+          return;
+        }
+        const batch: DanmakuMessage[] = [];
+        for (const queue of this.pendingBySlot.values()) {
+          if (queue.length > 0) {
+            batch.push(...queue);
+          }
+        }
+        this.pendingBySlot.clear();
+        if (batch.length > 0) {
           this.emitBatch(batch);
         }
       }, 120);
@@ -639,6 +679,7 @@ export class DanmakuManager {
     this.safeTerminateWs(existing.ws);
     existing.ws = null;
     this.slots.delete(slotIndex);
+    this.pendingBySlot.delete(slotIndex);
     this.notifyStatus(slotIndex, 'disconnected', existing.platform);
     // Reclaim Douyin signer window quickly if no Douyin slots remain
     const hasDouyin = Array.from(this.slots.values()).some((s) => s.platform === 'douyin');
@@ -655,7 +696,7 @@ export class DanmakuManager {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    this.pendingBatch = [];
+    this.pendingBySlot.clear();
     destroyDouyinSigner();
   }
 
@@ -802,14 +843,23 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (
+        this.rendererHidden ||
+        entry.stopped ||
+        entry.ws !== ws ||
+        this.slots.get(entry.slotIndex)?.token !== entry.token
+      ) {
+        return;
+      }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       let off = 0;
       while (off + 12 <= buf.length) {
         const len = buf.readUInt32LE(off);
         if (len < 8 || off + 4 + len > buf.length) break;
-        const txt = buf.subarray(off + 12, off + 4 + len - 1).toString('utf-8');
+        const rawSlice = buf.subarray(off + 12, off + 4 + len - 1);
         off += 4 + len;
+        if (!rawSlice.includes(DOUYU_CHAT_SIG)) continue;
+        const txt = rawSlice.toString('utf-8');
         if (txt.includes('type@=chatmsg/') || txt.includes('type@=comm_chatmsg/')) {
           const isSc = txt.includes('type@=comm_chatmsg/');
           const nick = (txt.match(/\/nn@=([^/]*)/)?.[1] || '')
@@ -978,9 +1028,12 @@ export class DanmakuManager {
             } catch {
               // Ignore malformed brotli
             }
-          } else {
-            try {
-              const j = JSON.parse(body.toString('utf-8')) as {
+            } else {
+              if (!body.includes(BILI_DANMU_SIG) && !body.includes(BILI_SC_SIG)) {
+                continue;
+              }
+              try {
+                const j = JSON.parse(body.toString('utf-8')) as {
                 cmd?: string;
                 info?: unknown[];
                 data?: {
@@ -1054,7 +1107,7 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (!isEntryActive()) return;
+      if (!isEntryActive() || this.rendererHidden) return;
       void unpack(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
     });
     ws.on('close', () => this.scheduleReconnect(entry));
@@ -1105,7 +1158,14 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (
+        this.rendererHidden ||
+        entry.stopped ||
+        entry.ws !== ws ||
+        this.slots.get(entry.slotIndex)?.token !== entry.token
+      ) {
+        return;
+      }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       void (async () => {
         try {
@@ -1243,7 +1303,9 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) {
+        return;
+      }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       void (async () => {
         try {
@@ -1281,8 +1343,10 @@ export class DanmakuManager {
             }
           }
 
+          if (this.rendererHidden) return;
+
           for (const f of respFields) {
-            if (f.fieldNum === 1 && f.buf) {
+            if (f.fieldNum === 1 && f.buf && f.buf.includes(DOUYIN_CHAT_SIG)) {
               const mf = parseProtoFields(f.buf);
               const method = mf.find((x) => x.fieldNum === 1)?.buf?.toString('utf-8') || '';
               const payload = mf.find((x) => x.fieldNum === 2)?.buf;

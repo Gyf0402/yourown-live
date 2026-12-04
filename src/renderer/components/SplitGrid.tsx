@@ -6,6 +6,7 @@ import type {
   AuthStatusMap,
   Channel,
   ChannelPlatform,
+  ChannelQuickOption,
   DanmakuArea,
   DanmakuMode,
   PaneSlot,
@@ -21,7 +22,7 @@ interface SplitGridProps {
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
   slotReloadTicks: number[];
-  channels: Channel[];
+  channelOptions: ReadonlyArray<ChannelQuickOption>;
   activeSlotIndex: number;
   maximizedSlotIndex: number | null;
   fullscreenSlotIndex: number | null;
@@ -40,6 +41,7 @@ interface SplitGridProps {
     explicitPlatform?: ChannelPlatform | null
   ) => void;
   onLoadChannelInPane: (slotIndex: number, channel: Channel) => void;
+  onSelectChannelId: (slotIndex: number, channelId: string) => void;
   onToggleMute: (slotIndex: number) => void;
   onToggleSolo: (slotIndex: number) => void;
   onToggleMode: (slotIndex: number, mode: PaneViewMode) => void;
@@ -81,7 +83,7 @@ export function SplitGrid({
   authStatus,
   reloadEpochs,
   slotReloadTicks,
-  channels,
+  channelOptions,
   activeSlotIndex,
   maximizedSlotIndex,
   fullscreenSlotIndex,
@@ -94,6 +96,7 @@ export function SplitGrid({
   onChangeSplitRatios,
   onLoadUrlInPane,
   onLoadChannelInPane,
+  onSelectChannelId,
   onToggleMute,
   onToggleSolo,
   onToggleMode,
@@ -110,6 +113,8 @@ export function SplitGrid({
   onChangeDanmakuBlockKeywords,
 }: SplitGridProps) {
   const gridRef = useRef<HTMLDivElement | null>(null);
+  const colDividerRef = useRef<HTMLDivElement | null>(null);
+  const rowDividerRef = useRef<HTMLDivElement | null>(null);
   const [draggingAxis, setDraggingAxis] = useState<'col' | 'row' | null>(null);
 
   const visibleCount = LAYOUT_CONFIGS[settings.layout].count;
@@ -122,37 +127,84 @@ export function SplitGrid({
   const rowRatio = Math.max(20, Math.min(80, settings.splitRatios?.row ?? 50));
 
   const ratiosRef = useRef({ col: colRatio, row: rowRatio });
-  ratiosRef.current = { col: colRatio, row: rowRatio };
+  if (!draggingAxis) {
+    ratiosRef.current = { col: colRatio, row: rowRatio };
+  }
 
+  // Drive grid tracks & divider handles directly on DOM via rAF during drag (0 React re-renders / IPC writes),
+  // and commit final ratios to App state once on mouseup!
   useEffect(() => {
     if (!draggingAxis) return;
+    const grid = gridRef.current;
+    if (!grid) return;
+
+    const rect = grid.getBoundingClientRect();
+    let rafId: number | null = null;
+    let dirty = false;
+
+    const applyDomPreview = () => {
+      rafId = null;
+      const { col, row } = ratiosRef.current;
+      if (settings.layout === '1x2' || settings.layout === '1+2' || settings.layout === '2x2') {
+        grid.style.gridTemplateColumns = `${col}fr ${100 - col}fr`;
+      }
+      if (settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2') {
+        grid.style.gridTemplateRows = `${row}fr ${100 - row}fr`;
+      }
+      if (colDividerRef.current) {
+        colDividerRef.current.style.left = `calc(${col}% - 4px)`;
+      }
+      if (rowDividerRef.current) {
+        rowDividerRef.current.style.top = `calc(${row}% - 4px)`;
+        if (settings.layout === '1+2') {
+          rowDividerRef.current.style.left = `calc(${col}% + 4px)`;
+        }
+      }
+    };
 
     const handleMove = (e: MouseEvent) => {
-      const grid = gridRef.current;
-      if (!grid) return;
-      const rect = grid.getBoundingClientRect();
       if (draggingAxis === 'col' && rect.width > 0) {
         const pct = ((e.clientX - rect.left) / rect.width) * 100;
         const clamped = Math.max(20, Math.min(80, Math.round(pct * 10) / 10));
-        onChangeSplitRatios({ ...ratiosRef.current, col: clamped });
+        if (clamped !== ratiosRef.current.col) {
+          ratiosRef.current = { ...ratiosRef.current, col: clamped };
+          dirty = true;
+        }
       } else if (draggingAxis === 'row' && rect.height > 0) {
         const pct = ((e.clientY - rect.top) / rect.height) * 100;
         const clamped = Math.max(20, Math.min(80, Math.round(pct * 10) / 10));
-        onChangeSplitRatios({ ...ratiosRef.current, row: clamped });
+        if (clamped !== ratiosRef.current.row) {
+          ratiosRef.current = { ...ratiosRef.current, row: clamped };
+          dirty = true;
+        }
+      }
+      if (dirty && rafId === null) {
+        rafId = window.requestAnimationFrame(applyDomPreview);
       }
     };
 
     const handleUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       setDraggingAxis(null);
+      if (dirty) {
+        dirty = false;
+        onChangeSplitRatios({ ...ratiosRef.current });
+      }
     };
 
     window.addEventListener('mousemove', handleMove);
     window.addEventListener('mouseup', handleUp);
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('mousemove', handleMove);
       window.removeEventListener('mouseup', handleUp);
     };
-  }, [draggingAxis, onChangeSplitRatios]);
+  }, [draggingAxis, settings.layout, onChangeSplitRatios]);
 
   const gridStyle: CSSProperties = {};
   if (effectiveMaxSlot !== null) {
@@ -228,7 +280,7 @@ export function SplitGrid({
               authStatus={authStatus}
               reloadEpochs={reloadEpochs}
               slotReloadTick={slotReloadTicks[pane.slotIndex] ?? 0}
-              channels={channels}
+              channelOptions={channelOptions}
               webviewPreloadPath={webviewPreloadPath}
               autoHighestQuality={settings.autoHighestQuality}
               hideGiftEffects={settings.hideGiftEffects}
@@ -253,6 +305,7 @@ export function SplitGrid({
               onSelectPane={onSelectPane}
               onLoadUrlInPane={onLoadUrlInPane}
               onLoadChannelInPane={onLoadChannelInPane}
+              onSelectChannelId={onSelectChannelId}
               onToggleMute={onToggleMute}
               onToggleSolo={onToggleSolo}
               onToggleMode={onToggleMode}
@@ -266,6 +319,7 @@ export function SplitGrid({
 
         {showColHandle && (
           <div
+            ref={colDividerRef}
             className={`split-divider split-divider-col ${draggingAxis === 'col' ? 'dragging' : ''}`}
             style={{ left: `calc(${colRatio}% - 4px)` }}
             onMouseDown={(e) => {
@@ -284,6 +338,7 @@ export function SplitGrid({
 
         {showRowHandle && (
           <div
+            ref={rowDividerRef}
             className={`split-divider split-divider-row ${draggingAxis === 'row' ? 'dragging' : ''}`}
             style={
               settings.layout === '1+2'

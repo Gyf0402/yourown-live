@@ -675,6 +675,16 @@ function createTrayIconImage(targetSize = 32): Electron.NativeImage {
   return nativeImage.createFromBuffer(png);
 }
 
+function syncDanmakuVisibility(): void {
+  const hidden =
+    isBossHidden ||
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    !mainWindow.isVisible() ||
+    mainWindow.isMinimized();
+  danmakuManager.setRendererHidden(hidden);
+}
+
 function showMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (isBossHidden) {
@@ -684,6 +694,7 @@ function showMainWindow(): void {
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+  syncDanmakuVisibility();
   updateTrayMenu();
 }
 
@@ -923,6 +934,7 @@ function toggleBossMode(): boolean {
     isBossHidden = true;
     mainWindow.hide();
   }
+  syncDanmakuVisibility();
   mainWindow.webContents.send('livehub:boss-toggled', isBossHidden);
   updateTrayMenu();
   return isBossHidden;
@@ -1010,8 +1022,16 @@ function createMainWindow(initialState: PersistedState): void {
       mainWindow.webContents.send('livehub:fullscreen-changed', false);
     }
   });
-  mainWindow.on('show', updateTrayMenu);
-  mainWindow.on('hide', updateTrayMenu);
+  mainWindow.on('show', () => {
+    syncDanmakuVisibility();
+    updateTrayMenu();
+  });
+  mainWindow.on('hide', () => {
+    syncDanmakuVisibility();
+    updateTrayMenu();
+  });
+  mainWindow.on('minimize', syncDanmakuVisibility);
+  mainWindow.on('restore', syncDanmakuVisibility);
 
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();

@@ -680,9 +680,19 @@ html[data-theme='dark'] .sort-mode-btn.active {
 }
 
 .live-dot.live {
+  position: relative;
   background: #22c55e;
-  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.24);
-  animation: livehub-pulse 1.8s ease-in-out infinite;
+}
+
+.live-dot.live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: rgba(34, 197, 94, 0.55);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: livehub-pulse 2s ease-out infinite;
 }
 
 .live-dot.replay {
@@ -694,12 +704,14 @@ html[data-theme='dark'] .sort-mode-btn.active {
 }
 
 @keyframes livehub-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.45);
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
   }
-  50% {
-    box-shadow: 0 0 0 3.5px rgba(34, 197, 94, 0);
+  70%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
   }
 }
 
@@ -910,12 +922,22 @@ html[data-theme='dark'] .sort-mode-btn.active {
 }
 
 .pane-wrapper:hover .pane-toolbar,
-.pane-wrapper.empty .pane-toolbar,
-.pane-toolbar.pinned-bar {
+.pane-wrapper.empty .pane-toolbar {
   opacity: 1;
   transform: translateY(0);
   backdrop-filter: blur(24px) saturate(190%);
   -webkit-backdrop-filter: blur(24px) saturate(190%);
+}
+
+/* Keep pinned solo/maximized bar crisp without running a 60fps Gaussian blur shader over live video at rest */
+.pane-toolbar.pinned-bar {
+  opacity: 1;
+  transform: translateY(0);
+  background: rgba(250, 251, 254, 0.94);
+}
+
+html[data-theme='dark'] .pane-wrapper:not(:hover) .pane-toolbar.pinned-bar {
+  background: rgba(20, 24, 33, 0.93);
 }
 
 .pane-toolbar-left,
@@ -2223,7 +2245,8 @@ html[data-theme='dark'] .sort-mode-btn.active {
   .channel-card,
   .pane-wrapper,
   .eq-bars i,
-  .live-dot.live {
+  .live-dot.live,
+  .live-dot.live::after {
     animation: none !important;
     transition: none !important;
   }
@@ -2251,7 +2274,7 @@ html[data-theme='dark'] .sort-mode-btn.active {
   transition: height 0.2s var(--spring);
 }
 
-/* Optional Mini Chat Stream Mode */
+/* Optional Mini Chat Stream Mode (high-opacity dark tint without constant 60fps video blur shader) */
 .danmaku-chat-panel {
   position: absolute;
   left: 12px;
@@ -2259,10 +2282,9 @@ html[data-theme='dark'] .sort-mode-btn.active {
   width: min(300px, 46%);
   max-height: 44%;
   border-radius: 12px;
-  background: rgba(12, 16, 24, 0.56);
-  backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  background: rgba(10, 14, 22, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   z-index: 13;
   display: flex;
   flex-direction: column;
@@ -2271,7 +2293,7 @@ html[data-theme='dark'] .sort-mode-btn.active {
 }
 
 .danmaku-chat-panel:hover {
-  background: rgba(12, 16, 24, 0.78);
+  background: rgba(10, 14, 22, 0.88);
 }
 
 .danmaku-chat-scroll {
@@ -3565,8 +3587,10 @@ html[data-theme='dark'] .stream-loader-track {
 }
 
 /* Pause invisible sidebar pulse animations when collapsed or in player fullscreen */
-.sidebar-shell.collapsed .live-dot.live,
-.app-shell.is-player-fullscreen .live-dot.live {
+.sidebar-shell.collapsed .live-dot.live::after,
+.app-shell.is-player-fullscreen .live-dot.live::after,
+.sidebar-shell.collapsed .eq-bars i,
+.app-shell.is-player-fullscreen .eq-bars i {
   animation: none !important;
 }
 

@@ -18,6 +18,7 @@ import type {
   AuthStatusMap,
   Channel,
   ChannelPlatform,
+  ChannelQuickOption,
   ChannelSortMode,
   DanmakuArea,
   DanmakuMode,
@@ -132,6 +133,26 @@ export function App() {
   const activeSlotRef = useRef(activeSlotIndex);
   activeSlotRef.current = activeSlotIndex;
   const checkingStatusesRef = useRef(false);
+  const prevChannelOptionsRef = useRef<{ sig: string; list: ReadonlyArray<ChannelQuickOption> }>({
+    sig: '',
+    list: [],
+  });
+
+  // Preserve exact array reference unless a channel's id/platform/name actually changed,
+  // so 60s status/group refreshes, pin toggles, or drags never pierce React.memo(LivePane)!
+  const channelOptions = useMemo<ReadonlyArray<ChannelQuickOption>>(() => {
+    const sig = channels.map((c) => `${c.id}\t${c.platform}\t${c.name}`).join('\n');
+    if (sig === prevChannelOptionsRef.current.sig) {
+      return prevChannelOptionsRef.current.list;
+    }
+    const list: ChannelQuickOption[] = channels.map((c) => ({
+      id: c.id,
+      platform: c.platform,
+      name: c.name,
+    }));
+    prevChannelOptionsRef.current = { sig, list };
+    return list;
+  }, [channels]);
 
   const applyAuthStatusUpdate = useCallback(
     (nextStatus: AuthStatusMap, changedPlatform?: PlatformId) => {
@@ -274,20 +295,29 @@ export function App() {
     };
   }, [applyAuthStatusUpdate]);
 
-  // Debounced persistence + immediate flush on unload
+  // Register unload flush once (using latest refs) + debounced disk persistence
+  useEffect(() => {
+    const flushNow = () => {
+      if (!hydratedRef.current) return;
+      void window.livehub.saveState({
+        channels: channelsRef.current,
+        settings: settingsRef.current,
+      });
+    };
+    window.addEventListener('beforeunload', flushNow);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+    };
+  }, []);
+
   useEffect(() => {
     if (!hydrated) return;
     const payload: PersistedState = { channels, settings };
     const timer = window.setTimeout(() => {
       void window.livehub.saveState(payload);
-    }, 280);
-    const flushNow = () => {
-      void window.livehub.saveState(payload);
-    };
-    window.addEventListener('beforeunload', flushNow);
+    }, 420);
     return () => {
       window.clearTimeout(timer);
-      window.removeEventListener('beforeunload', flushNow);
     };
   }, [channels, settings, hydrated]);
 
@@ -470,6 +500,16 @@ export function App() {
       loadUrlInPane(slotIndex, channel.url, channel.name, channel.id, channel.platform);
     },
     [loadUrlInPane]
+  );
+
+  const handleSelectChannelById = useCallback(
+    (slotIndex: number, channelId: string) => {
+      const chosen = channelsRef.current.find((c) => c.id === channelId);
+      if (chosen) {
+        loadChannelInPane(slotIndex, chosen);
+      }
+    },
+    [loadChannelInPane]
   );
 
   const openChannelSmart = useCallback(
@@ -829,23 +869,20 @@ export function App() {
     []
   );
 
-  const handleUpdateTitle = useCallback(
-    (slotIndex: number, title: string) => {
-      setSettings((prev) => {
-        const target = prev.panes[slotIndex];
-        if (!target || target.title === title) return prev;
-        if (target.channelId) {
-          const ch = channels.find((c) => c.id === target.channelId);
-          if (ch?.remarkLocked) return prev;
-        }
-        return {
-          ...prev,
-          panes: prev.panes.map((p) => (p.slotIndex === slotIndex ? { ...p, title } : p)),
-        };
-      });
-    },
-    [channels]
-  );
+  const handleUpdateTitle = useCallback((slotIndex: number, title: string) => {
+    setSettings((prev) => {
+      const target = prev.panes[slotIndex];
+      if (!target || target.title === title) return prev;
+      if (target.channelId) {
+        const ch = channelsRef.current.find((c) => c.id === target.channelId);
+        if (ch?.remarkLocked) return prev;
+      }
+      return {
+        ...prev,
+        panes: prev.panes.map((p) => (p.slotIndex === slotIndex ? { ...p, title } : p)),
+      };
+    });
+  }, []);
 
   const handleClearPane = useCallback((slotIndex: number) => {
     setMaximizedSlotIndex((cur) => (cur === slotIndex ? null : cur));
@@ -1267,7 +1304,7 @@ export function App() {
           authStatus={authStatus}
           reloadEpochs={reloadEpochs}
           slotReloadTicks={slotReloadTicks}
-          channels={channels}
+          channelOptions={channelOptions}
           activeSlotIndex={activeSlotIndex}
           maximizedSlotIndex={maximizedSlotIndex}
           fullscreenSlotIndex={fullscreenSlotIndex}
@@ -1280,6 +1317,7 @@ export function App() {
           onChangeSplitRatios={handleChangeSplitRatios}
           onLoadUrlInPane={loadUrlInPane}
           onLoadChannelInPane={loadChannelInPane}
+          onSelectChannelId={handleSelectChannelById}
           onToggleMute={handleToggleMute}
           onToggleSolo={handleToggleSolo}
           onToggleMode={handleToggleMode}
