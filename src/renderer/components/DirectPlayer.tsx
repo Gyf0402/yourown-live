@@ -230,6 +230,7 @@ export function DirectPlayer({
   const playbackButtonTimerRef = useRef<number | null>(null);
   const [playbackButtonVisible, setPlaybackButtonVisible] = useState(false);
   const [useHlsFallback, setUseHlsFallback] = useState(false);
+  const [disableFlvWorker, setDisableFlvWorker] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [pauseSuspended, setPauseSuspended] = useState(false);
   const pauseSuspendedRef = useRef(false);
@@ -570,6 +571,7 @@ export function DirectPlayer({
     }
     setPauseSuspended(false);
     setUseHlsFallback(false);
+    setDisableFlvWorker(false);
     setIsPaused(false);
     if (isSameStream) {
       // Same-room seamless reconnect (e.g. CDN periodic EOF / token refresh):
@@ -876,6 +878,7 @@ export function DirectPlayer({
     document.addEventListener('visibilitychange', handleVisibility);
 
     if (shouldUseFlv) {
+      const wantWorker = typeof Worker !== 'undefined' && !disableFlvWorker;
       try {
         flvPlayer = mpegts.createPlayer(
           {
@@ -885,7 +888,7 @@ export function DirectPlayer({
             cors: true,
           },
           {
-            enableWorker: typeof Worker !== 'undefined',
+            enableWorker: wantWorker,
             enableStashBuffer: true,
             stashInitialSize: 128 * 1024,
             // Critical for continuous live FLV: prevent mpegts.js LoadingController from pausing/aborting HTTP stream
@@ -931,6 +934,11 @@ export function DirectPlayer({
             triggerSeamlessReconnect('flv-error');
             return;
           }
+          // If Worker demux failed before first healthy frame on a non-network error, retry once inline!
+          if (wantWorker && healthyTicks === 0 && errType !== mpegts.ErrorTypes.NETWORK_ERROR) {
+            setDisableFlvWorker(true);
+            return;
+          }
           if (hlsUrl && !useHlsFallback) {
             captureFreezePoster();
             setUseHlsFallback(true);
@@ -939,7 +947,9 @@ export function DirectPlayer({
           onErrorRef.current?.(`FLV 播放中断 (${errType}: ${errDetail})`);
         });
       } catch (e) {
-        if (hlsUrl && !useHlsFallback) {
+        if (wantWorker) {
+          setDisableFlvWorker(true);
+        } else if (hlsUrl && !useHlsFallback) {
           setUseHlsFallback(true);
         } else {
           onErrorRef.current?.(e instanceof Error ? e.message : 'FLV 播放器初始化失败');
@@ -1155,7 +1165,7 @@ export function DirectPlayer({
         // Ignore
       }
     };
-  }, [flvUrl, hlsUrl, useHlsFallback, reloadToken, suspended, pauseSuspended]);
+  }, [flvUrl, hlsUrl, useHlsFallback, disableFlvWorker, reloadToken, suspended, pauseSuspended]);
 
   useEffect(() => {
     if (!dmPanelOpen) return;

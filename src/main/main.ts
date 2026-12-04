@@ -1052,9 +1052,16 @@ function createMainWindow(initialState: PersistedState): void {
   });
 
   // Enforce strict <webview> security sandbox on attachment & isolate zoom per pane
-  const allowedPreloadDirs = new Set([
-    path.normalize(__dirname).toLowerCase(),
-    path.normalize(__dirname.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1')).toLowerCase(),
+  const isCaseInsensitiveFs = process.platform === 'win32' || process.platform === 'darwin';
+  const canonFsPath = (p: string) => {
+    const norm = path.normalize(p);
+    return isCaseInsensitiveFs ? norm.toLowerCase() : norm;
+  };
+  const allowedPreloadPaths = new Set([
+    canonFsPath(path.join(__dirname, 'webview-preload.js')),
+    canonFsPath(
+      path.join(__dirname.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1'), 'webview-preload.js')
+    ),
   ]);
   const pendingWebviewMeta: Array<{ isFreeWeb: boolean; isMobile: boolean }> = [];
   mainWindow.webContents.on('will-attach-webview', (attachEvent, webPreferences, params) => {
@@ -1072,12 +1079,7 @@ function createMainWindow(initialState: PersistedState): void {
     webPreferences.sandbox = true;
 
     if (webPreferences.preload) {
-      const normPreload = path.normalize(webPreferences.preload);
-      const preloadDir = path.dirname(normPreload).toLowerCase();
-      if (
-        path.basename(normPreload).toLowerCase() !== 'webview-preload.js' ||
-        !allowedPreloadDirs.has(preloadDir)
-      ) {
+      if (!allowedPreloadPaths.has(canonFsPath(webPreferences.preload))) {
         delete webPreferences.preload;
       }
     }
@@ -1889,9 +1891,26 @@ async function resolveShortLiveInput(
     rustCore: getRustCoreStatus(),
   }));
 
-  ipcMain.handle('livehub:run-core-benchmark', (_event, iterations?: number) =>
-    runHybridDanmakuBenchmark(iterations)
-  );
+  let coreBenchInFlight = false;
+  ipcMain.handle('livehub:run-core-benchmark', async (event, iterations?: number) => {
+    if (
+      !mainWindow ||
+      event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('拒绝非主窗口发起的压测调用');
+    }
+    if (coreBenchInFlight) {
+      throw new Error('已有压测正在进行中，请稍候');
+    }
+    coreBenchInFlight = true;
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return runHybridDanmakuBenchmark(iterations);
+    } finally {
+      coreBenchInFlight = false;
+    }
+  });
 
   ipcMain.handle('livehub:check-updates', async () => {
     return checkForAppUpdates();

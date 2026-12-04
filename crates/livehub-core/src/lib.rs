@@ -109,7 +109,6 @@ pub fn get_core_info() -> CoreEngineInfo {
             "huya-tars-zlib".to_string(),
             "douyu-stt".to_string(),
             "wbi-anticode-sign".to_string(),
-            "native-regex-filter".to_string(),
         ],
     }
 }
@@ -118,7 +117,7 @@ pub fn get_core_info() -> CoreEngineInfo {
 /// and benchmarks full wire decompression + binary framing + UTF-8/JSON/Protobuf extraction inside Rust.
 #[napi]
 pub fn benchmark_native_danmaku(iterations: u32) -> NativeBenchResult {
-    let iters = iterations.clamp(50, 50_000);
+    let iters = iterations.clamp(50, 5_000);
 
     // 1. Pre-build realistic Brotli-compressed Bilibili batch (5 messages + 3 gift noise frames)
     let mut bili_inner = Vec::new();

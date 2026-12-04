@@ -7,6 +7,9 @@ use std::io::Read;
 
 const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BILI_RECURSION: usize = 4;
+const MAX_MESSAGES_PER_PACKET: usize = 200;
+const MAX_PROTO_FIELDS: usize = 2048;
+const MAX_TARS_DEPTH: usize = 16;
 
 const DOUYU_CHAT_SIG: &[u8] = b"chatmsg/";
 const BILI_DANMU_SIG: &[u8] = b"\"DANMU_MSG";
@@ -79,15 +82,25 @@ fn normalize_text(raw: &str) -> String {
     out
 }
 
-fn read_bounded<R: Read>(mut reader: R, hint: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(hint.clamp(256, 8192));
-    let mut limited = (&mut reader).take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+fn read_bounded_with_budget<R: Read>(
+    mut reader: R,
+    hint: usize,
+    remaining_budget: &mut usize,
+) -> Option<Vec<u8>> {
+    if *remaining_budget == 0 {
+        return None;
+    }
+    let limit = *remaining_budget;
+    let mut out = Vec::with_capacity(hint.clamp(256, 8192).min(limit));
+    let mut limited = (&mut reader).take((limit as u64).saturating_add(1));
     if limited.read_to_end(&mut out).is_err() {
         return None;
     }
-    if out.len() > MAX_DECOMPRESSED_BYTES {
+    if out.len() > limit {
+        *remaining_budget = 0;
         return None;
     }
+    *remaining_budget -= out.len();
     Some(out)
 }
 
@@ -144,18 +157,22 @@ pub fn encode_douyu_stt_bytes(body_str: &str) -> Vec<u8> {
 
 pub fn decode_douyu_slice(buf: &[u8], out: &mut Vec<NativeDanmakuItem>) {
     let mut off = 0usize;
-    while off + 12 <= buf.len() {
+    while off.saturating_add(12) <= buf.len() && out.len() < MAX_MESSAGES_PER_PACKET {
         let len = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
-        if len < 8 || off + 4 + len > buf.len() {
+        let Some(frame_end) = off.checked_add(4).and_then(|v| v.checked_add(len)) else {
+            break;
+        };
+        if len < 8 || frame_end > buf.len() {
             break;
         }
-        let frame_end = off + 4 + len;
         let payload_end = if frame_end > off + 12 && buf[frame_end - 1] == 0 {
             frame_end - 1
         } else {
             frame_end
         };
-        let raw_slice = &buf[off + 12..payload_end];
+        let Some(raw_slice) = buf.get(off + 12..payload_end) else {
+            break;
+        };
         off = frame_end;
 
         if !contains_subslice(raw_slice, DOUYU_CHAT_SIG) {
@@ -223,35 +240,60 @@ pub fn encode_bilibili_bytes(op: u32, body: &[u8]) -> Vec<u8> {
 }
 
 pub fn decode_bilibili_slice(buf: &[u8], depth: usize, out: &mut Vec<NativeDanmakuItem>) {
-    if depth > MAX_BILI_RECURSION {
+    let mut budget = MAX_DECOMPRESSED_BYTES;
+    decode_bilibili_slice_bounded(buf, depth, &mut budget, out);
+}
+
+fn decode_bilibili_slice_bounded(
+    buf: &[u8],
+    depth: usize,
+    remaining_budget: &mut usize,
+    out: &mut Vec<NativeDanmakuItem>,
+) {
+    if depth > MAX_BILI_RECURSION || out.len() >= MAX_MESSAGES_PER_PACKET {
         return;
     }
     let mut off = 0usize;
-    while off + 16 <= buf.len() {
+    while off.saturating_add(16) <= buf.len() && out.len() < MAX_MESSAGES_PER_PACKET {
         let plen = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         let hlen = u16::from_be_bytes([buf[off + 4], buf[off + 5]]) as usize;
         let ver = u16::from_be_bytes([buf[off + 6], buf[off + 7]]);
         let op = u32::from_be_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
 
-        if plen < 16 || hlen < 16 || plen < hlen || off + plen > buf.len() {
+        let Some(frame_end) = off.checked_add(plen) else {
+            break;
+        };
+        if plen < 16 || hlen < 16 || plen < hlen || frame_end > buf.len() {
             break;
         }
-        let body = &buf[off + hlen..off + plen];
-        off += plen;
+        let Some(body) = buf.get(off + hlen..frame_end) else {
+            break;
+        };
+        off = frame_end;
 
         if op != 5 {
             continue;
         }
 
         if ver == 2 {
+            if depth >= MAX_BILI_RECURSION {
+                continue;
+            }
             let decoder = ZlibDecoder::new(body);
-            if let Some(inflated) = read_bounded(decoder, body.len().saturating_mul(3)) {
-                decode_bilibili_slice(&inflated, depth + 1, out);
+            if let Some(inflated) =
+                read_bounded_with_budget(decoder, body.len().saturating_mul(3), remaining_budget)
+            {
+                decode_bilibili_slice_bounded(&inflated, depth + 1, remaining_budget, out);
             }
         } else if ver == 3 {
+            if depth >= MAX_BILI_RECURSION {
+                continue;
+            }
             let decoder = brotli::Decompressor::new(body, 4096);
-            if let Some(decompressed) = read_bounded(decoder, body.len().saturating_mul(3)) {
-                decode_bilibili_slice(&decompressed, depth + 1, out);
+            if let Some(decompressed) =
+                read_bounded_with_budget(decoder, body.len().saturating_mul(3), remaining_budget)
+            {
+                decode_bilibili_slice_bounded(&decompressed, depth + 1, remaining_budget, out);
             }
         } else {
             if !contains_subslice(body, BILI_DANMU_SIG) && !contains_subslice(body, BILI_SC_SIG) {
@@ -458,7 +500,7 @@ fn tars_read_int(buf: &[u8], pos: &mut usize, t: u8) -> Option<i64> {
 }
 
 fn tars_skip_field(buf: &[u8], pos: &mut usize, t: u8, depth: usize) -> bool {
-    if depth > 16 {
+    if depth > MAX_TARS_DEPTH {
         return false;
     }
     match t {
@@ -560,11 +602,17 @@ fn tars_skip_field(buf: &[u8], pos: &mut usize, t: u8, depth: usize) -> bool {
             let Some(len) = tars_read_int(buf, pos, lt) else {
                 return false;
             };
-            if len < 0 {
+            let Ok(ul) = usize::try_from(len) else {
+                return false;
+            };
+            let Some(end) = pos.checked_add(ul) else {
+                return false;
+            };
+            if end > buf.len() {
                 return false;
             }
-            *pos = pos.saturating_add(len as usize);
-            *pos <= buf.len()
+            *pos = end;
+            true
         }
         _ => false,
     }
@@ -589,32 +637,41 @@ fn tars_read_fields(buf: &[u8]) -> HashMap<u8, TarsVal<'_>> {
                 }
             }
             6 => {
-                if pos >= buf.len() {
+                let Some(&len_b) = buf.get(pos) else {
                     break;
-                }
-                let l = buf[pos] as usize;
+                };
                 pos += 1;
-                if pos + l > buf.len() {
+                let l = len_b as usize;
+                let Some(end) = pos.checked_add(l) else {
                     break;
-                }
-                if let Ok(s) = std::str::from_utf8(&buf[pos..pos + l]) {
+                };
+                let Some(slice) = buf.get(pos..end) else {
+                    break;
+                };
+                if let Ok(s) = std::str::from_utf8(slice) {
                     map.insert(tag, TarsVal::Str(s));
                 }
-                pos += l;
+                pos = end;
             }
             7 => {
-                if pos + 4 > buf.len() {
+                let Some(hdr) = buf.get(pos..pos.saturating_add(4)) else {
+                    break;
+                };
+                if hdr.len() < 4 {
                     break;
                 }
-                let l = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+                let l = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
                 pos += 4;
-                if pos + l > buf.len() {
+                let Some(end) = pos.checked_add(l) else {
                     break;
-                }
-                if let Ok(s) = std::str::from_utf8(&buf[pos..pos + l]) {
+                };
+                let Some(slice) = buf.get(pos..end) else {
+                    break;
+                };
+                if let Ok(s) = std::str::from_utf8(slice) {
                     map.insert(tag, TarsVal::Str(s));
                 }
-                pos += l;
+                pos = end;
             }
             13 => {
                 if tars_read_head(buf, &mut pos).is_none() {
@@ -626,12 +683,17 @@ fn tars_read_fields(buf: &[u8]) -> HashMap<u8, TarsVal<'_>> {
                 let Some(len) = tars_read_int(buf, &mut pos, lt) else {
                     break;
                 };
-                if len < 0 || pos + (len as usize) > buf.len() {
+                let Ok(ul) = usize::try_from(len) else {
                     break;
-                }
-                let ul = len as usize;
-                map.insert(tag, TarsVal::Bytes(&buf[pos..pos + ul]));
-                pos += ul;
+                };
+                let Some(end) = pos.checked_add(ul) else {
+                    break;
+                };
+                let Some(slice) = buf.get(pos..end) else {
+                    break;
+                };
+                map.insert(tag, TarsVal::Bytes(slice));
+                pos = end;
             }
             10 => {
                 let sub_start = pos;
@@ -646,18 +708,24 @@ fn tars_read_fields(buf: &[u8]) -> HashMap<u8, TarsVal<'_>> {
                     };
                     if ht == 10 {
                         depth += 1;
+                        if depth > MAX_TARS_DEPTH {
+                            ok = false;
+                            break;
+                        }
                     } else if ht == 11 {
                         depth -= 1;
                         if depth == 0 {
                             last_struct_end = before_head;
                         }
-                    } else if !tars_skip_field(buf, &mut pos, ht, 1) {
+                    } else if !tars_skip_field(buf, &mut pos, ht, depth) {
                         ok = false;
                         break;
                     }
                 }
                 if ok && depth == 0 && last_struct_end >= sub_start && last_struct_end <= buf.len() {
-                    map.insert(tag, TarsVal::Bytes(&buf[sub_start..last_struct_end]));
+                    if let Some(slice) = buf.get(sub_start..last_struct_end) {
+                        map.insert(tag, TarsVal::Bytes(slice));
+                    }
                 } else {
                     break;
                 }
@@ -726,15 +794,19 @@ pub fn decode_huya_slice(buf: &[u8], out: &mut Vec<NativeDanmakuItem>) {
     };
 
     let inflated_holder: Option<Vec<u8>> = if proto_type == 1 {
+        let mut budget = MAX_DECOMPRESSED_BYTES;
         let dec = ZlibDecoder::new(*raw_payload);
-        read_bounded(dec, raw_payload.len().saturating_mul(3))
+        let Some(inflated) =
+            read_bounded_with_budget(dec, raw_payload.len().saturating_mul(3), &mut budget)
+        else {
+            // Corrupted or over-budget Zlib payload: drop immediately instead of parsing compressed bytes
+            return;
+        };
+        Some(inflated)
     } else {
         None
     };
-    let payload_slice: &[u8] = match inflated_holder.as_deref() {
-        Some(b) => b,
-        None => raw_payload,
-    };
+    let payload_slice: &[u8] = inflated_holder.as_deref().unwrap_or(*raw_payload);
 
     let notice = tars_read_fields(payload_slice);
     let Some(TarsVal::Str(raw_content)) = notice.get(&3) else {
@@ -803,7 +875,11 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     while *pos < buf.len() {
         let b = buf[*pos];
         *pos += 1;
-        val |= ((b & 0x7f) as u64).checked_shl(shift).unwrap_or(0);
+        if shift == 63 && (b & 0x7e) != 0 {
+            // 10th byte of a u64 varint may only carry bit 0 (bit 63 of u64) and must terminate
+            return None;
+        }
+        val |= ((b & 0x7f) as u64) << shift;
         if (b & 0x80) == 0 {
             return Some(val);
         }
@@ -843,7 +919,7 @@ pub fn encode_proto_varint_field(out: &mut Vec<u8>, field_num: u64, val: u64) {
 fn parse_proto_fields(buf: &[u8]) -> Vec<(u32, ProtoWire<'_>)> {
     let mut fields = Vec::new();
     let mut pos = 0usize;
-    while pos < buf.len() {
+    while pos < buf.len() && fields.len() < MAX_PROTO_FIELDS {
         let start = pos;
         let Some(tag) = read_varint(buf, &mut pos) else {
             break;
@@ -851,7 +927,9 @@ fn parse_proto_fields(buf: &[u8]) -> Vec<(u32, ProtoWire<'_>)> {
         if pos <= start {
             break;
         }
-        let field_num = (tag >> 3) as u32;
+        let Ok(field_num) = u32::try_from(tag >> 3) else {
+            break;
+        };
         let wire_type = (tag & 7) as u8;
         if field_num == 0 {
             break;
@@ -864,27 +942,38 @@ fn parse_proto_fields(buf: &[u8]) -> Vec<(u32, ProtoWire<'_>)> {
                 fields.push((field_num, ProtoWire::Varint(v)));
             }
             1 => {
-                if pos + 8 > buf.len() {
+                let Some(end) = pos.checked_add(8) else {
+                    break;
+                };
+                if end > buf.len() {
                     break;
                 }
-                pos += 8;
+                pos = end;
             }
             2 => {
                 let Some(len_u64) = read_varint(buf, &mut pos) else {
                     break;
                 };
-                let len = len_u64 as usize;
-                if pos + len > buf.len() {
+                let Ok(len) = usize::try_from(len_u64) else {
                     break;
-                }
-                fields.push((field_num, ProtoWire::Bytes(&buf[pos..pos + len])));
-                pos += len;
+                };
+                let Some(end) = pos.checked_add(len) else {
+                    break;
+                };
+                let Some(slice) = buf.get(pos..end) else {
+                    break;
+                };
+                fields.push((field_num, ProtoWire::Bytes(slice)));
+                pos = end;
             }
             5 => {
-                if pos + 4 > buf.len() {
+                let Some(end) = pos.checked_add(4) else {
+                    break;
+                };
+                if end > buf.len() {
                     break;
                 }
-                pos += 4;
+                pos = end;
             }
             _ => break,
         }
@@ -912,15 +1001,19 @@ pub fn decode_douyin_slice(
     };
 
     let unzipped_holder: Option<Vec<u8>> = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut budget = MAX_DECOMPRESSED_BYTES;
         let gz = GzDecoder::new(raw);
-        read_bounded(gz, raw.len().saturating_mul(3))
+        let Some(unzipped) =
+            read_bounded_with_budget(gz, raw.len().saturating_mul(3), &mut budget)
+        else {
+            // Corrupted or over-budget Gzip payload: drop frame cleanly instead of feeding Gzip header to Protobuf
+            return (None, Vec::new());
+        };
+        Some(unzipped)
     } else {
         None
     };
-    let resp_bytes: &[u8] = match unzipped_holder.as_deref() {
-        Some(u) => u,
-        None => raw,
-    };
+    let resp_bytes: &[u8] = unzipped_holder.as_deref().unwrap_or(raw);
 
     let resp_fields = parse_proto_fields(resp_bytes);
     let mut internal_ext: Option<&[u8]> = None;
@@ -952,6 +1045,9 @@ pub fn decode_douyin_slice(
 
     let mut messages = Vec::new();
     for (fnum, val) in &resp_fields {
+        if messages.len() >= MAX_MESSAGES_PER_PACKET {
+            break;
+        }
         let (1, ProtoWire::Bytes(msg_buf)) = (*fnum, val) else {
             continue;
         };
@@ -1135,5 +1231,48 @@ mod tests {
         assert_eq!(out[0].user, "虎牙水友");
         assert_eq!(out[0].text, "Rust Tars 解码成功");
         assert_eq!(out[0].color.as_deref(), Some("#38bdf8"));
+    }
+
+    #[test]
+    fn test_malformed_overflow_packets_never_panic() {
+        // 1. Douyin Protobuf wire_type=2 with u64::MAX length (previously wrapped `pos + len` in release!)
+        let mut evil_proto = Vec::new();
+        write_varint(&mut evil_proto, (8 << 3) | 2); // field 8, wire_type 2 (Bytes)
+        write_varint(&mut evil_proto, u64::MAX); // 0xffff_ffff_ffff_ffff length!
+        evil_proto.extend_from_slice(b"trailing");
+        let (ack, msgs) = decode_douyin_slice(&evil_proto, true);
+        assert!(ack.is_none());
+        assert!(msgs.is_empty());
+
+        // 2. Also test u64::MAX - 2 (wraps `pos + len` right into `0..buf.len()` when `pos >= 3`!)
+        let mut wrap_proto = Vec::new();
+        write_varint(&mut wrap_proto, (2 << 3) | 0);
+        write_varint(&mut wrap_proto, 1);
+        write_varint(&mut wrap_proto, (8 << 3) | 2);
+        write_varint(&mut wrap_proto, u64::MAX - 2);
+        wrap_proto.extend_from_slice(&[0u8; 32]);
+        let (ack2, msgs2) = decode_douyin_slice(&wrap_proto, true);
+        assert!(ack2.is_none());
+        assert!(msgs2.is_empty());
+
+        // 3. Corrupted Gzip header in Douyin payload drops cleanly
+        let mut bad_gz_frame = Vec::new();
+        encode_proto_varint_field(&mut bad_gz_frame, 2, 42);
+        encode_proto_bytes_field(&mut bad_gz_frame, 8, &[0x1f, 0x8b, 0xff, 0x00, 0x12]);
+        let (ack3, msgs3) = decode_douyin_slice(&bad_gz_frame, true);
+        assert!(ack3.is_none());
+        assert!(msgs3.is_empty());
+
+        // 4. Corrupted Zlib in Huya proto_type=1 drops cleanly
+        let mut bad_huya_push = Vec::new();
+        tars_write_int(&mut bad_huya_push, 1, 1400);
+        tars_write_bytes(&mut bad_huya_push, 2, &[0x78, 0x9c, 0xff, 0xff]);
+        tars_write_int(&mut bad_huya_push, 4, 1);
+        let mut bad_huya_outer = Vec::new();
+        tars_write_int(&mut bad_huya_outer, 0, 7);
+        tars_write_bytes(&mut bad_huya_outer, 1, &bad_huya_push);
+        let mut huya_out = Vec::new();
+        decode_huya_slice(&bad_huya_outer, &mut huya_out);
+        assert!(huya_out.is_empty());
     }
 }

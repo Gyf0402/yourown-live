@@ -8,38 +8,71 @@ const rootDir = path.resolve(__dirname, '..');
 const crateDir = path.join(rootDir, 'crates', 'livehub-core');
 const nativeOutDir = path.join(rootDir, 'src', 'native');
 const distNativeDir = path.join(rootDir, 'dist-electron', 'native');
-const mode = process.argv.includes('--sync-only') ? 'sync-only' : 'build-or-sync';
+const syncOnly = process.argv.includes('--sync-only');
+const allowFallback = process.argv.includes('--allow-fallback');
+
+function getHostCdylibName(platform) {
+  if (platform === 'win32') return 'livehub_core.dll';
+  if (platform === 'darwin') return 'liblivehub_core.dylib';
+  return 'liblivehub_core.so';
+}
+
+function getAddonCandidates() {
+  const platform = process.platform;
+  const arch = process.arch;
+  const hostLib = getHostCdylibName(platform);
+
+  if (platform === 'win32' && arch === 'x64') {
+    return [
+      {
+        built: path.join(crateDir, 'target', 'x86_64-pc-windows-msvc', 'release', 'livehub_core.dll'),
+        nodeName: 'livehub-core.win32-x64-msvc.node',
+      },
+      {
+        built: path.join(crateDir, 'target', 'x86_64-pc-windows-gnu', 'release', 'livehub_core.dll'),
+        nodeName: 'livehub-core.win32-x64-gnu.node',
+      },
+      {
+        built: path.join(crateDir, 'target', 'release', 'livehub_core.dll'),
+        nodeName: `livehub-core.${platform}-${arch}.node`,
+      },
+    ];
+  }
+
+  if (platform === 'win32' && arch === 'arm64') {
+    return [
+      {
+        built: path.join(crateDir, 'target', 'aarch64-pc-windows-msvc', 'release', 'livehub_core.dll'),
+        nodeName: 'livehub-core.win32-arm64-msvc.node',
+      },
+      {
+        built: path.join(crateDir, 'target', 'release', 'livehub_core.dll'),
+        nodeName: `livehub-core.${platform}-${arch}.node`,
+      },
+    ];
+  }
+
+  return [
+    {
+      built: path.join(crateDir, 'target', 'release', hostLib),
+      nodeName: `livehub-core.${platform}-${arch}.node`,
+    },
+  ];
+}
 
 function copyBuiltAddons() {
   mkdirSync(nativeOutDir, { recursive: true });
   mkdirSync(distNativeDir, { recursive: true });
 
-  const candidates = [
-    {
-      dll: path.join(crateDir, 'target', 'x86_64-pc-windows-msvc', 'release', 'livehub_core.dll'),
-      nodeName: 'livehub-core.win32-x64-msvc.node',
-    },
-    {
-      dll: path.join(crateDir, 'target', 'x86_64-pc-windows-gnu', 'release', 'livehub_core.dll'),
-      nodeName: 'livehub-core.win32-x64-gnu.node',
-    },
-    {
-      dll: path.join(crateDir, 'target', 'release', 'livehub_core.dll'),
-      nodeName: `livehub-core.${process.platform}-${process.arch}.node`,
-    },
-  ];
-
+  const candidates = getAddonCandidates();
   for (const c of candidates) {
-    if (existsSync(c.dll)) {
-      copyFileSync(c.dll, path.join(nativeOutDir, c.nodeName));
+    if (existsSync(c.built)) {
+      copyFileSync(c.built, path.join(nativeOutDir, c.nodeName));
     }
   }
 
-  for (const name of [
-    'livehub-core.win32-x64-msvc.node',
-    'livehub-core.win32-x64-gnu.node',
-    `livehub-core.${process.platform}-${process.arch}.node`,
-  ]) {
+  const syncNames = new Set(candidates.map((c) => c.nodeName));
+  for (const name of syncNames) {
     const srcNode = path.join(nativeOutDir, name);
     if (existsSync(srcNode)) {
       copyFileSync(srcNode, path.join(distNativeDir, name));
@@ -47,18 +80,24 @@ function copyBuiltAddons() {
   }
 }
 
-if (mode === 'build-or-sync') {
+if (!syncOnly) {
   const cargoCheck = spawnSync('cargo', ['--version'], { stdio: 'ignore', shell: true });
   if (cargoCheck.status === 0 && existsSync(path.join(crateDir, 'Cargo.toml'))) {
     console.log('[livehub-core] Building Rust native N-API module (release)...');
-    const res = spawnSync('cargo', ['build', '--release'], {
+    const res = spawnSync('cargo', ['build', '--release', '--locked'], {
       cwd: crateDir,
       stdio: 'inherit',
       shell: true,
     });
     if (res.status !== 0) {
-      console.warn('[livehub-core] Cargo build failed; keeping existing prebuilt .node / JS fallback.');
+      if (!allowFallback) {
+        console.error('[livehub-core] Cargo build failed.');
+        process.exit(res.status || 1);
+      }
+      console.warn('[livehub-core] Cargo build failed; keeping prebuilt .node / JS fallback.');
     }
+  } else if (!allowFallback) {
+    console.warn('[livehub-core] Cargo toolchain not found in PATH; syncing prebuilt .node if present.');
   }
 }
 

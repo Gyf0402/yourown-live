@@ -425,7 +425,7 @@ export function LoginModal({
                 Rust 核心: {appInfo?.rustCore?.active ? `v${appInfo.rustCore.version || '0.1.0'}` : 'Node 回退'}
               </div>
               <div className={`diag-pill ${codecInfo.workerMse ? 'ok' : 'warn'}`}>
-                Worker 解封装: {codecInfo.workerMse ? '已启用' : '主线程'}
+                Worker 环境: {codecInfo.workerMse ? '支持' : '主线程'}
               </div>
               <div className={`diag-pill ${codecInfo.mseH264 ? 'ok' : 'bad'}`}>
                 MSE H.264: {codecInfo.mseH264 ? '支持' : '不支持'}
@@ -470,7 +470,7 @@ export function LoginModal({
                   </>
                 ) : (
                   <span>
-                    可实测四平台真实压缩包（Brotli + Gzip Protobuf + Zlib + STT）在 Rust 原生核心与 Node.js 下的解包吞吐对比。
+                    合成压缩帧微基准（Brotli + Gzip Protobuf + Zlib + STT）：对比 Rust 原生编解码与 Node.js 纯算法吞吐。
                   </span>
                 )}
               </div>
@@ -483,9 +483,12 @@ export function LoginModal({
                   if (typeof window.livehub.runCoreBenchmark !== 'function') return;
                   setBenchRunning(true);
                   void window.livehub
-                    .runCoreBenchmark(1500)
+                    .runCoreBenchmark(1000)
                     .then((res) => {
                       setBenchResult(res);
+                    })
+                    .catch((err: unknown) => {
+                      setStatusMsg(err instanceof Error ? err.message : '压测执行失败');
                     })
                     .finally(() => {
                       setBenchRunning(false);
@@ -493,7 +496,7 @@ export function LoginModal({
                 }}
               >
                 <Zap size={12} />
-                <span>{benchRunning ? '压测中...' : 'Rust 压测对比'}</span>
+                <span>{benchRunning ? '压测中...' : '协议微基准'}</span>
               </button>
             </div>
 

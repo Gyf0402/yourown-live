@@ -67,14 +67,17 @@ let cachedBinding: LiveHubNativeBinding | null | undefined;
 let cachedStatus: RustCoreStatus | null = null;
 
 function resolveCandidatePaths(): string[] {
+  const arch = process.arch;
   const fileNames =
-    process.platform === 'win32'
+    process.platform === 'win32' && arch === 'x64'
       ? [
           'livehub-core.win32-x64-msvc.node',
           'livehub-core.win32-x64-gnu.node',
-          `livehub-core.${process.platform}-${process.arch}.node`,
+          `livehub-core.${process.platform}-${arch}.node`,
         ]
-      : [`livehub-core.${process.platform}-${process.arch}.node`];
+      : process.platform === 'win32' && arch === 'arm64'
+        ? ['livehub-core.win32-arm64-msvc.node', `livehub-core.${process.platform}-${arch}.node`]
+        : [`livehub-core.${process.platform}-${arch}.node`];
 
   const baseDirs = [
     path.join(__dirname, '..', 'native'),
@@ -95,6 +98,11 @@ function resolveCandidatePaths(): string[] {
 }
 
 export function getNativeCore(): LiveHubNativeBinding | null {
+  if (process.env.LIVEHUB_DISABLE_NATIVE === '1') {
+    cachedBinding = null;
+    cachedStatus = { active: false, name: 'js-fallback', capabilities: [] };
+    return null;
+  }
   if (cachedBinding !== undefined) {
     return cachedBinding;
   }
@@ -107,6 +115,26 @@ export function getNativeCore(): LiveHubNativeBinding | null {
     if (!existsSync(candidate)) continue;
     try {
       const mod = nativeRequire(candidate) as LiveHubNativeBinding;
+      const requiredFns: Array<keyof LiveHubNativeBinding> = [
+        'getCoreInfo',
+        'benchmarkNativeDanmaku',
+        'signBilibiliWbi',
+        'buildHuyaAnticode',
+        'encodeDouyuStt',
+        'decodeDouyuFrame',
+        'encodeBilibiliPacket',
+        'decodeBilibiliPacket',
+        'encodeHuyaJoin',
+        'encodeHuyaHb',
+        'decodeHuyaFrame',
+        'encodeDouyinHb',
+        'decodeDouyinFrame',
+      ];
+      for (const fn of requiredFns) {
+        if (typeof mod[fn] !== 'function') {
+          throw new Error(`原生模块缺少导出函数 ${String(fn)}`);
+        }
+      }
       const info = mod.getCoreInfo();
       cachedBinding = mod;
       cachedStatus = {
@@ -243,8 +271,9 @@ function jsParseProto(buf: Buffer): Array<{ fieldNum: number; val?: bigint; buf?
   return fields;
 }
 
-export function runHybridDanmakuBenchmark(rawIterations = 1200): CoreBenchmarkComparison {
-  const iterations = Math.max(100, Math.min(10_000, Math.round(rawIterations)));
+export function runHybridDanmakuBenchmark(rawIterations = 1000): CoreBenchmarkComparison {
+  const safeRaw = Number.isFinite(rawIterations) ? Number(rawIterations) : 1000;
+  const iterations = Math.max(100, Math.min(2_000, Math.round(safeRaw)));
   const native = getNativeCore();
 
   // Construct identical synthetic packets for JS baseline timing
@@ -512,12 +541,19 @@ export function runHybridDanmakuBenchmark(rawIterations = 1200): CoreBenchmarkCo
   if (native) {
     const res = native.benchmarkNativeDanmaku(iterations);
     rustMs = res.elapsedMs;
+    if (res.decodedMessages !== jsDecoded) {
+      recordDiagnostic(
+        'warn',
+        'system',
+        `微基准消息计数不一致（Rust=${res.decodedMessages}, JS=${jsDecoded}）`
+      );
+    }
     decodedMessages = res.decodedMessages;
     speedup = rustMs > 0 ? Math.round((jsMs / rustMs) * 100) / 100 : null;
     recordDiagnostic(
       'info',
       'system',
-      `弹幕管线压测完成（${totalPackets} 个压缩包 / ${decodedMessages} 条弹幕）：Rust ${rustMs}ms vs Node.js ${jsMs}ms（提速 ${speedup ?? '-'}×）`
+      `弹幕协议微基准完成（${totalPackets} 个合成压缩帧 / ${decodedMessages} 条弹幕）：Rust ${rustMs}ms vs Node.js ${jsMs}ms（${speedup ?? '-'}×）`
     );
   }
 
