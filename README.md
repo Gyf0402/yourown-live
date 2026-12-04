@@ -12,9 +12,9 @@
 
 <br />
 
-![YourOwn Live 实机演示：左屏看直播 + 右屏刷抖音 + 1/2 键一键独听 + Alt+X 老板键隐身](./docs/screenshots/demo-preview.gif)
+![YourOwn Live v0.1.14 实机演示：单屏 → 左屏看直播右屏刷B站 → 主副三屏拖拽调比例 → 四分屏同看 → 浅色/暗色一键切换](./docs/screenshots/demo-preview.gif)
 
-<sub>🎬 <b>12 秒实机演示</b>：左屏纯净直连看直播 · 右屏丝滑刷抖音 · 按 <code>1</code> / <code>2</code> 键一键独听不串音 · <code>Alt+X</code> 老板键瞬间隐身静音并秒切工作界面</sub>
+<sub>🎬 <b>v0.1.14 实机演示</b>：纯净直连看直播 · 一键切「左屏看直播 + 右屏刷 B站」 · 主副三屏拖动中缝调比例 · 四分屏同看弹幕不卡 · 浅色 / 暗色观影一键切换</sub>
 
 ---
 
@@ -49,14 +49,36 @@
 
 ## 📸 实机预览
 
-**浅色毛玻璃 · 虎牙 / 斗鱼 / B站三屏同看（自动分组 & 开播排序）**
-![浅色三屏同看](./docs/screenshots/light-split.png)
+> 以下截图均为 v0.1.14 新界面实机截取（游客模式、未登录任何平台）。
 
-**暗色观影模式 · 2K 原画低延迟直连、原生 Canvas 弹幕与悬浮控制栏**
-![暗色观影模式](./docs/screenshots/dark-cinema.png)
+**四分屏同看 · B站 / 斗鱼 / 虎牙赛事与主播同屏直连，实时开播状态与多行分组标签**
+![四分屏同看](./docs/screenshots/quad-dark.png)
 
-**设置中心 · 编解码硬解检测与实时连接诊断**
-![连接诊断面板](./docs/screenshots/settings-diagnostics.png)
+**边看边刷 · 左屏纯净直连看直播，右屏直接刷 B站 / 抖音（迷你浏览器顶栏 + 自适应缩放）**
+![左屏看直播右屏刷B站](./docs/screenshots/watch-and-scroll.png)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>浅色主题 · 主副三屏（中缝可拖拽调比例）</b><br />
+      <img src="./docs/screenshots/light-split.png" alt="浅色主副三屏" />
+    </td>
+    <td width="50%" valign="top">
+      <b>暗色观影 · 单屏沉浸 + 弹幕样式面板</b><br />
+      <img src="./docs/screenshots/dark-cinema.png" alt="暗色单屏与弹幕设置" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>迷你聊天流 · 小分屏也能看清弹幕</b><br />
+      <img src="./docs/screenshots/danmaku-chat.png" alt="迷你聊天流弹幕模式" />
+    </td>
+    <td width="50%" valign="top">
+      <b>设置中心 · 硬解检测与实时连接诊断</b><br />
+      <img src="./docs/screenshots/settings-diagnostics.png" alt="连接诊断面板" />
+    </td>
+  </tr>
+</table>
 
 ---
 
