@@ -6,6 +6,7 @@
 [![Downloads](https://img.shields.io/github/downloads/Gyf0402/yourown-live/total?style=flat-square&color=2ea44f&label=Downloads)](https://github.com/Gyf0402/yourown-live/releases)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square)
 ![Electron](https://img.shields.io/badge/Electron-45-47848F?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-N--API-DEA584?style=flat-square)
 ![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-248a3d?style=flat-square)
@@ -31,15 +32,15 @@
 
 ---
 
-## 🆕 最新版本 v0.1.14
+## 🆕 最新版本 v0.1.15
 
-> **焕新界面 + 轻量内核**：四分屏同开 + 弹幕刷屏也能稳稳丝滑。
+> **Rust 原生核心 + 四平台 2K/4K 低延迟进阶**：主进程与渲染开销进一步大幅下降，多屏原画同播更轻、更稳。
 
-- 🎨 **界面全面焕新**：样式体系重构为 8 个独立模块，重新打磨顶栏、侧边栏主播卡片、分屏工具条与播放器悬浮控制栏；分组标签支持多行完整展示，自定义分组再多也不会被折叠隐藏。
-- ⚡ **斗鱼零进程签名**：用主进程 `node:vm` 沙箱替代隐藏签名窗口，配合房间级上下文缓存与失效自动重试，少开一个 Chromium 渲染进程。
-- 💬 **弹幕管线降载**：字节特征预筛 + 分屏独立有界队列，赛事大房间刷屏不再挤占其他分屏；窗口最小化或老板键隐藏时自动暂停弹幕解析与渲染，仅保留心跳保活。
-- 🖼️ **GPU 显存池化与分级帧率**：离屏 Canvas 纹理即时回收 + 引用计数 LRU 弹幕精灵缓存，主屏 / 副屏按需分级限帧。
-- 🧊 **渲染隔离**：后台开播巡检不再触发整树重渲染，分屏拖拽改为 `rAF` 直驱 DOM，音量调节防抖，直播状态灯改用 GPU 合成动画。
+- 🦀 **Rust N-API 原生协议核心（`livehub-core`）**：将 B站（Brotli / Zlib 嵌套帧）、抖音（Protobuf + Gzip + ACK）、虎牙（Tars + Zlib）、斗鱼（STT 帧）二进制弹幕编解码与 WBI / `anticode` 签名下沉至 Rust 原生模块，单包解码微秒级完成，同时保留零依赖 Node.js 自动兼容回退。
+- 🐯 **虎牙桌面端原画 & HEVC Annex-B 直连**：恢复虎牙 PC 端蓝光 20M / 30M 等专属高码率档位与多 CDN 线路切换，支持桌面端 H.265 `imgplus` Annex-B 流实时重封装与异常无感回退 H.264（感谢 @XZX317568）。
+- 🎬 **Worker 解封装 & HEVC / AV1 FLV 解锁**：启用独立 Web Worker 线程解封装 FLV（首帧异常自动降级兜底），结合 MSE 硬解探测解锁 B站 / 抖音 / 虎牙 2K / 4K HEVC 与 AV1 超低延迟 FLV 直连。
+- 🔐 **抖音原生 `a_bogus` 签名 & 4K 增强**：内置纯算法 `a_bogus` 签名引擎，完整解析主备 FLV / HLS 线路与混合编码档位。
+- 🔊 **跨分屏响度均衡 & 防误触控制**：新增实时动态响度均衡开关；改为画面中央悬浮播放/暂停按钮，单击切焦点不再误触暂停；设置中心新增 Rust 核心状态与协议微基准压测。
 
 > 📊 **压测结果**（`2×2` 四路直播同开 + 8,000 条弹幕 IPC 风暴 + 440 次界面操作）：**0 次长任务**、帧间隔 **P99 8.5 ms**、全程无内存泄漏。
 >
@@ -180,10 +181,10 @@ pnpm start
 
 ## 🧩 技术栈
 
-- **桌面端框架**：Electron 45（硬件解码 + MediaFoundation HEVC 支持 + `node:vm` 零进程斗鱼签名 + 独立分区沙箱抖音签名 + 系统托盘）
+- **桌面端框架**：Electron 45 + **Rust `napi-rs` 原生核心 (`livehub-core`)**（硬件解码 + MediaFoundation HEVC 支持 + `node:vm` 零进程斗鱼签名 + 纯算法抖音 `a_bogus` 签名 + 系统托盘）
 - **前端界面**：React 19 + TypeScript + Vite 6 + Lucide Icons（模块化 CSS 设计令牌体系，GPU 合成动效）
-- **流媒体解码**：`mpegts.js`（低延迟 HTTP-FLV）+ `hls.js`（HLS 容灾回退）
-- **原生弹幕协议**：`ws`（斗鱼 STT / B站 WBI+Brotli / 虎牙 Tars / 抖音 Protobuf）+ 高 DPI Canvas 渲染
+- **流媒体解码**：`mpegts.js`（Worker 低延迟 HTTP-FLV + 虎牙 HEVC Annex-B 重封装）+ `hls.js`（HLS 容灾回退）
+- **原生弹幕协议**：Rust N-API 二进制编解码（斗鱼 STT / B站 WBI+Brotli / 虎牙 Tars+Zlib / 抖音 Protobuf+Gzip，含 Node.js 自动回退）+ 高 DPI Canvas 渲染
 
 ---
 

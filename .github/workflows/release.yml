@@ -30,6 +30,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build Rust native N-API core (MSVC x64) & Run tests
+        shell: pwsh
+        run: |
+          cargo build --manifest-path crates/livehub-core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+          pnpm test
+
       - name: Build & Package Windows Release (NSIS + Portable ZIP)
         run: pnpm dist:win
 
@@ -59,13 +65,13 @@ jobs:
             >
             > 🔄 **如何无损升级**：用户收藏、分组、设置与登录状态均保存在系统 `%APPDATA%\yourown-live\` 目录，直接覆盖安装新版 `Setup.exe` 或解压新版 `Portable.zip` 替换旧目录即可保留全部数据。
 
-            ## ✨ v0.1.14 更新日志
+            ## ✨ v0.1.15 更新日志
 
-            - **全面升级界面视觉与模块化样式体系**：将样式系统重构为 8 个独立模块（设计变量、壳层、侧边栏、多屏舞台、播放器、浮层与动效），精致化打磨顶栏控制区、侧边栏多行分组标签与主播卡片、分屏工具条及播放器悬浮控制栏
-            - **零进程斗鱼流签名引擎**：采用主进程隔离 `node:vm` 沙箱替代隐藏签名窗口，结合房间级 `vm.Context` LRU 缓存与预编译脚本，彻底省去额外 Chromium 渲染进程内存开销并支持异常自动失效重试
-            - **高密度弹幕管线与后台静默降载**：主进程引入字节特征快速预筛与分屏槽位独立有界队列，防止赛事大房间刷屏阻塞其余分屏；窗口最小化或老板键隐藏时自动暂停弹幕解压解析与渲染唤醒，仅保留心跳与回执保活
-            - **弹幕画布 GPU 显存池化与分级帧率**：新增离屏 `Canvas` 纹理即时回收池与引用计数 LRU 弹幕精灵缓存，配合 `O(1)` 槽位分发器及主副分屏自适应帧率限流，大幅降低四分屏高负载下的 CPU/GPU 占用
-            - **多屏同播渲染隔离与合成层加速**：加固 `LivePane` 记忆化边界以阻断后台定时开播巡检引发的整树重渲染；分屏比例拖拽升级为 `rAF` 原生 DOM 驱动，优化音量调节防抖与直播状态灯 GPU 合成动画，实现零长任务丝滑播放
+            - **Rust 原生协议与签名引擎（`livehub-core` N-API）**：将 B站（Brotli / Zlib 嵌套帧）、抖音（Protobuf + Gzip + 后台 ACK 回执）、虎牙（Tars + Zlib）、斗鱼（STT 二进制帧）弹幕解包及 B站 WBI / 虎牙 `anticode` 签名下沉至 Rust 原生模块，单包解码耗时降至微秒级，内置单包累计解压预算与边界防护，并保留 Node.js 自动兼容回退
+            - **虎牙电脑版原画恢复与 HEVC Annex-B 直连支持**：补齐虎牙 PC 端蓝光 20M / 30M 等高码率档位与多 CDN 线路选择，支持桌面端 H.265 `imgplus` 高清流 Annex-B 实时封装及解码失败自动无感回退 H.264（感谢 @XZX317568 PR #4、#5）
+            - **Worker 线程 FLV 解封装与 HEVC / AV1 低延迟直连**：启用 `mpegts.js` Web Worker 独立线程解封装（异常自动回退主线程），结合 MSE 硬件编解码探测解锁 B站 / 抖音 2K / 4K HEVC 与 AV1 HTTP-FLV 超低延迟播放
+            - **抖音原生 `a_bogus` 签名与 4K 画质增强**：内置纯算法 `a_bogus` 签名引擎与桌面高规格流解析，补齐主备 FLV / HLS 容灾与混合编码筛选
+            - **跨分屏响度均衡、防误触播放按钮与诊断面板升级**：新增 Web Audio 动态响度均衡开关；优化播放器中央悬浮播放/暂停按钮避免单击切屏误触；设置中心支持查看 Rust 核心状态与一键协议微基准测试
           files: |
             release/YourOwn-Live-*-win-x64-Setup.exe
             release/YourOwn-Live-*-win-x64-Portable.zip
