@@ -19,7 +19,7 @@
   height: 100%;
   object-fit: contain;
   background: #000;
-  cursor: pointer;
+  cursor: default;
   opacity: 0;
   transform: scale(1.012);
   transition:
@@ -257,9 +257,9 @@
 }
 
 /* ---------------------------------------------------------------------------
- * Center pause button & HUD toast
+ * Center playback button & HUD toast
  * ------------------------------------------------------------------------ */
-.direct-pause-center {
+.direct-playback-center {
   position: absolute;
   z-index: 15;
   width: 60px;
@@ -274,15 +274,35 @@
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-  animation: livehub-pop-in 0.26s var(--spring-bounce) backwards;
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
   transition:
+    opacity 0.18s var(--ease),
     transform var(--dur) var(--spring),
     background var(--dur) ease;
 }
 
-.direct-pause-center:hover {
+.direct-playback-center.is-visible,
+.direct-playback-center:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.direct-playback-center:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 4px;
+}
+
+.direct-playback-center:hover {
   transform: scale(1.07);
   background: rgba(20, 20, 24, 0.72);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .direct-playback-center {
+    transition: none;
+  }
 }
 
 .direct-hud-toast {

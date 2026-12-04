@@ -303,7 +303,79 @@ async function resolveHuyaNumericRid(roomId: string): Promise<string> {
   return roomId;
 }
 
-async function extractHuya(req: DirectStreamRequest): Promise<DirectStreamResult> {
+interface HuyaStreamInfo {
+  sCdnType: string;
+  sStreamName: string;
+  sFlvUrl: string;
+  sFlvUrlSuffix: string;
+  sFlvAntiCode: string;
+  sHlsUrl?: string;
+  sHlsUrlSuffix?: string;
+  sHlsAntiCode?: string;
+}
+
+interface HuyaBitRate {
+  iBitRate: number;
+  sDisplayName: string;
+  iCodecType?: number;
+}
+
+async function fetchHuyaDesktopStream(roomId: string, liveSession: Session): Promise<{
+  cdnList: HuyaStreamInfo[];
+  rateArray: HuyaBitRate[];
+} | null> {
+  try {
+    const resp = await sessionFetchWithTimeout(
+      liveSession,
+      `https://www.huya.com/${encodeURIComponent(roomId)}`,
+      5500,
+      { headers: { 'User-Agent': DESKTOP_UA, Referer: 'https://www.huya.com/' } }
+    );
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    const marker = /\bhyPlayerConfig\s*=\s*\{[\s\S]*?\bstream\s*:\s*(?=\{)/.exec(html);
+    if (!marker) return null;
+
+    // Read only the JSON stream object; never execute scripts from the room page.
+    const start = marker.index + marker[0].length;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < html.length; i += 1) {
+      const ch = html[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}' && --depth === 0) {
+        const stream = JSON.parse(html.slice(start, i + 1)) as {
+          data?: Array<{ gameStreamInfoList?: HuyaStreamInfo[] }>;
+          vMultiStreamInfo?: HuyaBitRate[];
+        };
+        const cdnList = (stream.data?.[0]?.gameStreamInfoList || []).filter(
+          (c) => Boolean(c.sFlvUrl || c.sHlsUrl)
+        );
+        // The direct FLV path requests H.264. HEVC-only/HDR tiers need a different playback path.
+        const rateArray = (stream.vMultiStreamInfo || []).filter(
+          (r) => (r.iCodecType ?? 0) === 0 && Number.isFinite(r.iBitRate) && r.iBitRate >= 0
+        );
+        return cdnList.length && rateArray.length ? { cdnList, rateArray } : null;
+      }
+    }
+  } catch {
+    // Keep the mobile API as a fallback if the desktop page is unavailable or changes format.
+  }
+  return null;
+}
+
+async function extractHuya(
+  req: DirectStreamRequest,
+  liveSession: Session
+): Promise<DirectStreamResult> {
   const referer = 'https://www.huya.com/';
   const numericRid = await resolveHuyaNumericRid(req.roomId);
 
@@ -324,18 +396,9 @@ async function extractHuya(req: DirectStreamRequest): Promise<DirectStreamResult
       profileInfo?: { nick?: string };
       liveData?: { introduction?: string; nick?: string; gameFullName?: string };
       stream?: {
-        baseSteamInfoList?: Array<{
-          sCdnType: string;
-          sStreamName: string;
-          sFlvUrl: string;
-          sFlvUrlSuffix: string;
-          sFlvAntiCode: string;
-          sHlsUrl?: string;
-          sHlsUrlSuffix?: string;
-          sHlsAntiCode?: string;
-        }>;
+        baseSteamInfoList?: HuyaStreamInfo[];
         flv?: {
-          rateArray?: Array<{ iBitRate: number; sDisplayName: string }>;
+          rateArray?: HuyaBitRate[];
         };
       };
     };
@@ -362,7 +425,10 @@ async function extractHuya(req: DirectStreamRequest): Promise<DirectStreamResult
     };
   }
 
-  const cdnList = (data.stream?.baseSteamInfoList || []).filter(
+  // Mobile rateArray can omit the origin label (e.g. 蓝光30M, bitrate 0) and PC-only tiers.
+  // Use the same Chromium session as platform login to read the desktop player's stream config.
+  const desktopStream = await fetchHuyaDesktopStream(req.roomId, liveSession);
+  const cdnList = desktopStream?.cdnList || (data.stream?.baseSteamInfoList || []).filter(
     (c) => Boolean(c.sFlvUrl || c.sHlsUrl)
   );
   if (cdnList.length === 0) {
@@ -381,7 +447,7 @@ async function extractHuya(req: DirectStreamRequest): Promise<DirectStreamResult
     };
   }
 
-  const rateArray = data.stream?.flv?.rateArray || [];
+  const rateArray = desktopStream?.rateArray || data.stream?.flv?.rateArray || [];
   const zeroRate = rateArray.find((r) => r.iBitRate === 0);
   const rawQualities: Array<{ id: string; label: string }> = [
     { id: '0', label: zeroRate?.sDisplayName || '原画' },
@@ -404,7 +470,7 @@ async function extractHuya(req: DirectStreamRequest): Promise<DirectStreamResult
     (req.lineId && cdnList.find((c) => c.sCdnType === req.lineId)) || cdnList[0];
 
   // For PC/gaming rooms with >= 4M Blu-ray tiers, Huya's mobile API appends '-imgplus' which caps
-  // origin streams at 8Mbps instead of true 10~20Mbps PC origin. For low-bitrate/mobile rooms
+  // origin streams at 8Mbps instead of true 10~30Mbps PC origin. For low-bitrate/mobile rooms
   // (no >= 4000 rate tier), keep '-imgplus' so their 60fps boosted stream is preserved.
   const hasHighBitrateTier = rateArray.some((r) => r.iBitRate >= 4000);
   const effectiveStreamName =
@@ -1682,7 +1748,7 @@ export async function resolveDirectStream(
     let result: DirectStreamResult;
     switch (req.platform) {
       case 'huya':
-        result = await extractHuya(req);
+        result = await extractHuya(req, liveSession);
         break;
       case 'bilibili':
         result = await extractBilibili(req, liveSession);
