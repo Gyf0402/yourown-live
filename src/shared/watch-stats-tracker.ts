@@ -1,0 +1,678 @@
+import {
+  buildStreamerSecondsLookup,
+  createEmptyWatchStatsStore,
+  formatLocalDateKey,
+  getStreamerWatchKey,
+  recordWatchElapsed,
+  removeStreamerFromWatchStats,
+  sanitizeWatchStatsStore,
+} from './watch-stats';
+import type {
+  ActiveWatchPaneInput,
+  ActiveWatchSessionState,
+} from './watch-stats';
+import type {
+  LiveHubAPI,
+  WatchStatsLoadResult,
+  WatchStatsSaveOptions,
+  WatchStatsSaveResult,
+  WatchStatsStore,
+} from './types';
+
+export type WatchRealtimeListener = () => void;
+export type WatchSummaryListener = (lookup: Record<string, number>) => void;
+
+const DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25_000;
+const DEFAULT_SUMMARY_BROADCAST_INTERVAL_MS = 60_000;
+const DEFAULT_RETRY_SAVE_DELAY_MS = 4_000;
+
+export interface ActiveLiveWatchSnapshot {
+  activeStreamerKeys: Set<string>;
+  activeSessionSecondsByKey: Map<string, number>;
+  activePanes: ActiveWatchPaneInput[];
+}
+
+interface RecordedTickEntry {
+  seq: number;
+  panes: ActiveWatchPaneInput[];
+  rawElapsedSeconds: number;
+  nowMs: number;
+}
+
+export interface WatchStatsTrackerOptions {
+  loadStats?: () => Promise<WatchStatsLoadResult | WatchStatsStore>;
+  saveStats?: (
+    store: WatchStatsStore,
+    options?: WatchStatsSaveOptions
+  ) => Promise<WatchStatsSaveResult | void>;
+  nowFn?: () => number;
+  isDocumentHiddenFn?: () => boolean;
+  autoFlushIntervalMs?: number;
+  summaryBroadcastIntervalMs?: number;
+  retrySaveDelayMs?: number;
+}
+
+function normalizeLoadResult(raw: WatchStatsLoadResult | WatchStatsStore | null | undefined): WatchStatsLoadResult {
+  if (raw && typeof raw === 'object' && 'store' in raw) {
+    return {
+      store: sanitizeWatchStatsStore(raw.store),
+      readError: typeof raw.readError === 'string' ? raw.readError : undefined,
+    };
+  }
+  return {
+    store: sanitizeWatchStatsStore(raw),
+  };
+}
+
+function normalizeSaveResult(raw: WatchStatsSaveResult | void): WatchStatsSaveResult {
+  if (raw && typeof raw === 'object' && 'ok' in raw) {
+    return raw;
+  }
+  return { ok: true };
+}
+
+export class WatchStatsTracker {
+  private readonly loadStatsFn: () => Promise<WatchStatsLoadResult | WatchStatsStore>;
+  private readonly saveStatsFn: (
+    store: WatchStatsStore,
+    options?: WatchStatsSaveOptions
+  ) => Promise<WatchStatsSaveResult | void>;
+  private readonly nowFn: () => number;
+  private readonly isDocHiddenFn: () => boolean;
+  private readonly autoFlushIntervalMs: number;
+  private readonly summaryBroadcastIntervalMs: number;
+  private readonly retrySaveDelayMs: number;
+
+  private store: WatchStatsStore;
+  private hydrated = false;
+  private hydratePromise: Promise<WatchStatsStore> | null = null;
+  private readError: string | null = null;
+  private preHydrationTicks: RecordedTickEntry[] = [];
+  private unmergedRecoveryTicks: RecordedTickEntry[] = [];
+
+  private bossHidden = false;
+  private windowHidden = false;
+  private activeSlots = new Map<number, ActiveWatchPaneInput>();
+  private sessionMap = new Map<string, ActiveWatchSessionState>();
+
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private retrySaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastTickAt: number | null = null;
+  private lastFlushAt = 0;
+  private lastSummaryBroadcastAt = 0;
+  private lastObservedDateKey = '';
+
+  private mutationSeq = 0;
+  private savedSeq = 0;
+  private forceNextSave = false;
+  private historyRevision = 0;
+  private inFlightFlush: Promise<boolean> | null = null;
+
+  private realtimeListeners = new Set<WatchRealtimeListener>();
+  private summaryListeners = new Set<WatchSummaryListener>();
+  private cachedLookup: Record<string, number> = {};
+
+  constructor(options: WatchStatsTrackerOptions = {}) {
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    this.isDocHiddenFn =
+      options.isDocumentHiddenFn ??
+      (() => typeof document !== 'undefined' && Boolean(document.hidden));
+    this.loadStatsFn =
+      options.loadStats ??
+      (async () => {
+        const api =
+          typeof window !== 'undefined'
+            ? (window as unknown as { livehub?: Partial<LiveHubAPI> }).livehub
+            : undefined;
+        if (typeof api?.loadWatchStats === 'function') {
+          return api.loadWatchStats();
+        }
+        return { store: createEmptyWatchStatsStore(this.nowFn()) };
+      });
+    this.saveStatsFn =
+      options.saveStats ??
+      (async (store, saveOpts) => {
+        const api =
+          typeof window !== 'undefined'
+            ? (window as unknown as { livehub?: Partial<LiveHubAPI> }).livehub
+            : undefined;
+        if (typeof api?.saveWatchStats === 'function') {
+          return api.saveWatchStats(store, saveOpts);
+        }
+        return { ok: true };
+      });
+    this.autoFlushIntervalMs = options.autoFlushIntervalMs ?? DEFAULT_AUTO_FLUSH_INTERVAL_MS;
+    this.summaryBroadcastIntervalMs =
+      options.summaryBroadcastIntervalMs ?? DEFAULT_SUMMARY_BROADCAST_INTERVAL_MS;
+    this.retrySaveDelayMs = options.retrySaveDelayMs ?? DEFAULT_RETRY_SAVE_DELAY_MS;
+
+    const now = this.nowFn();
+    this.store = createEmptyWatchStatsStore(now);
+    this.lastObservedDateKey = formatLocalDateKey(now);
+  }
+
+  hydrate(): Promise<WatchStatsStore> {
+    if (this.hydrated) {
+      return Promise.resolve(this.store);
+    }
+    if (this.hydratePromise) {
+      return this.hydratePromise;
+    }
+
+    this.hydratePromise = (async () => {
+      let loadedRes: WatchStatsLoadResult;
+      try {
+        const raw = await this.loadStatsFn();
+        loadedRes = normalizeLoadResult(raw);
+      } catch (err) {
+        loadedRes = {
+          store: createEmptyWatchStatsStore(this.nowFn()),
+          readError: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      // Rebuild store & sessionMap from loaded base, then replay any early pre-hydration playback ticks
+      this.store = sanitizeWatchStatsStore(loadedRes.store, this.nowFn());
+      this.readError = loadedRes.readError ?? null;
+      this.sessionMap.clear();
+      this.unmergedRecoveryTicks = [];
+
+      const earlyTicks = this.preHydrationTicks;
+      this.preHydrationTicks = [];
+      let replayedAny = false;
+      for (const entry of earlyTicks) {
+        const ok = recordWatchElapsed(
+          this.store,
+          entry.panes,
+          entry.rawElapsedSeconds,
+          entry.nowMs,
+          this.sessionMap
+        );
+        if (ok) {
+          replayedAny = true;
+          if (this.readError !== null) {
+            this.unmergedRecoveryTicks.push(entry);
+          }
+        }
+      }
+
+      this.hydrated = true;
+      this.hydratePromise = null;
+      this.lastObservedDateKey = formatLocalDateKey(this.nowFn());
+      this.historyRevision += 1;
+
+      if (replayedAny) {
+        this.mutationSeq += 1;
+      }
+
+      this.refreshLookupAndNotifySummary();
+      this.notifyRealtime();
+
+      if (this.mutationSeq > this.savedSeq) {
+        void this.flushAsync();
+      }
+
+      return this.store;
+    })();
+
+    return this.hydratePromise;
+  }
+
+  getStore(): WatchStatsStore {
+    return this.store;
+  }
+
+  getLookup(): Record<string, number> {
+    return this.cachedLookup;
+  }
+
+  getHistoryRevision(): number {
+    return this.historyRevision;
+  }
+
+  getReadError(): string | null {
+    return this.readError;
+  }
+
+  hasUnsavedChanges(): boolean {
+    return this.mutationSeq > this.savedSeq || this.forceNextSave;
+  }
+
+  getActiveSnapshot(): ActiveLiveWatchSnapshot {
+    const eligible = this.getEligiblePanes();
+    const activeStreamerKeys = new Set<string>();
+    const activeSessionSecondsByKey = new Map<string, number>();
+    for (const p of eligible) {
+      const key = getStreamerWatchKey(p.platform, p.roomId);
+      activeStreamerKeys.add(key);
+      const sess = this.sessionMap.get(key);
+      if (sess) {
+        activeSessionSecondsByKey.set(key, Math.round(sess.currentSessionSeconds));
+      }
+    }
+    return {
+      activeStreamerKeys,
+      activeSessionSecondsByKey,
+      activePanes: eligible,
+    };
+  }
+
+  setBossHidden(hidden: boolean): void {
+    this.setWindowVisibility({ hidden: this.windowHidden, bossHidden: hidden });
+  }
+
+  setWindowHidden(hidden: boolean): void {
+    this.setWindowVisibility({ hidden, bossHidden: this.bossHidden });
+  }
+
+  setWindowVisibility(payload: { hidden: boolean; bossHidden?: boolean }): void {
+    const nextWindowHidden = Boolean(payload.hidden);
+    const nextBossHidden =
+      typeof payload.bossHidden === 'boolean' ? payload.bossHidden : this.bossHidden;
+    if (nextWindowHidden === this.windowHidden && nextBossHidden === this.bossHidden) {
+      return;
+    }
+
+    const now = this.nowFn();
+    // Settle elapsed time under the PREVIOUS visibility state before changing eligibility
+    this.settleCurrentTick(now);
+
+    this.windowHidden = nextWindowHidden;
+    this.bossHidden = nextBossHidden;
+    this.syncTicker(now);
+    this.notifyRealtime();
+
+    if ((this.windowHidden || this.bossHidden) && this.hasUnsavedChanges()) {
+      void this.flushAsync();
+    }
+  }
+
+  updateSlot(slotIndex: number, next: ActiveWatchPaneInput | null): void {
+    const prev = this.activeSlots.get(slotIndex) ?? null;
+    const prevKey = prev ? getStreamerWatchKey(prev.platform, prev.roomId) : null;
+    const nextKey = next ? getStreamerWatchKey(next.platform, next.roomId) : null;
+    const now = this.nowFn();
+
+    if (
+      prevKey !== nextKey ||
+      (prev && next && (prev.unmuted !== next.unmuted || prev.solo !== next.solo))
+    ) {
+      this.settleCurrentTick(now);
+    }
+
+    if (!next) {
+      if (!prev) return;
+      this.activeSlots.delete(slotIndex);
+      this.syncTicker(now);
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+      return;
+    }
+
+    this.activeSlots.set(slotIndex, next);
+    this.syncTicker(now);
+    if (prevKey !== nextKey) {
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (prevKey && this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+    } else if (
+      prev &&
+      (prev.displayName !== next.displayName ||
+        prev.unmuted !== next.unmuted ||
+        prev.title !== next.title ||
+        prev.category !== next.category)
+    ) {
+      this.notifyRealtime();
+    }
+  }
+
+  clearInactiveSlotsFrom(visibleSlotCount: number): void {
+    const now = this.nowFn();
+    let changed = false;
+    for (const slot of Array.from(this.activeSlots.keys())) {
+      if (slot >= visibleSlotCount) {
+        if (!changed) {
+          this.settleCurrentTick(now);
+          changed = true;
+        }
+        this.activeSlots.delete(slot);
+      }
+    }
+    if (changed) {
+      this.syncTicker(now);
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+    }
+  }
+
+  async removeStreamerAsync(streamerKey: string): Promise<void> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
+    const now = this.nowFn();
+    this.settleCurrentTick(now);
+    const normKey = streamerKey.trim().toLowerCase();
+    this.store = removeStreamerFromWatchStats(this.store, normKey, now);
+    this.sessionMap.delete(normKey);
+    this.unmergedRecoveryTicks = this.unmergedRecoveryTicks
+      .map((t) => ({
+        ...t,
+        panes: t.panes.filter(
+          (p) => getStreamerWatchKey(p.platform, p.roomId) !== normKey
+        ),
+      }))
+      .filter((t) => t.panes.length > 0);
+    this.historyRevision += 1;
+    this.mutationSeq += 1;
+    this.refreshLookupAndNotifySummary(now);
+    this.notifyRealtime();
+    await this.flushAsync();
+  }
+
+  removeStreamer(streamerKey: string): void {
+    void this.removeStreamerAsync(streamerKey);
+  }
+
+  async clearAllAsync(): Promise<void> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
+    const now = this.nowFn();
+    this.store = createEmptyWatchStatsStore(now);
+    this.sessionMap.clear();
+    this.preHydrationTicks = [];
+    this.unmergedRecoveryTicks = [];
+    this.readError = null;
+    if (this.tickTimer !== null) {
+      this.lastTickAt = now;
+    } else {
+      this.lastTickAt = null;
+    }
+    this.historyRevision += 1;
+    this.mutationSeq += 1;
+    this.forceNextSave = true;
+    this.refreshLookupAndNotifySummary(now);
+    this.notifyRealtime();
+    await this.flushAsync({ forceReplace: true });
+  }
+
+  clearAll(): void {
+    void this.clearAllAsync();
+  }
+
+  async importValidatedStoreAsync(cleanStore: WatchStatsStore): Promise<void> {
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
+    const now = this.nowFn();
+    this.store = sanitizeWatchStatsStore(cleanStore, now);
+    // Reset active session state & tick baseline so pre-import playback never leaks into restored history
+    this.sessionMap.clear();
+    this.preHydrationTicks = [];
+    this.unmergedRecoveryTicks = [];
+    this.readError = null;
+    if (this.tickTimer !== null) {
+      this.lastTickAt = now;
+    } else {
+      this.lastTickAt = null;
+    }
+    this.historyRevision += 1;
+    this.mutationSeq += 1;
+    this.forceNextSave = true;
+    this.refreshLookupAndNotifySummary(now);
+    this.notifyRealtime();
+    await this.flushAsync({ forceReplace: true });
+  }
+
+  importValidatedStore(cleanStore: WatchStatsStore): void {
+    void this.importValidatedStoreAsync(cleanStore);
+  }
+
+  flushNow(): void {
+    void this.flushAsync();
+  }
+
+  async flushAsync(options?: WatchStatsSaveOptions): Promise<boolean> {
+    const now = this.nowFn();
+    this.settleCurrentTick(now);
+
+    if (!this.hydrated) {
+      await this.hydrate();
+    }
+
+    if (this.inFlightFlush) {
+      await this.inFlightFlush;
+      if (!this.hasUnsavedChanges() && !options?.forceReplace) {
+        return true;
+      }
+    }
+
+    const run = async (): Promise<boolean> => {
+      this.clearRetrySaveTimer();
+
+      while (this.mutationSeq > this.savedSeq || this.forceNextSave || options?.forceReplace) {
+        const targetSeq = this.mutationSeq;
+        const useForce = Boolean(options?.forceReplace || this.forceNextSave);
+        // Clear single-shot caller force flag after first iteration
+        options = undefined;
+
+        const snapshot = sanitizeWatchStatsStore(this.store, this.nowFn());
+        let res: WatchStatsSaveResult;
+        try {
+          res = normalizeSaveResult(
+            await this.saveStatsFn(snapshot, useForce ? { forceReplace: true } : undefined)
+          );
+        } catch (err) {
+          res = {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        if (!res.ok) {
+          this.scheduleRetryFlush();
+          return false;
+        }
+
+        this.savedSeq = Math.max(this.savedSeq, targetSeq);
+        if (useForce) {
+          this.forceNextSave = false;
+        }
+        this.lastFlushAt = this.nowFn();
+
+        if (res.recoveredStore) {
+          // Startup transient read lock cleared: adopt merged history + replay any ticks recorded after targetSeq
+          const postTargetTicks = this.unmergedRecoveryTicks.filter((t) => t.seq > targetSeq);
+          this.unmergedRecoveryTicks = [];
+          this.readError = null;
+          this.store = sanitizeWatchStatsStore(res.recoveredStore, this.nowFn());
+          for (const t of postTargetTicks) {
+            recordWatchElapsed(this.store, t.panes, t.rawElapsedSeconds, t.nowMs, this.sessionMap);
+          }
+          this.historyRevision += 1;
+          this.refreshLookupAndNotifySummary();
+          this.notifyRealtime();
+        }
+      }
+
+      return true;
+    };
+
+    const p = run().finally(() => {
+      if (this.inFlightFlush === p) {
+        this.inFlightFlush = null;
+      }
+    });
+    this.inFlightFlush = p;
+    return p;
+  }
+
+  /** Manual tick stepping for deterministic unit tests. */
+  stepTickForTest(now = this.nowFn()): void {
+    this.onTick(now);
+  }
+
+  dispose(): void {
+    if (this.tickTimer !== null) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    this.clearRetrySaveTimer();
+    this.lastTickAt = null;
+  }
+
+  subscribeRealtime(listener: WatchRealtimeListener): () => void {
+    this.realtimeListeners.add(listener);
+    return () => {
+      this.realtimeListeners.delete(listener);
+    };
+  }
+
+  subscribeSummary(listener: WatchSummaryListener): () => void {
+    this.summaryListeners.add(listener);
+    listener(this.cachedLookup);
+    return () => {
+      this.summaryListeners.delete(listener);
+    };
+  }
+
+  private getEligiblePanes(): ActiveWatchPaneInput[] {
+    if (this.bossHidden || this.activeSlots.size === 0) return [];
+    const isHidden = this.windowHidden || this.isDocHiddenFn();
+    const list: ActiveWatchPaneInput[] = [];
+    for (const pane of this.activeSlots.values()) {
+      if (isHidden && !pane.unmuted) continue;
+      list.push(pane);
+    }
+    return list;
+  }
+
+  private syncTicker(now = this.nowFn()): void {
+    const shouldRun = this.getEligiblePanes().length > 0;
+    if (shouldRun && this.tickTimer === null) {
+      this.lastTickAt = now;
+      this.tickTimer = setInterval(() => {
+        this.onTick();
+      }, 1000);
+    } else if (!shouldRun && this.tickTimer !== null) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+      this.lastTickAt = null;
+    }
+  }
+
+  private recordEligibleSlice(
+    eligible: ReadonlyArray<ActiveWatchPaneInput>,
+    rawElapsed: number,
+    now: number
+  ): boolean {
+    const paneCopy = eligible.map((p) => ({ ...p }));
+    const recorded = recordWatchElapsed(
+      this.store,
+      paneCopy,
+      rawElapsed,
+      now,
+      this.sessionMap
+    );
+    if (!recorded) return false;
+
+    const todayKey = formatLocalDateKey(now);
+    if (todayKey !== this.lastObservedDateKey) {
+      this.lastObservedDateKey = todayKey;
+      this.historyRevision += 1;
+    }
+
+    this.mutationSeq += 1;
+    const entry: RecordedTickEntry = {
+      seq: this.mutationSeq,
+      panes: paneCopy,
+      rawElapsedSeconds: rawElapsed,
+      nowMs: now,
+    };
+
+    if (!this.hydrated) {
+      this.preHydrationTicks.push(entry);
+    } else if (this.readError !== null) {
+      this.unmergedRecoveryTicks.push(entry);
+    }
+
+    return true;
+  }
+
+  private settleCurrentTick(now = this.nowFn()): void {
+    if (this.lastTickAt === null) return;
+    const rawElapsed = (now - this.lastTickAt) / 1000;
+    this.lastTickAt = now;
+    if (rawElapsed < 0.25) return;
+    const eligible = this.getEligiblePanes();
+    if (eligible.length === 0) return;
+    this.recordEligibleSlice(eligible, rawElapsed, now);
+  }
+
+  private onTick(now = this.nowFn()): void {
+    const prev = this.lastTickAt ?? now - 1000;
+    this.lastTickAt = now;
+    const rawElapsed = (now - prev) / 1000;
+    if (rawElapsed <= 0) return;
+
+    const eligible = this.getEligiblePanes();
+    if (eligible.length === 0) {
+      this.syncTicker(now);
+      return;
+    }
+
+    const recorded = this.recordEligibleSlice(eligible, rawElapsed, now);
+    if (!recorded) return;
+
+    if (this.realtimeListeners.size > 0) {
+      this.notifyRealtime();
+    }
+
+    if (now - this.lastSummaryBroadcastAt >= this.summaryBroadcastIntervalMs) {
+      this.refreshLookupAndNotifySummary(now);
+    }
+
+    if (this.hydrated && now - this.lastFlushAt >= this.autoFlushIntervalMs) {
+      void this.flushAsync();
+    }
+  }
+
+  private scheduleRetryFlush(): void {
+    if (this.retrySaveTimer !== null || this.retrySaveDelayMs <= 0) return;
+    this.retrySaveTimer = setTimeout(() => {
+      this.retrySaveTimer = null;
+      if (this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+    }, this.retrySaveDelayMs);
+  }
+
+  private clearRetrySaveTimer(): void {
+    if (this.retrySaveTimer !== null) {
+      clearTimeout(this.retrySaveTimer);
+      this.retrySaveTimer = null;
+    }
+  }
+
+  private refreshLookupAndNotifySummary(now = this.nowFn()): void {
+    this.lastSummaryBroadcastAt = now;
+    this.cachedLookup = buildStreamerSecondsLookup(this.store);
+    for (const fn of this.summaryListeners) {
+      fn(this.cachedLookup);
+    }
+  }
+
+  private notifyRealtime(): void {
+    for (const fn of this.realtimeListeners) {
+      fn();
+    }
+  }
+}

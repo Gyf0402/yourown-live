@@ -10,13 +10,20 @@ import type {
   LiveStatusCheckItem,
   PersistedState,
   PlatformId,
+  TrayAction,
   UpdateDownloadOptions,
   UpdateDownloadProgress,
+  WatchStatsSaveOptions,
+  WatchStatsStore,
 } from '../shared/types';
 
 const api: LiveHubAPI = {
   loadState: () => ipcRenderer.invoke('livehub:load-state'),
   saveState: (state: PersistedState) => ipcRenderer.invoke('livehub:save-state', state),
+  loadWatchStats: () => ipcRenderer.invoke('livehub:load-watch-stats'),
+  saveWatchStats: (stats: WatchStatsStore, options?: WatchStatsSaveOptions) =>
+    ipcRenderer.invoke('livehub:save-watch-stats', stats, options),
+  ackBeforeClose: () => ipcRenderer.invoke('livehub:ack-before-close'),
   setAlwaysOnTop: (flag: boolean) => ipcRenderer.invoke('livehub:set-always-on-top', flag),
   setWindowFullScreen: (flag: boolean) =>
     ipcRenderer.invoke('livehub:set-window-fullscreen', flag),
@@ -71,6 +78,20 @@ const api: LiveHubAPI = {
       ipcRenderer.removeListener('livehub:boss-toggled', listener);
     };
   },
+  onWindowVisibilityChanged: (
+    callback: (payload: { hidden: boolean; bossHidden: boolean }) => void
+  ) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { hidden: boolean; bossHidden: boolean }
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('livehub:window-visibility', listener);
+    return () => {
+      ipcRenderer.removeListener('livehub:window-visibility', listener);
+    };
+  },
   onAuthStatusChanged: (
     callback: (payload: { status: AuthStatusMap; changedPlatform?: PlatformId }) => void
   ) => {
@@ -112,10 +133,10 @@ const api: LiveHubAPI = {
       ipcRenderer.removeListener('livehub:diagnostic-log', listener);
     };
   },
-  onTrayAction: (callback: (action: 'toggle-mute' | 'open-settings') => void) => {
+  onTrayAction: (callback: (action: TrayAction) => void) => {
     const listener = (
       _event: Electron.IpcRendererEvent,
-      action: 'toggle-mute' | 'open-settings'
+      action: TrayAction
     ) => {
       callback(action);
     };

@@ -52,6 +52,8 @@ import type {
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
 import { getClientFlvCodecCapabilities, supportsMseHevc } from '../codec-probe';
+import { resolveTrackedLiveTarget } from '../../shared/watch-stats';
+import { watchStatsTracker } from '../watch-stats-tracker';
 import { DirectPlayer } from './DirectPlayer';
 
 // Singleton O(1) danmaku status dispatcher (1 IPC listener total across all 4 panes)
@@ -471,6 +473,11 @@ export const LivePane = memo(function LivePane({
   onWebviewHtmlFullscreenChangeRef.current = onWebviewHtmlFullscreenChange;
   const lastEpochRef = useRef(platformReloadEpoch);
   const lastSlotReloadRef = useRef(slotReloadTick);
+  const isMediaActivelyPlayingRef = useRef(false);
+  const liveGuestUrlRef = useRef(pane.url || '');
+  const liveGuestTitleRef = useRef('');
+  const directHeartbeatWatchdogRef = useRef<number | null>(null);
+  const syncWatchTrackerRef = useRef<() => void>(() => {});
 
   const directQualityId = pane.preferredQualityId;
   const directLineId = pane.preferredLineId;
@@ -553,6 +560,95 @@ export const LivePane = memo(function LivePane({
   const autoHighestQualityRef = useRef(autoHighestQuality);
   autoHighestQualityRef.current = autoHighestQuality;
 
+  const stopMediaWatchTracking = useCallback(() => {
+    if (directHeartbeatWatchdogRef.current !== null) {
+      window.clearTimeout(directHeartbeatWatchdogRef.current);
+      directHeartbeatWatchdogRef.current = null;
+    }
+    isMediaActivelyPlayingRef.current = false;
+    watchStatsTracker.updateSlot(pane.slotIndex, null);
+  }, [pane.slotIndex]);
+
+  syncWatchTrackerRef.current = () => {
+    // Exclude obscured + muted panes immediately in BOTH Direct and Webview modes (independent of 8s suspend delay)
+    const isMutedWhileObscured = Boolean(isObscured && effectiveMuted);
+    const activeCandidateUrl = useDirectStream
+      ? pane.url
+      : liveGuestUrlRef.current || pane.url;
+    const trackedTarget = resolveTrackedLiveTarget(
+      activeCandidateUrl,
+      pane.url,
+      pane.platform
+    );
+
+    const eligible =
+      isMediaActivelyPlayingRef.current &&
+      !isWebPane &&
+      !bossHidden &&
+      !hiddenSuspended &&
+      !isMutedWhileObscured &&
+      trackedTarget !== null &&
+      (!useDirectStream || Boolean(directStream?.ok && !directPlayError));
+
+    if (!eligible || !trackedTarget) {
+      watchStatsTracker.updateSlot(pane.slotIndex, null);
+      return;
+    }
+
+    const sameRoomAsPane = useDirectStream || trackedTarget.sameAsInitial;
+    const bookmarkedName =
+      sameRoomAsPane && pane.channelId
+        ? channelOptions.find((c) => c.id === pane.channelId)?.name
+        : undefined;
+    const titleSource = sameRoomAsPane
+      ? pane.title || ''
+      : liveGuestTitleRef.current || '';
+    const titleHead = titleSource.split(' · ')[0]?.trim();
+    const displayName =
+      bookmarkedName ||
+      (sameRoomAsPane ? directStream?.anchorName?.trim() : undefined) ||
+      titleHead ||
+      undefined;
+
+    watchStatsTracker.updateSlot(pane.slotIndex, {
+      slotIndex: pane.slotIndex,
+      platform: trackedTarget.platform,
+      roomId: trackedTarget.roomId,
+      channelId: sameRoomAsPane ? pane.channelId : null,
+      displayName,
+      title: sameRoomAsPane ? directStream?.title : liveGuestTitleRef.current || undefined,
+      category: sameRoomAsPane ? directStream?.category : undefined,
+      url: trackedTarget.url,
+      unmuted: !effectiveMuted,
+      solo: isSolo || !canMaximize,
+    });
+  };
+
+  useEffect(() => {
+    syncWatchTrackerRef.current();
+  }, [
+    isWebPane,
+    isObscured,
+    bossHidden,
+    hiddenSuspended,
+    useDirectStream,
+    parsedTarget?.platform,
+    parsedTarget?.roomId,
+    directStream?.ok,
+    directStream?.anchorName,
+    directStream?.title,
+    directStream?.category,
+    directPlayError,
+    pane.channelId,
+    pane.title,
+    pane.platform,
+    pane.url,
+    channelOptions,
+    effectiveMuted,
+    isSolo,
+    canMaximize,
+  ]);
+
   // Observe pane container width (rAF-throttled) for responsive toolbar & adaptive webpage zoom
   useEffect(() => {
     const node = paneWrapperRef.current;
@@ -600,6 +696,8 @@ export const LivePane = memo(function LivePane({
     setWebUaResume(null);
     setWebCurrentUrl(pane.url || '');
     setWebAddressInput(pane.url || '');
+    liveGuestUrlRef.current = pane.url || '';
+    liveGuestTitleRef.current = '';
     setWebAddressFocused(false);
     setWebCanGoBack(false);
     setWebCanGoForward(false);
@@ -624,15 +722,21 @@ export const LivePane = memo(function LivePane({
       window.clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-  }, [pane.url]);
+    stopMediaWatchTracking();
+  }, [pane.url, stopMediaWatchTracking]);
+
+  useEffect(() => {
+    stopMediaWatchTracking();
+  }, [useDirectStream, stopMediaWatchTracking]);
 
   useEffect(() => {
     return () => {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
       }
+      stopMediaWatchTracking();
     };
-  }, []);
+  }, [stopMediaWatchTracking]);
 
   // Respond to keyboard-triggered slot reload
   useEffect(() => {
@@ -980,6 +1084,10 @@ export const LivePane = memo(function LivePane({
     const handleStartLoading = () => {
       setIsLoading(true);
       setWebLoadError(null);
+      if (!isWebPane) {
+        isMediaActivelyPlayingRef.current = false;
+        syncWatchTrackerRef.current();
+      }
       registerFreeWeb();
     };
 
@@ -990,7 +1098,14 @@ export const LivePane = memo(function LivePane({
 
     const handleFailLoad = (event: Event) => {
       setIsLoading(false);
-      if (!isWebPane) return;
+      if (!isWebPane) {
+        const failSub = event as CustomEvent & { isMainFrame?: boolean; errorCode?: number };
+        if (failSub.isMainFrame !== false && failSub.errorCode !== -3) {
+          isMediaActivelyPlayingRef.current = false;
+          syncWatchTrackerRef.current();
+        }
+        return;
+      }
       const failEv = event as CustomEvent & {
         errorCode?: number;
         errorDescription?: string;
@@ -1057,9 +1172,52 @@ export const LivePane = memo(function LivePane({
       }
     };
 
+    const handleLiveGuestUrlChange = (nextUrl: string, isFullDocumentNav: boolean) => {
+      if (!nextUrl || nextUrl === 'about:blank') return;
+      const prevResolved = resolveTrackedLiveTarget(
+        liveGuestUrlRef.current || pane.url,
+        pane.url,
+        pane.platform
+      );
+      const nextResolved = resolveTrackedLiveTarget(nextUrl, pane.url, pane.platform);
+      const roomChanged = (prevResolved?.key ?? null) !== (nextResolved?.key ?? null);
+
+      liveGuestUrlRef.current = nextUrl;
+      if (roomChanged) {
+        liveGuestTitleRef.current = '';
+      }
+      if (isFullDocumentNav || roomChanged) {
+        // Settle previous room immediately; new room must confirm active playback before accruing time
+        isMediaActivelyPlayingRef.current = false;
+        syncWatchTrackerRef.current();
+        if (!isFullDocumentNav && roomChanged && nextResolved) {
+          // For SPA room switches that reuse an audible <video> element without re-emitting media-started-playing
+          scheduleTimer(() => {
+            try {
+              if (
+                liveGuestUrlRef.current === nextUrl &&
+                !isMediaActivelyPlayingRef.current &&
+                Boolean(el.isCurrentlyAudible?.())
+              ) {
+                isMediaActivelyPlayingRef.current = true;
+                syncWatchTrackerRef.current();
+              }
+            } catch {
+              // Ignore if guest detached
+            }
+          }, 900);
+        }
+      }
+    };
+
     const handleNavigate = (event: Event) => {
-      if (!isWebPane) return;
-      const navEv = event as CustomEvent & { url?: string };
+      const navEv = event as CustomEvent & { url?: string; isMainFrame?: boolean };
+      if (!isWebPane) {
+        if (navEv.isMainFrame !== false && navEv.url) {
+          handleLiveGuestUrlChange(navEv.url, true);
+        }
+        return;
+      }
       if (navEv.url) {
         const nextUrl = navEv.url;
         setWebCurrentUrl((cur) => (cur === nextUrl ? cur : nextUrl));
@@ -1073,8 +1231,13 @@ export const LivePane = memo(function LivePane({
     };
 
     const handleNavigateInPage = (event: Event) => {
-      if (!isWebPane) return;
-      const navEv = event as CustomEvent & { url?: string };
+      const navEv = event as CustomEvent & { url?: string; isMainFrame?: boolean };
+      if (!isWebPane) {
+        if (navEv.isMainFrame !== false && navEv.url) {
+          handleLiveGuestUrlChange(navEv.url, false);
+        }
+        return;
+      }
       if (navEv.url) {
         const nextUrl = navEv.url;
         setWebCurrentUrl((cur) => (cur === nextUrl ? cur : nextUrl));
@@ -1095,6 +1258,10 @@ export const LivePane = memo(function LivePane({
 
     const handleMediaPlay = () => {
       setIsLoading(false);
+      if (!isWebPane) {
+        isMediaActivelyPlayingRef.current = true;
+        syncWatchTrackerRef.current();
+      }
       try {
         el.setAudioMuted(effectiveMutedRef.current);
         if (isWebPane) {
@@ -1102,6 +1269,13 @@ export const LivePane = memo(function LivePane({
         }
       } catch {
         // Ignore
+      }
+    };
+
+    const handleMediaPaused = () => {
+      if (!isWebPane) {
+        isMediaActivelyPlayingRef.current = false;
+        syncWatchTrackerRef.current();
       }
     };
 
@@ -1119,13 +1293,18 @@ export const LivePane = memo(function LivePane({
       if (isWebPane) return;
       const ipcEvent = event as CustomEvent & { channel?: string; args?: unknown[] };
       if (ipcEvent.channel === 'livehub:meta' && Array.isArray(ipcEvent.args) && ipcEvent.args[0]) {
-        const meta = ipcEvent.args[0] as { title?: string; hasVideo?: boolean };
+        const meta = ipcEvent.args[0] as { title?: string; url?: string; hasVideo?: boolean };
+        if (meta.url && meta.url !== liveGuestUrlRef.current) {
+          handleLiveGuestUrlChange(meta.url, false);
+        }
         const cleanMetaTitle = meta.title?.trim() || '';
         const isDouyinPlazaFallback =
           pane.platform === 'douyin' &&
           parsedTarget?.roomId !== 'home' &&
           /^(抖音直播广场|抖音直播|直播广场|抖音-记录美好生活)$/i.test(cleanMetaTitle);
         if (cleanMetaTitle && !isDouyinPlazaFallback) {
+          liveGuestTitleRef.current = cleanMetaTitle;
+          syncWatchTrackerRef.current();
           onUpdateTitleRef.current(pane.slotIndex, cleanMetaTitle);
         }
         if (meta.hasVideo) {
@@ -1155,6 +1334,7 @@ export const LivePane = memo(function LivePane({
     el.addEventListener('did-navigate', handleNavigate);
     el.addEventListener('did-navigate-in-page', handleNavigateInPage);
     el.addEventListener('media-started-playing', handleMediaPlay);
+    el.addEventListener('media-paused', handleMediaPaused);
     el.addEventListener('enter-html-full-screen', handleEnterHtmlFullscreen);
     el.addEventListener('leave-html-full-screen', handleLeaveHtmlFullscreen);
     el.addEventListener('ipc-message', handleIpcMessage);
@@ -1173,6 +1353,7 @@ export const LivePane = memo(function LivePane({
       el.removeEventListener('did-navigate', handleNavigate);
       el.removeEventListener('did-navigate-in-page', handleNavigateInPage);
       el.removeEventListener('media-started-playing', handleMediaPlay);
+      el.removeEventListener('media-paused', handleMediaPaused);
       el.removeEventListener('enter-html-full-screen', handleEnterHtmlFullscreen);
       el.removeEventListener('leave-html-full-screen', handleLeaveHtmlFullscreen);
       el.removeEventListener('ipc-message', handleIpcMessage);
@@ -2160,7 +2341,29 @@ export const LivePane = memo(function LivePane({
       )}
 
       {pane.url && useDirectStream ? (
-        <div className="direct-stage">
+        <div
+          className="direct-stage"
+          onPauseCapture={(e) => {
+            if (e.target instanceof HTMLVideoElement) {
+              if (directHeartbeatWatchdogRef.current !== null) {
+                window.clearTimeout(directHeartbeatWatchdogRef.current);
+                directHeartbeatWatchdogRef.current = null;
+              }
+              isMediaActivelyPlayingRef.current = false;
+              syncWatchTrackerRef.current();
+            }
+          }}
+          onEndedCapture={(e) => {
+            if (e.target instanceof HTMLVideoElement) {
+              if (directHeartbeatWatchdogRef.current !== null) {
+                window.clearTimeout(directHeartbeatWatchdogRef.current);
+                directHeartbeatWatchdogRef.current = null;
+              }
+              isMediaActivelyPlayingRef.current = false;
+              syncWatchTrackerRef.current();
+            }
+          }}
+        >
           {directStream?.ok && !directPlayError ? (
             <DirectPlayer
               slotIndex={pane.slotIndex}
@@ -2235,6 +2438,12 @@ export const LivePane = memo(function LivePane({
                 }
               }}
               onAutoReconnect={(reason) => {
+                if (directHeartbeatWatchdogRef.current !== null) {
+                  window.clearTimeout(directHeartbeatWatchdogRef.current);
+                  directHeartbeatWatchdogRef.current = null;
+                }
+                isMediaActivelyPlayingRef.current = false;
+                syncWatchTrackerRef.current();
                 if (reason === 'resume-from-pause') {
                   if (retryTimerRef.current !== null) {
                     window.clearTimeout(retryTimerRef.current);
@@ -2303,6 +2512,16 @@ export const LivePane = memo(function LivePane({
               }}
               onPlaying={() => {
                 setIsLoading(false);
+                isMediaActivelyPlayingRef.current = true;
+                if (directHeartbeatWatchdogRef.current !== null) {
+                  window.clearTimeout(directHeartbeatWatchdogRef.current);
+                }
+                directHeartbeatWatchdogRef.current = window.setTimeout(() => {
+                  directHeartbeatWatchdogRef.current = null;
+                  isMediaActivelyPlayingRef.current = false;
+                  syncWatchTrackerRef.current();
+                }, 4000);
+                syncWatchTrackerRef.current();
                 const now = Date.now();
                 if (playingSinceRef.current === null) {
                   playingSinceRef.current = now;
@@ -2321,6 +2540,12 @@ export const LivePane = memo(function LivePane({
               }}
               onStats={handleDirectStats}
               onError={(reason) => {
+                if (directHeartbeatWatchdogRef.current !== null) {
+                  window.clearTimeout(directHeartbeatWatchdogRef.current);
+                  directHeartbeatWatchdogRef.current = null;
+                }
+                isMediaActivelyPlayingRef.current = false;
+                syncWatchTrackerRef.current();
                 playingSinceRef.current = null;
                 const now = Date.now();
                 recentFailTimestampsRef.current = [

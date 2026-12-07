@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
+  BarChart3,
   Check,
+  Clock,
   Link2,
   ListOrdered,
   Pencil,
@@ -40,6 +42,7 @@ import type {
   PlatformId,
 } from '../../shared/types';
 import { ConfirmDialog } from './ConfirmDialog';
+import { formatWatchDuration } from '../../shared/watch-stats';
 
 interface SidebarProps {
   channels: Channel[];
@@ -49,6 +52,7 @@ interface SidebarProps {
   authStatus: AuthStatusMap;
   playingChannelIds: Set<string>;
   liveStatuses: Record<string, LiveRoomStatus>;
+  watchSecondsLookup: Record<string, number>;
   checkingStatuses: boolean;
   onRefreshLiveStatuses: () => void;
   onAddChannel: (channel: Channel, openImmediately?: boolean) => void;
@@ -67,6 +71,7 @@ interface SidebarProps {
   onRestoreDefaultGroups: () => void;
   onOpenChannel: (channel: Channel) => void;
   onLoginPlatform: (platform: PlatformId) => void;
+  onOpenWatchStats: () => void;
   onOpenLoginModal: () => void;
 }
 
@@ -85,6 +90,7 @@ export function Sidebar({
   authStatus,
   playingChannelIds,
   liveStatuses,
+  watchSecondsLookup,
   checkingStatuses,
   onRefreshLiveStatuses,
   onAddChannel,
@@ -99,6 +105,7 @@ export function Sidebar({
   onRestoreDefaultGroups,
   onOpenChannel,
   onLoginPlatform,
+  onOpenWatchStats,
   onOpenLoginModal,
 }: SidebarProps) {
   const [pendingDeleteGroup, setPendingDeleteGroup] = useState<string | null>(null);
@@ -154,19 +161,40 @@ export function Sidebar({
     const ordered =
       channelSortMode === 'custom'
         ? [...channels]
-        : [...channels].sort((a, b) => {
-            if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-            const rankA =
-              a.platform === 'web'
-                ? 2
-                : (STATUS_SORT_RANK[liveStatuses[a.id]?.status ?? 'unknown'] ?? 2);
-            const rankB =
-              b.platform === 'web'
-                ? 2
-                : (STATUS_SORT_RANK[liveStatuses[b.id]?.status ?? 'unknown'] ?? 2);
-            if (rankA !== rankB) return rankA - rankB;
-            return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
-          });
+        : channelSortMode === 'watch'
+          ? [...channels].sort((a, b) => {
+              if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+              const watchA = isLivePlatform(a.platform)
+                ? (watchSecondsLookup[getChannelDedupKey(a)] ?? 0)
+                : -1;
+              const watchB = isLivePlatform(b.platform)
+                ? (watchSecondsLookup[getChannelDedupKey(b)] ?? 0)
+                : -1;
+              if (watchA !== watchB) return watchB - watchA;
+              const rankA =
+                a.platform === 'web'
+                  ? 2
+                  : (STATUS_SORT_RANK[liveStatuses[a.id]?.status ?? 'unknown'] ?? 2);
+              const rankB =
+                b.platform === 'web'
+                  ? 2
+                  : (STATUS_SORT_RANK[liveStatuses[b.id]?.status ?? 'unknown'] ?? 2);
+              if (rankA !== rankB) return rankA - rankB;
+              return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+            })
+          : [...channels].sort((a, b) => {
+              if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+              const rankA =
+                a.platform === 'web'
+                  ? 2
+                  : (STATUS_SORT_RANK[liveStatuses[a.id]?.status ?? 'unknown'] ?? 2);
+              const rankB =
+                b.platform === 'web'
+                  ? 2
+                  : (STATUS_SORT_RANK[liveStatuses[b.id]?.status ?? 'unknown'] ?? 2);
+              if (rankA !== rankB) return rankA - rankB;
+              return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+            });
 
     return ordered.filter((ch) => {
       if (activeGroupFilter !== '全部' && ch.group !== activeGroupFilter) return false;
@@ -187,7 +215,15 @@ export function Sidebar({
         (liveStatuses[ch.id]?.title || '').toLowerCase().includes(q)
       );
     });
-  }, [channels, channelSortMode, activeGroupFilter, searchQuery, liveStatuses, onlyLiveFilter]);
+  }, [
+    channels,
+    channelSortMode,
+    activeGroupFilter,
+    searchQuery,
+    liveStatuses,
+    watchSecondsLookup,
+    onlyLiveFilter,
+  ]);
 
   const commitAdd = (
     platform: ChannelPlatform,
@@ -639,18 +675,38 @@ export function Sidebar({
           <div className="live-status-actions">
             <button
               type="button"
-              className={`sort-mode-btn ${channelSortMode === 'custom' ? 'active' : ''}`}
+              className={`sort-mode-btn ${channelSortMode !== 'live' ? 'active' : ''}`}
               onClick={() =>
-                onChangeChannelSortMode(channelSortMode === 'custom' ? 'live' : 'custom')
+                onChangeChannelSortMode(
+                  channelSortMode === 'live'
+                    ? 'watch'
+                    : channelSortMode === 'watch'
+                      ? 'custom'
+                      : 'live'
+                )
               }
               title={
                 channelSortMode === 'custom'
                   ? '当前：纯自定义顺序（无视开播状态，严格按拖拽位置固定；点击切回开播优先）'
-                  : '当前：开播优先 + 同状态内按你的自定义拖拽顺序排（点击切纯自定义顺序）'
+                  : channelSortMode === 'watch'
+                    ? '当前：常看优先（按累计观看时长从高到低排序；点击切纯自定义顺序）'
+                    : '当前：开播优先 + 同状态内按你的自定义拖拽顺序排（点击切常看优先）'
               }
             >
-              {channelSortMode === 'custom' ? <ListOrdered size={13} /> : <ArrowUpDown size={13} />}
-              <span>{channelSortMode === 'custom' ? '自定义' : '开播序'}</span>
+              {channelSortMode === 'custom' ? (
+                <ListOrdered size={13} />
+              ) : channelSortMode === 'watch' ? (
+                <Clock size={13} />
+              ) : (
+                <ArrowUpDown size={13} />
+              )}
+              <span>
+                {channelSortMode === 'custom'
+                  ? '自定义'
+                  : channelSortMode === 'watch'
+                    ? '常看序'
+                    : '开播序'}
+              </span>
             </button>
 
             <button
@@ -690,6 +746,13 @@ export function Sidebar({
             const liveInfo = isWeb ? undefined : liveStatuses[channel.id];
             const liveState = isWeb ? 'unknown' : (liveInfo?.status ?? 'unknown');
             const isOffline = !isWeb && liveState === 'offline';
+            const watchedSeconds = !isWeb
+              ? (watchSecondsLookup[getChannelDedupKey(channel)] ?? 0)
+              : 0;
+            const watchedTipSuffix =
+              watchedSeconds >= 60
+                ? ` · 累计已看 ${formatWatchDuration(watchedSeconds, 'full')}`
+                : '';
 
             const startEditing = () => {
               setEditingId(channel.id);
@@ -771,8 +834,8 @@ export function Sidebar({
                   isEditing
                     ? undefined
                     : liveInfo?.title && (liveState === 'live' || liveState === 'replay')
-                      ? `${channel.name} — ${liveInfo.title}（点击播放，上下拖拽排序或拖到右侧分屏，双击改备注）`
-                      : '点击播放，上下拖拽调整顺序或拖到右侧任意分屏，双击备注名可修改'
+                      ? `${channel.name} — ${liveInfo.title}${watchedTipSuffix}（点击播放，上下拖拽排序或拖到右侧分屏，双击改备注）`
+                      : `点击播放，上下拖拽调整顺序或拖到右侧任意分屏，双击备注名可修改${watchedTipSuffix}`
                 }
               >
                 <span
@@ -876,6 +939,15 @@ export function Sidebar({
                         <span>{channel.group}</span>
                       </>
                     )}
+                    {!isWeb && watchedSeconds >= 60 && !isPlaying && (
+                      <span
+                        className="channel-watch-tag"
+                        title={`累计已看 ${formatWatchDuration(watchedSeconds, 'full')}`}
+                      >
+                        <Clock size={10} />
+                        <span>{formatWatchDuration(watchedSeconds, 'badge')}</span>
+                      </span>
+                    )}
                     {isPlaying && (
                       <span className="playing-eq-tag">
                         <span className="eq-bars" aria-hidden="true">
@@ -973,6 +1045,13 @@ export function Sidebar({
               </button>
             );
           })}
+          <button
+            className="sidebar-auth-manage"
+            onClick={onOpenWatchStats}
+            title="观看时长统计 · 查看各主播累计陪伴时长与排行"
+          >
+            <BarChart3 size={14} />
+          </button>
           <button
             className="sidebar-auth-manage"
             onClick={onOpenLoginModal}
