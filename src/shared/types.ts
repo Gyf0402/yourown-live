@@ -16,7 +16,7 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 
 export type VideoFitMode = 'contain' | 'cover';
 
-export type ChannelSortMode = 'live' | 'custom';
+export type ChannelSortMode = 'live' | 'watch' | 'custom';
 
 export interface SplitRatios {
   col: number; // 20..80 percentage
@@ -292,9 +292,89 @@ export interface UpdateDownloadProgress {
   error?: string;
 }
 
+export type WatchStatsPeriod = 'today' | '7d' | '30d' | 'all';
+
+export type WatchLeaderboardSort = 'duration' | 'unmuted' | 'recent' | 'sessions';
+
+export interface StreamerWatchRecord {
+  key: string;
+  platform: PlatformId;
+  roomId: string;
+  displayName: string;
+  lastTitle?: string;
+  category?: string;
+  url: string;
+  totalSeconds: number;
+  unmutedSeconds: number;
+  soloSeconds: number;
+  sessionCount: number;
+  longestSessionSeconds: number;
+  firstWatchedAt: number;
+  lastWatchedAt: number;
+}
+
+export interface DailyWatchBucket {
+  date: string; // YYYY-MM-DD in local timezone
+  wallClockSeconds: number;
+  streamSeconds: number;
+  unmutedSeconds: number;
+  byStreamer: Record<string, number>;
+  byStreamerUnmuted?: Record<string, number>;
+  byPlatform: Partial<Record<PlatformId, number>>;
+  hourlyWallSeconds?: number[];
+  /**
+   * Compact co-watch slice ledger keyed by `"<hour>|<streamerKey>@<1|0>,..."` -> seconds.
+   * Enables exact reconstruction of wall-clock, audible, and hourly totals when deleting a streamer.
+   */
+  slices?: Record<string, number>;
+}
+
+export interface WatchStatsTotals {
+  wallClockSeconds: number;
+  streamSeconds: number;
+  unmutedSeconds: number;
+  hourlyWallSeconds: number[];
+  archivedActiveDays?: number;
+  archivedLongestStreakDays?: number;
+  archivedTailDate?: string;
+  archivedTailStreakDays?: number;
+  archivedStreamerActiveDays?: Record<string, number>;
+}
+
+export interface WatchStatsLoadResult {
+  store: WatchStatsStore;
+  readError?: string;
+}
+
+export interface WatchStatsSaveOptions {
+  forceReplace?: boolean;
+}
+
+export interface WatchStatsSaveResult {
+  ok: boolean;
+  error?: string;
+  recoveredStore?: WatchStatsStore;
+}
+
+export interface WatchStatsStore {
+  version: 1;
+  updatedAt: number;
+  totals: WatchStatsTotals;
+  streamers: Record<string, StreamerWatchRecord>;
+  daily: Record<string, DailyWatchBucket>;
+}
+
+export type TrayAction = 'toggle-mute' | 'open-settings' | 'open-watch-stats';
+
 export interface LiveHubAPI {
   loadState: () => Promise<PersistedState>;
   saveState: (state: PersistedState) => Promise<void>;
+  loadWatchStats: () => Promise<WatchStatsLoadResult>;
+  saveWatchStats: (
+    stats: WatchStatsStore,
+    options?: WatchStatsSaveOptions
+  ) => Promise<WatchStatsSaveResult>;
+  ackBeforeClose: () => Promise<void>;
   setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
   setWindowFullScreen: (flag: boolean) => Promise<boolean>;
   toggleBossHide: () => Promise<boolean>;
@@ -350,13 +430,16 @@ export interface LiveHubAPI {
   installDownloadedUpdate: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   openExternalUrl: (url: string) => Promise<boolean>;
   onBossKeyTriggered: (callback: (hidden: boolean) => void) => () => void;
+  onWindowVisibilityChanged: (
+    callback: (payload: { hidden: boolean; bossHidden: boolean }) => void
+  ) => () => void;
   onAuthStatusChanged: (
     callback: (payload: { status: AuthStatusMap; changedPlatform?: PlatformId }) => void
   ) => () => void;
   onDanmakuBatch: (callback: (batch: DanmakuMessage[]) => void) => () => void;
   onDanmakuStatus: (callback: (ev: DanmakuStatusEvent) => void) => () => void;
   onDiagnosticLog: (callback: (entry: DiagnosticLogEntry) => void) => () => void;
-  onTrayAction: (callback: (action: 'toggle-mute' | 'open-settings') => void) => () => void;
+  onTrayAction: (callback: (action: TrayAction) => void) => () => void;
   onBeforeWindowClose: (callback: () => void) => () => void;
   onWindowFullScreenChanged: (callback: (isFullScreen: boolean) => void) => () => void;
   onUpdateDownloadProgress: (callback: (progress: UpdateDownloadProgress) => void) => () => void;

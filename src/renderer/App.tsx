@@ -36,6 +36,8 @@ import { Sidebar } from './components/Sidebar';
 import { SplitGrid } from './components/SplitGrid';
 import { TopBar } from './components/TopBar';
 import { UpdateModal } from './components/UpdateModal';
+import { WatchStatsModal } from './components/WatchStatsModal';
+import { watchStatsTracker } from './watch-stats-tracker';
 import appIconUrl from './assets/app-icon.png';
 
 const DEFAULT_AUTH_STATUS: AuthStatusMap = {
@@ -110,6 +112,8 @@ export function App() {
   const [fullscreenSlotIndex, setFullscreenSlotIndex] = useState<number | null>(null);
   const [webviewPreloadPath, setWebviewPreloadPath] = useState('');
   const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [watchStatsModalOpen, setWatchStatsModalOpen] = useState(false);
+  const [watchSecondsLookup, setWatchSecondsLookup] = useState<Record<string, number>>({});
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -220,6 +224,13 @@ export function App() {
 
   useEffect(() => {
     let mounted = true;
+    void watchStatsTracker.hydrate();
+    const unlistenWatchSummary = watchStatsTracker.subscribeSummary((lookup) => {
+      if (mounted) {
+        setWatchSecondsLookup(lookup);
+      }
+    });
+
     Promise.all([
       window.livehub.loadState(),
       window.livehub.getWebviewPreloadPath(),
@@ -239,6 +250,7 @@ export function App() {
     });
 
     const unlistenBoss = window.livehub.onBossKeyTriggered((hidden) => {
+      watchStatsTracker.setBossHidden(hidden);
       setBossHidden(hidden);
       setSettings((prev) => {
         if (hidden) {
@@ -251,6 +263,13 @@ export function App() {
       });
     });
 
+    const unlistenWindowVisibility =
+      typeof window.livehub.onWindowVisibilityChanged === 'function'
+        ? window.livehub.onWindowVisibilityChanged((payload) => {
+            watchStatsTracker.setWindowVisibility(payload);
+          })
+        : () => {};
+
     const unlistenAuth = window.livehub.onAuthStatusChanged(({ status, changedPlatform }) => {
       applyAuthStatusUpdate(status, changedPlatform);
     });
@@ -261,7 +280,11 @@ export function App() {
             if (action === 'toggle-mute') {
               setSettings((prev) => ({ ...prev, globalMuted: !prev.globalMuted }));
             } else if (action === 'open-settings') {
+              setWatchStatsModalOpen(false);
               setLoginModalOpen(true);
+            } else if (action === 'open-watch-stats') {
+              setLoginModalOpen(false);
+              setWatchStatsModalOpen(true);
             }
           })
         : () => {};
@@ -269,10 +292,17 @@ export function App() {
     const unlistenClose =
       typeof window.livehub.onBeforeWindowClose === 'function'
         ? window.livehub.onBeforeWindowClose(() => {
-            if (!hydratedRef.current) return;
-            void window.livehub.saveState({
-              channels: channelsRef.current,
-              settings: settingsRef.current,
+            const flushTasks: Array<Promise<unknown>> = [watchStatsTracker.flushAsync()];
+            if (hydratedRef.current) {
+              flushTasks.push(
+                window.livehub.saveState({
+                  channels: channelsRef.current,
+                  settings: settingsRef.current,
+                })
+              );
+            }
+            void Promise.allSettled(flushTasks).finally(() => {
+              void window.livehub.ackBeforeClose?.();
             });
           })
         : () => {};
@@ -288,7 +318,9 @@ export function App() {
 
     return () => {
       mounted = false;
+      unlistenWatchSummary();
       unlistenBoss();
+      unlistenWindowVisibility();
       unlistenAuth();
       unlistenTray();
       unlistenClose();
@@ -299,6 +331,7 @@ export function App() {
   // Register unload flush once (using latest refs) + debounced disk persistence
   useEffect(() => {
     const flushNow = () => {
+      watchStatsTracker.flushNow();
       if (!hydratedRef.current) return;
       void window.livehub.saveState({
         channels: channelsRef.current,
@@ -533,6 +566,29 @@ export function App() {
       loadChannelInPane(targetSlot, channel);
     },
     [settings.layout, settings.panes, activeSlotIndex, loadChannelInPane]
+  );
+
+  const openUnbookmarkedStreamerSmart = useCallback(
+    (item: { platform: PlatformId; roomId: string; url: string; displayName: string }) => {
+      const visibleCount = LAYOUT_CONFIGS[settings.layout].count;
+      const visiblePanes = settings.panes.slice(0, visibleCount);
+      const normUrl = item.url.trim().toLowerCase();
+      const existing = visiblePanes.find(
+        (p) => p.url && p.url.trim().toLowerCase() === normUrl
+      );
+      if (existing) {
+        setActiveSlotIndex(existing.slotIndex);
+        return;
+      }
+      const activePane = visiblePanes.find((p) => p.slotIndex === activeSlotIndex);
+      const targetSlot =
+        (activePane && !activePane.url ? activePane.slotIndex : null) ??
+        visiblePanes.find((p) => !p.url)?.slotIndex ??
+        (activeSlotIndex < visibleCount ? activeSlotIndex : 0);
+
+      loadUrlInPane(targetSlot, item.url, item.displayName, null, item.platform);
+    },
+    [settings.layout, settings.panes, activeSlotIndex, loadUrlInPane]
   );
 
   const handleAddChannel = useCallback(
@@ -950,6 +1006,7 @@ export function App() {
 
   const handleChangeLayout = useCallback((layout: LayoutMode) => {
     const nextCount = LAYOUT_CONFIGS[layout].count;
+    watchStatsTracker.clearInactiveSlotsFrom(nextCount);
     setMaximizedSlotIndex((cur) => (cur !== null && cur >= nextCount ? null : cur));
     setFullscreenSlotIndex((cur) => {
       if (cur !== null && cur >= nextCount) {
@@ -1137,6 +1194,10 @@ export function App() {
           setUpdateModalOpen(false);
           return;
         }
+        if (watchStatsModalOpen) {
+          setWatchStatsModalOpen(false);
+          return;
+        }
         if (loginModalOpen) {
           setLoginModalOpen(false);
           return;
@@ -1159,7 +1220,7 @@ export function App() {
         return;
       }
 
-      if (loginModalOpen || updateModalOpen) return;
+      if (loginModalOpen || updateModalOpen || watchStatsModalOpen) return;
 
       const visibleCount = LAYOUT_CONFIGS[settingsRef.current.layout].count;
       if (e.key >= '1' && e.key <= '4') {
@@ -1193,7 +1254,15 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [loginModalOpen, updateModalOpen, fullscreenSlotIndex, maximizedSlotIndex, handleToggleSolo, handleToggleMute]);
+  }, [
+    loginModalOpen,
+    updateModalOpen,
+    watchStatsModalOpen,
+    fullscreenSlotIndex,
+    maximizedSlotIndex,
+    handleToggleSolo,
+    handleToggleMute,
+  ]);
 
   return (
     <div
@@ -1263,7 +1332,16 @@ export function App() {
         onChangeDanmakuBlockKeywords={handleChangeDanmakuBlockKeywords}
         onCycleTheme={handleCycleTheme}
         onBossHide={() => void window.livehub.toggleBossHide()}
-        onOpenLoginModal={() => setLoginModalOpen(true)}
+        watchStatsOpen={watchStatsModalOpen}
+        onOpenWatchStats={() => {
+          setLoginModalOpen(false);
+          setUpdateModalOpen(false);
+          setWatchStatsModalOpen((v) => !v);
+        }}
+        onOpenLoginModal={() => {
+          setWatchStatsModalOpen(false);
+          setLoginModalOpen(true);
+        }}
         availableUpdateVersion={availableUpdateVersion}
         onOpenUpdateModal={() => {
           setLoginModalOpen(false);
@@ -1281,6 +1359,7 @@ export function App() {
             authStatus={authStatus}
             playingChannelIds={playingChannelIds}
             liveStatuses={liveStatuses}
+            watchSecondsLookup={watchSecondsLookup}
             checkingStatuses={checkingStatuses}
             onRefreshLiveStatuses={() => void refreshLiveStatuses()}
             onAddChannel={handleAddChannel}
@@ -1295,7 +1374,15 @@ export function App() {
             onRestoreDefaultGroups={handleRestoreDefaultGroups}
             onOpenChannel={openChannelSmart}
             onLoginPlatform={handleLoginPlatform}
-            onOpenLoginModal={() => setLoginModalOpen(true)}
+            onOpenWatchStats={() => {
+              setLoginModalOpen(false);
+              setUpdateModalOpen(false);
+              setWatchStatsModalOpen(true);
+            }}
+            onOpenLoginModal={() => {
+              setWatchStatsModalOpen(false);
+              setLoginModalOpen(true);
+            }}
           />
         </div>
 
@@ -1355,6 +1442,19 @@ export function App() {
           onClearPlatformCookies={handleClearPlatformCookies}
           onReloadAllPanes={handleReloadAllPanes}
           onImportChannels={handleImportChannels}
+        />
+      )}
+
+      {watchStatsModalOpen && (
+        <WatchStatsModal
+          channels={channels}
+          customGroups={settings.customGroups ?? []}
+          hiddenDefaultGroups={settings.hiddenDefaultGroups ?? []}
+          liveStatuses={liveStatuses}
+          onClose={() => setWatchStatsModalOpen(false)}
+          onOpenChannel={openChannelSmart}
+          onOpenUnbookmarkedStreamer={openUnbookmarkedStreamerSmart}
+          onBookmarkStreamer={(ch) => handleAddChannel(ch, false)}
         />
       )}
 

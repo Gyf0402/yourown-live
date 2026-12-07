@@ -38,6 +38,7 @@ export interface WebviewElement extends HTMLElement {
   insertCSS: (css: string) => Promise<string>;
   setAudioMuted: (muted: boolean) => void;
   isAudioMuted: () => boolean;
+  isCurrentlyAudible?: () => boolean;
   send: (channel: string, ...args: unknown[]) => void;
   executeJavaScript: (code: string) => Promise<unknown>;
   getWebContentsId: () => number;

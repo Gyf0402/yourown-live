@@ -699,6 +699,23 @@ html[data-theme='dark'] .group-tab.active {
   color: var(--accent-text);
 }
 
+.channel-watch-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.channel-card:hover .channel-watch-tag {
+  color: var(--text-2);
+}
+
 .eq-bars {
   display: inline-flex;
   align-items: flex-end;
@@ -872,7 +889,7 @@ html[data-theme='dark'] .group-tab.active {
 
 .sidebar-auth-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr) 28px;
+  grid-template-columns: repeat(4, 1fr) 28px 28px;
   gap: 4px;
 }
 

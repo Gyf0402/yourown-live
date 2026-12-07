@@ -40,8 +40,11 @@ import type {
   PlatformId,
   ResolvedLiveInput,
   UpdateDownloadOptions,
+  WatchStatsSaveOptions,
+  WatchStatsStore,
   WindowBounds,
 } from '../shared/types';
+import { WatchStatsDiskPersistence } from './watch-stats-persistence';
 import {
   checkLiveStatuses,
   cleanupStreamExtractor,
@@ -94,6 +97,11 @@ let currentBossShortcut = DEFAULT_BOSS_KEY_SHORTCUT;
 let latestWindowBounds: WindowBounds | undefined;
 let lastSavedState: PersistedState | null = null;
 let saveQueue: Promise<void> = Promise.resolve();
+let beforeCloseAckResolver: (() => void) | null = null;
+const watchStatsPersistence = new WatchStatsDiskPersistence({
+  getFilePath: () => getWatchStatsFilePath(),
+  onDiagnostic: (level, message) => recordDiagnostic(level, 'system', message),
+});
 let boundsSaveTimer: NodeJS.Timeout | null = null;
 const loginWindows = new Map<PlatformId, BrowserWindow>();
 const extraWindows = new Set<BrowserWindow>();
@@ -141,6 +149,10 @@ app.on('second-instance', () => {
 
 function getStateFilePath(): string {
   return path.join(app.getPath('userData'), 'livehub-state.json');
+}
+
+function getWatchStatsFilePath(): string {
+  return path.join(app.getPath('userData'), 'livehub-watch-stats.json');
 }
 
 function createDefaultPanes(): PaneSlot[] {
@@ -682,13 +694,23 @@ function createTrayIconImage(targetSize = 32): Electron.NativeImage {
 }
 
 function syncDanmakuVisibility(): void {
-  const hidden =
-    isBossHidden ||
+  const windowHidden =
     !mainWindow ||
     mainWindow.isDestroyed() ||
     !mainWindow.isVisible() ||
     mainWindow.isMinimized();
-  danmakuManager.setRendererHidden(hidden);
+  const effectiveHidden = isBossHidden || windowHidden;
+  danmakuManager.setRendererHidden(effectiveHidden);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('livehub:window-visibility', {
+        hidden: windowHidden,
+        bossHidden: isBossHidden,
+      });
+    } catch {
+      // Ignore if webContents is not ready yet
+    }
+  }
 }
 
 function showMainWindow(): void {
@@ -730,6 +752,15 @@ function updateTrayMenu(): void {
       click: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('livehub:tray-action', 'toggle-mute');
+        }
+      },
+    },
+    {
+      label: '观看时长统计',
+      click: () => {
+        showMainWindow();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('livehub:tray-action', 'open-watch-stats');
         }
       },
     },
@@ -847,31 +878,34 @@ async function shutdownAndExit(): Promise<void> {
 
   captureWindowBounds();
 
-  // Ask renderer to flush any unsaved debounced state before closing
+  // Ask renderer to flush any unsaved state and await its acknowledgement before closing
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
+      const ackPromise = new Promise<void>((resolve) => {
+        beforeCloseAckResolver = resolve;
+      });
       mainWindow.webContents.send('livehub:before-close');
-      await new Promise((resolve) => setTimeout(resolve, 180));
+      await Promise.race([
+        ackPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
     } catch {
       // Ignore
+    } finally {
+      beforeCloseAckResolver = null;
     }
   }
 
+  const finalPersistTasks: Array<Promise<unknown>> = [watchStatsPersistence.waitForIdle()];
   if (lastSavedState) {
-    try {
-      await Promise.race([
-        savePersistedState(lastSavedState),
-        new Promise((resolve) => setTimeout(resolve, 400)),
-      ]);
-    } catch {
-      // Ignore save errors on exit
-    }
+    finalPersistTasks.push(savePersistedState(lastSavedState));
   } else {
-    await Promise.race([
-      saveQueue.catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 400)),
-    ]);
+    finalPersistTasks.push(saveQueue.catch(() => {}));
   }
+  await Promise.race([
+    Promise.allSettled(finalPersistTasks),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
 
   danmakuManager.stopAll();
   cleanupStreamExtractor();
@@ -1044,6 +1078,10 @@ function createMainWindow(initialState: PersistedState): void {
     mainWindow?.focus();
     captureWindowBounds();
     updateTrayMenu();
+  });
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    syncDanmakuVisibility();
   });
 
   mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
@@ -1473,6 +1511,16 @@ app.whenReady().then(async () => {
   ipcMain.handle('livehub:load-state', async () => loadPersistedState());
   ipcMain.handle('livehub:save-state', async (_event, state: PersistedState) => {
     await savePersistedState(state);
+  });
+  ipcMain.handle('livehub:load-watch-stats', async () => watchStatsPersistence.load());
+  ipcMain.handle(
+    'livehub:save-watch-stats',
+    async (_event, stats: WatchStatsStore, options?: WatchStatsSaveOptions) =>
+      watchStatsPersistence.save(stats, options)
+  );
+  ipcMain.handle('livehub:ack-before-close', () => {
+    beforeCloseAckResolver?.();
+    beforeCloseAckResolver = null;
   });
 
   ipcMain.handle('livehub:set-always-on-top', (_event, flag: boolean) => {

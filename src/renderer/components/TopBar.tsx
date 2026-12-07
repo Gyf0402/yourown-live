@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   AudioLines,
+  BarChart3,
   ChevronDown,
   EyeOff,
   KeyRound,
@@ -51,6 +52,8 @@ interface TopBarProps {
   onChangeDanmakuBlockKeywords: (keywords: string[]) => void;
   onCycleTheme: () => void;
   onBossHide: () => void;
+  watchStatsOpen?: boolean;
+  onOpenWatchStats: () => void;
   onOpenLoginModal: () => void;
   availableUpdateVersion?: string | null;
   onOpenUpdateModal: () => void;
@@ -141,6 +144,8 @@ export function TopBar({
   onChangeDanmakuBlockKeywords,
   onCycleTheme,
   onBossHide,
+  watchStatsOpen = false,
+  onOpenWatchStats,
   onOpenLoginModal,
   availableUpdateVersion,
   onOpenUpdateModal,
@@ -330,6 +335,15 @@ export function TopBar({
             </div>
           )}
         </div>
+
+        <button
+          className={`tb-btn ${watchStatsOpen ? 'active' : ''}`}
+          onClick={onOpenWatchStats}
+          data-tip="观看时长统计"
+          aria-label="查看各主播观看时长统计与陪伴报告"
+        >
+          <BarChart3 size={17} />
+        </button>
 
         <button
           className="tb-btn"
