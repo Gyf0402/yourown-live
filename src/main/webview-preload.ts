@@ -941,9 +941,12 @@ function tagPlayerRootInDoc(doc: Document, platform: PlatformId): void {
         activeVid = v;
       }
     }
+    // Prefer `.main-player` first so voice/multi-mic rooms (where `.xgplayer` sits inside `.hide-video-player`)
+    // preserve the full mic-avatar stage instead of promoting the hidden blank video box.
     candidate =
+      doc.querySelector('.main-player') ||
       activeVid?.closest(
-        '.xgplayer, [class*="player-container"], [class*="live-player"], [class*="video-container"]'
+        '.main-player, .xgplayer, [class*="player-container"], [class*="live-player"], [class*="video-container"]'
       ) ||
       activeVid?.parentElement ||
       null;
@@ -1229,14 +1232,184 @@ ipcRenderer.on('livehub:select-line', (_event, targetId: string) => {
 });
 
 function needsPlayerRootRefresh(): boolean {
+  const platform = detectPlatform();
   return getPlayerDocuments().some((doc) => {
+    if (platform === 'xiaohongshu' && !isXiaohongshuLiveRoomDoc(doc)) {
+      return false;
+    }
     const curRoot = doc.querySelector('[data-livehub-player-root="1"]');
     if (!curRoot || !doc.getElementById('livehub-purify-style')) return true;
+    if (platform === 'xiaohongshu') {
+      const mainPlayer = doc.querySelector('.main-player');
+      return Boolean(mainPlayer && curRoot !== mainPlayer);
+    }
     return (
       curRoot.getAttribute('data-e2e') === 'living-container' &&
       Boolean(doc.querySelector('.douyin-player video, .xgplayer video'))
     );
   });
+}
+
+let xiaohongshuShareFallbackInstalled = false;
+
+/**
+ * Xiaohongshu's live player share button (`xg-icon.xg-share`) fetches `/api/sns/red/live/web/share`,
+ * which rejects anonymous/guest sessions (`code: -104`) without falling back to `location.href`, and
+ * also fails if the `<webview>` loses focus before the async XHR finishes (`navigator.clipboard.writeText`).
+ *
+ * When the user performs a trusted click on the share control inside a Xiaohongshu live room, arm a
+ * short-lived (4.5s) isolated-world observer: if Xiaohongshu's native copy succeeds we do nothing; if it
+ * mounts its `复制失败` toast, we copy the validated room URL via main-process clipboard IPC and update
+ * the toast in-place before first paint.
+ */
+function installXiaohongshuShareFallback(): void {
+  if (xiaohongshuShareFallbackInstalled || detectPlatform() !== 'xiaohongshu') return;
+  xiaohongshuShareFallbackInstalled = true;
+
+  const TOAST_SELECTOR =
+    '.reds-toast, [class*="toast"]:not([class*="container"]), [class*="Toast"]:not([class*="Container"])';
+  let shareObserver: MutationObserver | null = null;
+  let disarmTimer: number | null = null;
+  let armedHref = '';
+  let handledToastCount = 0;
+
+  const disarm = () => {
+    if (disarmTimer !== null) {
+      window.clearTimeout(disarmTimer);
+      disarmTimer = null;
+    }
+    if (shareObserver) {
+      shareObserver.disconnect();
+      shareObserver = null;
+    }
+    armedHref = '';
+    handledToastCount = 0;
+  };
+
+  const scheduleDisarm = (delayMs: number) => {
+    if (disarmTimer !== null) {
+      window.clearTimeout(disarmTimer);
+    }
+    disarmTimer = window.setTimeout(disarm, delayMs);
+  };
+
+  const replaceFailureText = (toastEl: HTMLElement, nextMessage: string) => {
+    let replaced = false;
+    const walker = document.createTreeWalker(toastEl, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      const val = node.nodeValue || '';
+      if (/复制.*失败/.test(val)) {
+        node.nodeValue = nextMessage;
+        replaced = true;
+      }
+      node = walker.nextNode();
+    }
+    if (!replaced) {
+      const leaf = Array.from(toastEl.querySelectorAll<HTMLElement>('*')).find(
+        (child) => child.children.length === 0 && /复制.*失败/.test(child.textContent || '')
+      );
+      if (leaf) {
+        leaf.textContent = nextMessage;
+      } else {
+        toastEl.textContent = nextMessage;
+      }
+    }
+  };
+
+  const inspectToastCandidate = (toastEl: HTMLElement) => {
+    if (
+      !armedHref ||
+      toastEl.hasAttribute('data-livehub-share-fixed') ||
+      toastEl.closest('[data-livehub-share-fixed="1"]')
+    ) {
+      return;
+    }
+    const txt = (toastEl.textContent || '').trim();
+    if (!txt) return;
+
+    if (txt.includes('复制成功')) {
+      disarm();
+      return;
+    }
+    if (!/复制.*失败/.test(txt)) return;
+
+    toastEl.setAttribute('data-livehub-share-fixed', '1');
+    // `xg-share` binds two duplicate handlers in Xiaohongshu's bundle and emits two parallel XHRs;
+    // suppress the duplicate second toast once the first one has already copied & notified.
+    if (handledToastCount >= 1) {
+      toastEl.style.display = 'none';
+      return;
+    }
+    handledToastCount += 1;
+
+    const prevVisibility = toastEl.style.visibility;
+    toastEl.style.visibility = 'hidden';
+    const targetHref = armedHref;
+
+    void ipcRenderer
+      .invoke('livehub:webview-copy-share-url', targetHref)
+      .then((res: { ok?: boolean } | null | undefined) => {
+        if (res?.ok) {
+          replaceFailureText(toastEl, '复制成功，快去分享给好友吧');
+          scheduleDisarm(900);
+        }
+        toastEl.style.visibility = prevVisibility;
+      })
+      .catch(() => {
+        toastEl.style.visibility = prevVisibility;
+      });
+  };
+
+  const scanNodeForShareToasts = (node: Node) => {
+    if (!armedHref) return;
+    const el =
+      node instanceof HTMLElement
+        ? node
+        : node.parentElement instanceof HTMLElement
+          ? node.parentElement
+          : null;
+    if (!el) return;
+
+    const directToast = el.closest<HTMLElement>(TOAST_SELECTOR);
+    if (directToast) {
+      inspectToastCandidate(directToast);
+    }
+    const nestedToasts = el.querySelectorAll<HTMLElement>(TOAST_SELECTOR);
+    nestedToasts.forEach(inspectToastCandidate);
+  };
+
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!event.isTrusted || !isXiaohongshuLiveRoomDoc(document)) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const shareTrigger = target.closest(
+        'xg-icon.xg-share, .xg-share, button.share-icon, .share-icon-container'
+      );
+      if (!shareTrigger || !document.documentElement) return;
+
+      disarm();
+      armedHref = window.location.href;
+      shareObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.type === 'characterData') {
+            scanNodeForShareToasts(m.target);
+          } else {
+            m.addedNodes.forEach(scanNodeForShareToasts);
+          }
+        }
+      });
+      shareObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      scheduleDisarm(4500);
+    },
+    true
+  );
 }
 
 function startEarlyPurify(): void {
@@ -1247,6 +1420,7 @@ function startEarlyPurify(): void {
       return;
     }
     installDouyinOfflinePlazaGuard();
+    installXiaohongshuShareFallback();
     applyConfigAttributes(false);
     sendMetaToHost();
 

@@ -22,11 +22,14 @@ import {
   buildWebRoomId,
   DEFAULT_BOSS_KEY_SHORTCUT,
   detectPlatformFromUrl,
+  isAuthenticatedXiaohongshuWebSession,
   isLivePlatform,
+  isValidXiaohongshuRoomId,
   parseLiveInput,
   PLATFORMS,
   resolveBossKeyShortcut,
   SAMPLE_CHANNELS,
+  sanitizeXiaohongshuLiveRoomUrl,
   suggestWebSiteName,
 } from '../shared/platforms';
 import type {
@@ -288,7 +291,12 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
     'uid_tt',
   ]);
   const douyinUid = findCookie('douyin.com', ['uid_tt'])?.value;
-  const xhsCookie = findCookie('xiaohongshu.com', ['web_session']);
+  const xhsCookie = cookies.find(
+    (c) =>
+      cookieDomainMatches(c.domain, 'xiaohongshu.com') &&
+      c.name === 'web_session' &&
+      isAuthenticatedXiaohongshuWebSession(c.value)
+  );
 
   const decodeSafe = (val?: string) => {
     if (!val) return undefined;
@@ -486,6 +494,16 @@ function setMobileWebContentsFlag(webContentsId: number, isMobile: boolean): voi
   refreshLiveSessionHeaderHooks(false);
 }
 
+function isAllowedSessionPermission(permission: string): boolean {
+  return (
+    permission === 'fullscreen' ||
+    permission === 'media' ||
+    permission === 'mediaKeySystem' ||
+    permission === 'pointerLock' ||
+    permission === 'clipboard-sanitized-write'
+  );
+}
+
 function configureLiveSession(): void {
   const liveSession = session.fromPartition(LIVEHUB_PARTITION);
   liveSession.setUserAgent(DEFAULT_UA);
@@ -514,14 +532,9 @@ function configureLiveSession(): void {
   refreshLiveSessionHeaderHooks(true);
 
   // Explicitly approve fullscreen, media, DRM (mediaKeySystem), pointerLock & copy-link clipboard write inside webviews
+  liveSession.setPermissionCheckHandler((_wc, permission) => isAllowedSessionPermission(permission));
   liveSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(
-      permission === 'fullscreen' ||
-        permission === 'media' ||
-        permission === 'mediaKeySystem' ||
-        permission === 'pointerLock' ||
-        permission === 'clipboard-sanitized-write'
-    );
+    callback(isAllowedSessionPermission(permission));
   });
 
   liveSession.cookies.on('changed', (_event, cookie, cause, removed) => {
@@ -538,6 +551,85 @@ function configureLiveSession(): void {
       notifyAuthStatusChanged(changedPlatform);
     }
   });
+}
+
+const TRUSTED_THIRD_PARTY_OAUTH_DOMAINS = [
+  'open.weixin.qq.com',
+  'wx.qq.com',
+  'graph.qq.com',
+  'ptlogin2.qq.com',
+  'ssl.ptlogin2.qq.com',
+  'xui.ptlogin2.qq.com',
+  'api.weibo.com',
+  'passport.weibo.com',
+];
+
+const TRUSTED_LIVE_AUTH_PLATFORM_DOMAINS: Array<[string, PlatformId]> = [
+  ['huya.com', 'huya'],
+  ['yy.com', 'huya'],
+  ['douyu.com', 'douyu'],
+  ['bilibili.com', 'bilibili'],
+  ['douyin.com', 'douyin'],
+  ['xiaohongshu.com', 'xiaohongshu'],
+];
+
+function isTrustedAuthNavigationUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (TRUSTED_THIRD_PARTY_OAUTH_DOMAINS.some((d) => cookieDomainMatches(host, d))) {
+      return true;
+    }
+    return TRUSTED_LIVE_AUTH_PLATFORM_DOMAINS.some(([d]) => cookieDomainMatches(host, d));
+  } catch {
+    return false;
+  }
+}
+
+function classifyTrustedAuthPopupUrl(
+  rawUrl: string,
+  fallbackPlatform?: PlatformId
+): { allowed: boolean; isThirdPartyOAuth: boolean; platform?: PlatformId } {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') {
+      return { allowed: false, isThirdPartyOAuth: false };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (TRUSTED_THIRD_PARTY_OAUTH_DOMAINS.some((d) => cookieDomainMatches(host, d))) {
+      return {
+        allowed: true,
+        isThirdPartyOAuth: true,
+        platform: fallbackPlatform,
+      };
+    }
+
+    const matchedPlatformEntry = TRUSTED_LIVE_AUTH_PLATFORM_DOMAINS.find(([d]) =>
+      cookieDomainMatches(host, d)
+    );
+    if (!matchedPlatformEntry) {
+      return { allowed: false, isThirdPartyOAuth: false };
+    }
+
+    const isDedicatedAuthSubdomain =
+      /^(?:passport|login|account|accounts|sso|udb|i)\./i.test(host);
+    const hasAuthPathSegment =
+      /(?:^|\/|[._-])(?:passport|login|oauth|authorize|qrcode|qrlogin|sso)(?:\/|$|[._-])/i.test(
+        parsed.pathname.toLowerCase()
+      );
+    if (!isDedicatedAuthSubdomain && !hasAuthPathSegment) {
+      return { allowed: false, isThirdPartyOAuth: false };
+    }
+
+    return {
+      allowed: true,
+      isThirdPartyOAuth: false,
+      platform: matchedPlatformEntry[1] ?? fallbackPlatform,
+    };
+  } catch {
+    return { allowed: false, isThirdPartyOAuth: false };
+  }
 }
 
 function openAuthPopupWindow(
@@ -571,15 +663,22 @@ function openAuthPopupWindow(
   });
   popup.webContents.setUserAgent(DEFAULT_UA);
 
-  // Allow third-party OAuth (WeChat / QQ) popups inside the exact same partition
+  // Restrict child popups & top-level navigations strictly to HTTPS platform auth & trusted OAuth providers
+  popup.webContents.on('will-navigate', (navEvent, navigationUrl) => {
+    if (!isTrustedAuthNavigationUrl(navigationUrl)) {
+      navEvent.preventDefault();
+    }
+  });
+
   popup.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        openAuthPopupWindow(url, '第三方快捷授权登录', platform, true);
-      }
-    } catch {
-      // Ignore malformed URLs
+    const authCheck = classifyTrustedAuthPopupUrl(url, platform);
+    if (authCheck.allowed) {
+      openAuthPopupWindow(
+        url,
+        authCheck.isThirdPartyOAuth ? '第三方快捷授权登录' : undefined,
+        authCheck.platform ?? platform,
+        true
+      );
     }
     return { action: 'deny' };
   });
@@ -1253,12 +1352,11 @@ app.on('web-contents-created', (_event, contents) => {
             : currentHref && /^https?:/i.test(currentHref)
               ? { httpReferrer: currentHref }
               : undefined;
+        const currentPlatform = detectPlatformFromUrl(currentHref) ?? undefined;
+        const authCheck = classifyTrustedAuthPopupUrl(url, currentPlatform);
         if (freeWebContentsIds.has(contents.id)) {
-          const isThirdPartyOAuth = /open\.weixin\.qq\.com|graph\.qq\.com|ptlogin/i.test(url);
-          if (isThirdPartyOAuth) {
-            const detected =
-              detectPlatformFromUrl(url) ?? detectPlatformFromUrl(currentHref) ?? undefined;
-            openAuthPopupWindow(url, '第三方快捷授权登录', detected, true);
+          if (authCheck.allowed && authCheck.isThirdPartyOAuth) {
+            openAuthPopupWindow(url, '第三方快捷授权登录', authCheck.platform, true);
             return { action: 'deny' };
           }
           // In free-web mode (e.g., Bilibili video cards with target="_blank"), open seamlessly in-place with Referer preserved
@@ -1269,18 +1367,13 @@ app.on('web-contents-created', (_event, contents) => {
           });
           return { action: 'deny' };
         }
-        const hostAndPath = `${parsed.hostname}${parsed.pathname}`.toLowerCase();
-        const isAuthUrl =
-          /(?:^|[./_-])(?:passport|login|oauth|qrcode|ptlogin|sso)(?:$|[./_-])|open\.weixin\.qq\.com|graph\.qq\.com/i.test(
-            hostAndPath
+        if (authCheck.allowed) {
+          openAuthPopupWindow(
+            url,
+            authCheck.isThirdPartyOAuth ? '第三方快捷授权登录' : undefined,
+            authCheck.platform,
+            authCheck.isThirdPartyOAuth
           );
-        if (isAuthUrl) {
-          const detected =
-            detectPlatformFromUrl(url) ?? detectPlatformFromUrl(currentHref) ?? undefined;
-          const isThirdPartyOAuth = /open\.weixin\.qq\.com|graph\.qq\.com|ptlogin/i.test(
-            hostAndPath
-          );
-          openAuthPopupWindow(url, undefined, detected, isThirdPartyOAuth);
           return { action: 'deny' };
         }
         // Navigate in-place if it's a valid live room link, deny random promo tabs
@@ -1412,6 +1505,7 @@ const KNOWN_STREAM_REFERERS: Array<[RegExp, string]> = [
   [/(huya\.com|msstatic\.com|hycdn\.cn)$/i, 'https://www.huya.com/'],
   [/(douyucdn\.cn|douyucdn2\.cn|edgesrv\.com|akmcdn\.com|bytefcdn)/i, 'https://www.douyu.com/'],
   [/(douyincdn\.com|douyinpic\.com|douyinliving\.com|amemv\.com|snssdk\.com|bytecdn\.cn|ibytedtos\.com)/i, 'https://live.douyin.com/'],
+  [/^(?:live(?:-source[\w-]*)?|live-i\d*|sns-avatar[\w-]*|sns-na[\w-]*)\.xhscdn\.com$/i, 'https://www.xiaohongshu.com/'],
 ];
 
 function registerStreamHost(streamUrl: string | undefined, referer: string, baseUrl?: string): void {
@@ -1458,13 +1552,9 @@ function matchStreamReferer(rawUrl: string): string | null {
 function configureDirectStreamNetworking(): void {
   const defaultSes = session.defaultSession;
 
+  defaultSes.setPermissionCheckHandler((_wc, permission) => isAllowedSessionPermission(permission));
   defaultSes.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(
-      permission === 'fullscreen' ||
-        permission === 'media' ||
-        permission === 'pointerLock' ||
-        permission === 'clipboard-sanitized-write'
-    );
+    callback(isAllowedSessionPermission(permission));
   });
 
   defaultSes.webRequest.onBeforeSendHeaders(
@@ -1672,7 +1762,7 @@ async function resolveShortLiveInput(
     }
     if (initial.platform === 'xiaohongshu' && initial.roomId !== 'home') {
       try {
-        const enriched = await enrichXiaohongshuRoomMeta(initial.roomId);
+        const enriched = await enrichXiaohongshuRoomMeta(initial.roomId, initial.url);
         return {
           ...initial,
           ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
@@ -1705,6 +1795,8 @@ async function resolveShortLiveInput(
     let lastResp: Response | null = null;
     let redirectLoopDetected = false;
     let redirectExhausted = false;
+    let invalidRedirect = false;
+    let appSchemeTarget: URL | null = null;
 
     for (let hop = 0; hop < maxHops; hop++) {
       const resp = await fetch(currentUrl, {
@@ -1716,11 +1808,16 @@ async function resolveShortLiveInput(
         },
       });
       lastResp = resp;
-      const loc = resp.headers.get('location');
-      if (resp.status >= 300 && resp.status < 400 && loc) {
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) {
+          invalidRedirect = true;
+          break;
+        }
         try {
           const nextParsed = new URL(loc, currentUrl);
           if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+            appSchemeTarget = nextParsed;
             break;
           }
           const nextUrl = nextParsed.toString();
@@ -1732,11 +1829,13 @@ async function resolveShortLiveInput(
             redirectExhausted = true;
             break;
           }
+          await resp.body?.cancel().catch(() => {});
           seenUrls.add(nextUrl);
           visitedUrls.push(nextUrl);
           currentUrl = nextUrl;
           continue;
         } catch {
+          invalidRedirect = true;
           break;
         }
       }
@@ -1756,7 +1855,8 @@ async function resolveShortLiveInput(
     const isXhsFlow =
       initial.platformHint === 'xiaohongshu' ||
       cookieDomainMatches(finalHost, 'xiaohongshu.com') ||
-      cookieDomainMatches(finalHost, 'xhslink.com');
+      cookieDomainMatches(finalHost, 'xhslink.com') ||
+      appSchemeTarget?.protocol === 'xhsdiscover:';
 
     if (isXhsFlow) {
       await lastResp?.body?.cancel().catch(() => {});
@@ -1767,10 +1867,43 @@ async function resolveShortLiveInput(
           reason: '小红书分享短链跳转异常（重定向过多或循环），请粘贴直播间网页链接',
         };
       }
+      if (appSchemeTarget) {
+        const dlRoomId = (
+          appSchemeTarget.searchParams.get('room_id') ||
+          appSchemeTarget.searchParams.get('roomId') ||
+          ''
+        ).trim();
+        if (
+          appSchemeTarget.protocol === 'xhsdiscover:' &&
+          isValidXiaohongshuRoomId(dlRoomId)
+        ) {
+          const canonicalRoomUrl = buildCanonicalUrl('xiaohongshu', dlRoomId);
+          const enriched = await enrichXiaohongshuRoomMeta(dlRoomId, canonicalRoomUrl).catch(
+            () => null
+          );
+          const dlNick = (appSchemeTarget.searchParams.get('host_nickname') || '').trim();
+          return {
+            ok: true,
+            platform: 'xiaohongshu',
+            roomId: dlRoomId,
+            url: canonicalRoomUrl,
+            ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
+            suggestedName: initial.suggestedName || enriched?.anchorName || dlNick || undefined,
+          };
+        }
+        return {
+          ok: false,
+          needsPlatform: false,
+          reason: '该小红书短链跳转至客户端专属页面，请复制直播间网页链接后粘贴',
+        };
+      }
       if (
+        invalidRedirect ||
         !finalHost ||
         cookieDomainMatches(finalHost, 'xhslink.com') ||
-        (lastResp && lastResp.status >= 400)
+        !lastResp ||
+        lastResp.status < 200 ||
+        lastResp.status >= 300
       ) {
         return {
           ok: false,
@@ -1782,7 +1915,10 @@ async function resolveShortLiveInput(
       const finalParsed = parseLiveInput(finalUrl);
       if (finalParsed.ok && finalParsed.platform === 'xiaohongshu') {
         if (finalParsed.roomId !== 'home') {
-          const enriched = await enrichXiaohongshuRoomMeta(finalParsed.roomId).catch(() => null);
+          const enriched = await enrichXiaohongshuRoomMeta(
+            finalParsed.roomId,
+            finalParsed.url
+          ).catch(() => null);
           return {
             ...finalParsed,
             ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
@@ -1946,7 +2082,13 @@ async function resolveShortLiveInput(
     }
 
     // Non-live short link target (e.g. b23.tv -> bilibili.com/video/BV...): open seamlessly as free web
-    if (/^https?:\/\//i.test(finalUrl)) {
+    const hasCompletedLanding =
+      !invalidRedirect &&
+      !appSchemeTarget &&
+      !redirectLoopDetected &&
+      !redirectExhausted &&
+      (!lastResp || (lastResp.status >= 200 && lastResp.status < 300));
+    if (hasCompletedLanding && /^https?:\/\//i.test(finalUrl)) {
       return {
         ok: true,
         platform: 'web',
@@ -2042,6 +2184,37 @@ async function resolveShortLiveInput(
       return true;
     } catch {
       return false;
+    }
+  });
+
+  ipcMain.handle('livehub:webview-copy-share-url', async (event, candidateHref?: unknown) => {
+    try {
+      const sender = event.sender;
+      if (
+        !sender ||
+        sender.isDestroyed() ||
+        sender.getType() !== 'webview' ||
+        event.senderFrame !== sender.mainFrame
+      ) {
+        return { ok: false };
+      }
+      const senderUrl = sender.getURL();
+      const parsedSender = parseLiveInput(senderUrl);
+      if (
+        !parsedSender.ok ||
+        parsedSender.platform !== 'xiaohongshu' ||
+        parsedSender.roomId === 'home'
+      ) {
+        return { ok: false };
+      }
+      const cleanUrl = sanitizeXiaohongshuLiveRoomUrl(
+        typeof candidateHref === 'string' ? candidateHref : senderUrl,
+        parsedSender.roomId
+      );
+      await clipboard.writeText(cleanUrl);
+      return { ok: true, url: cleanUrl };
+    } catch {
+      return { ok: false };
     }
   });
 

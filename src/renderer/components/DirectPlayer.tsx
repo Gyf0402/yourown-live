@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AudioLines,
   Camera,
   Globe,
   KeyRound,
@@ -21,6 +22,7 @@ import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import { HuyaHevcLoader } from '../player/huya-hevc-loader';
 import {
+  isUniformBlankVideoFrame,
   supportsDirectDanmaku,
   supportsDirectDanmakuSend,
 } from '../../shared/platforms';
@@ -139,6 +141,10 @@ interface DirectPlayerProps {
   slotIndex: number;
   platform?: PlatformId;
   roomId?: string;
+  anchorName?: string;
+  roomTitle?: string;
+  avatarUrl?: string;
+  coverUrl?: string;
   isPlatformLoggedIn?: boolean;
   streamKey?: string;
   flvUrl?: string;
@@ -188,6 +194,10 @@ export function DirectPlayer({
   slotIndex,
   platform,
   roomId,
+  anchorName,
+  roomTitle,
+  avatarUrl,
+  coverUrl,
   isPlatformLoggedIn = false,
   streamKey = '',
   flvUrl,
@@ -254,6 +264,12 @@ export function DirectPlayer({
   const [controlsIdle, setControlsIdle] = useState(false);
   const [liveBadge, setLiveBadge] = useState<string>('FLV');
   const [videoReady, setVideoReady] = useState(false);
+  const [isAudioOnlyStage, setIsAudioOnlyStage] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [coverFailed, setCoverFailed] = useState(false);
+  const blankProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blankFrameStreakRef = useRef(0);
+  const lastSampledVideoTimeRef = useRef<number>(-1);
   const lastStreamKeyRef = useRef(streamKey);
   const lastFallbackResetRef = useRef(fallbackResetToken);
   const [dmPanelOpen, setDmPanelOpen] = useState(false);
@@ -555,9 +571,12 @@ export function DirectPlayer({
     setUseHlsFallback(false);
     setDisableFlvWorker(false);
     setIsPaused(false);
+    blankFrameStreakRef.current = 0;
+    lastSampledVideoTimeRef.current = -1;
     if (isSameStream) {
       if (resetRequested) {
         setUseFlvFallback(false);
+        setIsAudioOnlyStage(false);
       }
       // Same-room seamless reconnect (e.g. CDN periodic EOF / token refresh / quality switch):
       // Keep last decoded frame frozen on poster and keep videoReady=true so the screen NEVER flashes black!
@@ -565,11 +584,83 @@ export function DirectPlayer({
     } else {
       setUseFlvFallback(false);
       setVideoReady(false);
+      setIsAudioOnlyStage(false);
+      setAvatarFailed(false);
+      setCoverFailed(false);
       if (videoRef.current) {
         videoRef.current.removeAttribute('poster');
       }
     }
   }, [streamKey, fallbackResetToken, flvUrl, flvFallbackUrl, hlsUrl, reloadToken, captureFreezePoster]);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [avatarUrl]);
+
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [coverUrl]);
+
+  const probeBlankAudioCanvas = useCallback(
+    (v: HTMLVideoElement) => {
+      if (platform !== 'xiaohongshu') return;
+      if (v.paused || v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return;
+      const SAMPLE_SIZE = 24;
+      try {
+        let canvas = blankProbeCanvasRef.current;
+        if (!canvas) {
+          canvas = document.createElement('canvas');
+          canvas.width = SAMPLE_SIZE;
+          canvas.height = SAMPLE_SIZE;
+          blankProbeCanvasRef.current = canvas;
+        }
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.clearRect(0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+        ctx.drawImage(v, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+        const img = ctx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+        const curTime = v.currentTime;
+        const timeAdvanced =
+          Number.isFinite(curTime) &&
+          (lastSampledVideoTimeRef.current < 0 ||
+            Math.abs(curTime - lastSampledVideoTimeRef.current) >= 0.12);
+        if (isUniformBlankVideoFrame(img.data, SAMPLE_SIZE, SAMPLE_SIZE)) {
+          if (timeAdvanced) {
+            lastSampledVideoTimeRef.current = curTime;
+            blankFrameStreakRef.current += 1;
+            if (blankFrameStreakRef.current >= 2) {
+              setIsAudioOnlyStage((cur) => (cur ? cur : true));
+            }
+          }
+        } else {
+          if (Number.isFinite(curTime)) {
+            lastSampledVideoTimeRef.current = curTime;
+          }
+          blankFrameStreakRef.current = 0;
+          setIsAudioOnlyStage((cur) => (cur ? false : cur));
+        }
+      } catch {
+        // Ignore transient decode or cross-origin canvas read errors
+      }
+    },
+    [platform]
+  );
+
+  useEffect(() => {
+    if (platform !== 'xiaohongshu' || !videoReady || isPaused || isObscured || suspended) {
+      return;
+    }
+    const t1 = window.setTimeout(() => {
+      if (videoRef.current) probeBlankAudioCanvas(videoRef.current);
+    }, 320);
+    const t2 = window.setTimeout(() => {
+      if (videoRef.current) probeBlankAudioCanvas(videoRef.current);
+    }, 760);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [platform, videoReady, isPaused, isObscured, suspended, streamKey, probeBlankAudioCanvas]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1159,6 +1250,7 @@ export function DirectPlayer({
         }
       }
       if (isPaneHidden) return;
+      probeBlankAudioCanvas(v);
 
       const resolution =
         v.videoWidth && v.videoHeight ? `${v.videoWidth}×${v.videoHeight}` : undefined;
@@ -1226,6 +1318,7 @@ export function DirectPlayer({
     reloadToken,
     suspended,
     pauseSuspended,
+    probeBlankAudioCanvas,
   ]);
 
   useEffect(() => {
@@ -1376,6 +1469,83 @@ export function DirectPlayer({
           toggleFullscreen();
         }}
       />
+
+      {isAudioOnlyStage && platform === 'xiaohongshu' && (
+        <div
+          className={`direct-audio-stage ${isPaused || muted || volume === 0 ? 'is-quiet' : ''}`}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            toggleFullscreen();
+          }}
+        >
+          {(coverUrl && !coverFailed) || (avatarUrl && !avatarFailed) ? (
+            <img
+              className="direct-audio-stage-bg"
+              src={!coverFailed && coverUrl ? coverUrl : avatarUrl}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              onError={() => {
+                if (!coverFailed && coverUrl) setCoverFailed(true);
+                else setAvatarFailed(true);
+              }}
+            />
+          ) : null}
+          <div className="direct-audio-stage-scrim" aria-hidden="true" />
+          <div className="direct-audio-stage-card">
+            <div className="direct-audio-avatar-wrap">
+              <span className="direct-audio-ring r1" aria-hidden="true" />
+              <span className="direct-audio-ring r2" aria-hidden="true" />
+              {avatarUrl && !avatarFailed ? (
+                <img
+                  className="direct-audio-avatar"
+                  src={avatarUrl}
+                  alt={anchorName || '主播头像'}
+                  draggable={false}
+                  onError={() => setAvatarFailed(true)}
+                />
+              ) : (
+                <div className="direct-audio-avatar-fallback" aria-hidden="true">
+                  <AudioLines size={28} />
+                </div>
+              )}
+            </div>
+
+            <div className="direct-audio-pill">
+              <span className="direct-audio-eq" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+                <i />
+              </span>
+              <span>语音 / 电台直播 · 极速音频直连中</span>
+            </div>
+
+            <div className="direct-audio-title">{anchorName || '小红书语音直播间'}</div>
+            {roomTitle && roomTitle !== anchorName && (
+              <div className="direct-audio-subtitle">{roomTitle}</div>
+            )}
+            <div className="direct-audio-note">
+              该房间视频流为纯色占位底图，连麦麦位与实时评论由网页端渲染
+            </div>
+
+            {onSwitchToWebMode && (
+              <button
+                type="button"
+                className="direct-audio-web-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSwitchToWebMode();
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+                <Globe size={13} />
+                <span>切换网页舞台（看连麦麦位 / 评论）</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <DanmakuOverlay
         slotIndex={slotIndex}

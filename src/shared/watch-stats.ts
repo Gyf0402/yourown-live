@@ -5,6 +5,7 @@ import {
   getChannelDedupKey,
   getChannelPlatformMeta,
   isLivePlatform,
+  isValidXiaohongshuRoomId,
   parseLiveInput,
   sanitizeXiaohongshuHostId,
 } from './platforms';
@@ -79,6 +80,7 @@ export interface WatchHabitPersona {
 
 export interface StreamerLeaderboardItem {
   key: string;
+  memberKeys: string[];
   platform: PlatformId;
   roomId: string;
   hostId?: string;
@@ -206,7 +208,7 @@ export function resolveTrackedLiveTarget(
   if (!parsed.ok || !isLivePlatform(parsed.platform)) return null;
   const roomId = parsed.roomId.trim();
   if (!roomId || roomId === 'home') return null;
-  if (cleanActive.includes('/user/')) return null;
+  if (parsed.platform !== 'xiaohongshu' && cleanActive.includes('/user/')) return null;
 
   const key = getStreamerWatchKey(parsed.platform, roomId);
   return {
@@ -406,7 +408,8 @@ function pruneDailyBucketsWithArchive(
   daily: Record<string, DailyWatchBucket>,
   prevTotals: Partial<WatchStatsTotals> | undefined,
   nowMs = Date.now(),
-  maxRetentionDays = MAX_DAILY_BUCKET_RETENTION_DAYS
+  maxRetentionDays = MAX_DAILY_BUCKET_RETENTION_DAYS,
+  streamers?: Record<string, StreamerWatchRecord>
 ): {
   daily: Record<string, DailyWatchBucket>;
   archivedActiveDays: number;
@@ -414,6 +417,9 @@ function pruneDailyBucketsWithArchive(
   archivedTailDate?: string;
   archivedTailStreakDays: number;
   archivedStreamerActiveDays: Record<string, number>;
+  archivedGroupOverlapSeconds: Record<string, number>;
+  archivedGroupOverlapUnmuted: Record<string, number>;
+  archivedGroupActiveDays: Record<string, number>;
 } {
   const todayKey = formatLocalDateKey(nowMs);
   const cutoffKey = shiftLocalDateKey(todayKey, -(maxRetentionDays - 1));
@@ -442,6 +448,27 @@ function pruneDailyBucketsWithArchive(
       if (cleanCount > 0) archivedStreamerActiveDays[sk.trim().toLowerCase()] = cleanCount;
     }
   }
+  const archivedGroupOverlapSeconds: Record<string, number> = {};
+  if (isPlainObject(prevTotals?.archivedGroupOverlapSeconds)) {
+    for (const [gk, sec] of Object.entries(prevTotals.archivedGroupOverlapSeconds)) {
+      const cleanSec = round2(sanitizeNonNegNumber(sec));
+      if (cleanSec > 0) archivedGroupOverlapSeconds[gk.trim().toLowerCase()] = cleanSec;
+    }
+  }
+  const archivedGroupOverlapUnmuted: Record<string, number> = {};
+  if (isPlainObject(prevTotals?.archivedGroupOverlapUnmuted)) {
+    for (const [gk, sec] of Object.entries(prevTotals.archivedGroupOverlapUnmuted)) {
+      const cleanSec = round2(sanitizeNonNegNumber(sec));
+      if (cleanSec > 0) archivedGroupOverlapUnmuted[gk.trim().toLowerCase()] = cleanSec;
+    }
+  }
+  const archivedGroupActiveDays: Record<string, number> = {};
+  if (isPlainObject(prevTotals?.archivedGroupActiveDays)) {
+    for (const [gk, count] of Object.entries(prevTotals.archivedGroupActiveDays)) {
+      const cleanCount = Math.floor(sanitizeNonNegNumber(count));
+      if (cleanCount > 0) archivedGroupActiveDays[gk.trim().toLowerCase()] = cleanCount;
+    }
+  }
 
   const expiredKeys: string[] = [];
   for (const k of Object.keys(daily)) {
@@ -458,6 +485,9 @@ function pruneDailyBucketsWithArchive(
       archivedTailDate,
       archivedTailStreakDays,
       archivedStreamerActiveDays,
+      archivedGroupOverlapSeconds,
+      archivedGroupOverlapUnmuted,
+      archivedGroupActiveDays,
     };
   }
 
@@ -471,10 +501,32 @@ function pruneDailyBucketsWithArchive(
     }
   }
 
+  const rawToHostGroup = new Map<string, string>();
+  const hostGroupCounts = new Map<string, number>();
+  if (streamers) {
+    for (const [sk, rec] of Object.entries(streamers)) {
+      if (rec.platform === 'xiaohongshu') {
+        const cleanHost = sanitizeXiaohongshuHostId(rec.hostId);
+        if (cleanHost) {
+          const gKey = `xiaohongshu:host:${cleanHost}`;
+          const normSk = sk.trim().toLowerCase();
+          rawToHostGroup.set(normSk, gKey);
+          hostGroupCounts.set(gKey, (hostGroupCounts.get(gKey) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  const multiHostGroups = new Set<string>();
+  for (const [gKey, cnt] of hostGroupCounts.entries()) {
+    if (cnt > 1) multiHostGroups.add(gKey);
+  }
+
+  const expiredBuckets: DailyWatchBucket[] = [];
   // Advance archived streak state chronologically across newly expired buckets
   for (const k of expiredKeys) {
     const bucket = daily[k];
     if (!bucket) continue;
+    expiredBuckets.push(bucket);
     const isActive = bucket.streamSeconds > 0 || bucket.wallClockSeconds > 0;
     if (isActive) {
       archivedActiveDays += 1;
@@ -488,10 +540,34 @@ function pruneDailyBucketsWithArchive(
         archivedLongestStreakDays = archivedTailStreakDays;
       }
     }
+    const groupsActiveOnDay = new Set<string>();
     for (const [sk, sec] of Object.entries(bucket.byStreamer)) {
       if (sec > 0) {
         const normSk = sk.trim().toLowerCase();
         archivedStreamerActiveDays[normSk] = (archivedStreamerActiveDays[normSk] ?? 0) + 1;
+        const gKey = rawToHostGroup.get(normSk);
+        if (gKey) groupsActiveOnDay.add(gKey);
+      }
+    }
+    for (const gKey of groupsActiveOnDay) {
+      archivedGroupActiveDays[gKey] = (archivedGroupActiveDays[gKey] ?? 0) + 1;
+    }
+  }
+
+  if (multiHostGroups.size > 0 && expiredBuckets.length > 0) {
+    const { overlapSecByGroup, overlapUnmutedByGroup } = computeGroupOverlapDeductions(
+      expiredBuckets,
+      rawToHostGroup,
+      multiHostGroups
+    );
+    for (const [gKey, sec] of overlapSecByGroup.entries()) {
+      if (sec > 0) {
+        archivedGroupOverlapSeconds[gKey] = round2((archivedGroupOverlapSeconds[gKey] ?? 0) + sec);
+      }
+    }
+    for (const [gKey, sec] of overlapUnmutedByGroup.entries()) {
+      if (sec > 0) {
+        archivedGroupOverlapUnmuted[gKey] = round2((archivedGroupOverlapUnmuted[gKey] ?? 0) + sec);
       }
     }
   }
@@ -503,6 +579,9 @@ function pruneDailyBucketsWithArchive(
     archivedTailDate,
     archivedTailStreakDays,
     archivedStreamerActiveDays,
+    archivedGroupOverlapSeconds,
+    archivedGroupOverlapUnmuted,
+    archivedGroupActiveDays,
   };
 }
 
@@ -640,7 +719,13 @@ export function sanitizeWatchStatsStore(raw: unknown, now = Date.now()): WatchSt
     }
   }
 
-  const archived = pruneDailyBucketsWithArchive(rawDaily, obj.totals, now);
+  const archived = pruneDailyBucketsWithArchive(
+    rawDaily,
+    obj.totals,
+    now,
+    MAX_DAILY_BUCKET_RETENTION_DAYS,
+    streamers
+  );
   const sumStreamersTotal = round2(
     Object.values(streamers).reduce((acc, s) => acc + s.totalSeconds, 0)
   );
@@ -677,6 +762,12 @@ export function sanitizeWatchStatsStore(raw: unknown, now = Date.now()): WatchSt
         totalStreamSeconds === 0 ? 0 : archived.archivedTailStreakDays,
       archivedStreamerActiveDays:
         totalStreamSeconds === 0 ? {} : archived.archivedStreamerActiveDays,
+      archivedGroupOverlapSeconds:
+        totalStreamSeconds === 0 ? {} : archived.archivedGroupOverlapSeconds,
+      archivedGroupOverlapUnmuted:
+        totalStreamSeconds === 0 ? {} : archived.archivedGroupOverlapUnmuted,
+      archivedGroupActiveDays:
+        totalStreamSeconds === 0 ? {} : archived.archivedGroupActiveDays,
     },
     streamers,
     daily: archived.daily,
@@ -769,12 +860,21 @@ export function validateWatchStatsBackup(
     if (!plat || !roomId || roomId === 'home') {
       return { ok: false, error: `主播记录 ${rawKey} 平台或房间号无效` };
     }
+    if (plat === 'xiaohongshu' && !isValidXiaohongshuRoomId(roomId)) {
+      return { ok: false, error: `主播记录 ${rawKey} 的小红书房间号无效（需为 12–21 位数字）` };
+    }
     const canonKey = getStreamerWatchKey(plat, roomId);
     if (rawKey.trim().toLowerCase() !== canonKey) {
       return { ok: false, error: `主播记录键名 ${rawKey} 与平台房间号 ${canonKey} 不一致` };
     }
-    if (item.hostId !== undefined && typeof item.hostId !== 'string') {
-      return { ok: false, error: `主播记录 ${canonKey} 的 hostId 字段类型无效` };
+    if (item.hostId !== undefined) {
+      if (
+        plat !== 'xiaohongshu' ||
+        typeof item.hostId !== 'string' ||
+        !sanitizeXiaohongshuHostId(item.hostId)
+      ) {
+        return { ok: false, error: `主播记录 ${canonKey} 的 hostId 字段格式无效` };
+      }
     }
     const tSec = item.totalSeconds;
     const uSec = item.unmutedSeconds ?? 0;
@@ -892,13 +992,22 @@ function applyWatchSliceAtTimestamp(
   let bucket = store.daily[dateKey];
   if (!bucket) {
     // Archive & prune expired daily buckets (>366d) on day rollover so long-running sessions stay bounded
-    const archived = pruneDailyBucketsWithArchive(store.daily, store.totals, tsMs);
+    const archived = pruneDailyBucketsWithArchive(
+      store.daily,
+      store.totals,
+      tsMs,
+      MAX_DAILY_BUCKET_RETENTION_DAYS,
+      store.streamers
+    );
     store.daily = archived.daily;
     store.totals.archivedActiveDays = archived.archivedActiveDays;
     store.totals.archivedLongestStreakDays = archived.archivedLongestStreakDays;
     store.totals.archivedTailDate = archived.archivedTailDate;
     store.totals.archivedTailStreakDays = archived.archivedTailStreakDays;
     store.totals.archivedStreamerActiveDays = archived.archivedStreamerActiveDays;
+    store.totals.archivedGroupOverlapSeconds = archived.archivedGroupOverlapSeconds;
+    store.totals.archivedGroupOverlapUnmuted = archived.archivedGroupOverlapUnmuted;
+    store.totals.archivedGroupActiveDays = archived.archivedGroupActiveDays;
 
     bucket = {
       date: dateKey,
@@ -1124,25 +1233,64 @@ export function recordWatchElapsed(
 
 export function resolveStreamerMemberKeys(
   store: WatchStatsStore,
-  streamerKey: string
+  streamerKey: string,
+  explicitMemberKeys?: Iterable<string>,
+  channels?: readonly Pick<Channel, 'platform' | 'roomId' | 'url' | 'hostId'>[]
 ): Set<string> {
   const normalizedKey = streamerKey.trim().toLowerCase();
   const out = new Set<string>();
   let targetHostId: string | undefined;
 
+  if (explicitMemberKeys) {
+    for (const rawMember of explicitMemberKeys) {
+      const clean = rawMember.trim().toLowerCase();
+      if (clean && !clean.startsWith('xiaohongshu:host:')) {
+        out.add(clean);
+        const rec = store.streamers[clean];
+        if (!targetHostId && rec?.platform === 'xiaohongshu') {
+          targetHostId = sanitizeXiaohongshuHostId(rec.hostId);
+        }
+      }
+    }
+  }
+
+  const channelHostByRawKey = new Map<string, string>();
+  if (channels) {
+    for (const ch of channels) {
+      if (ch.platform === 'xiaohongshu' && ch.roomId.trim().toLowerCase() !== 'home') {
+        const cleanHost = sanitizeXiaohongshuHostId(ch.hostId);
+        if (cleanHost) {
+          channelHostByRawKey.set(getChannelDedupKey(ch), cleanHost);
+        }
+      }
+    }
+  }
+
   if (normalizedKey.startsWith('xiaohongshu:host:')) {
-    targetHostId = sanitizeXiaohongshuHostId(normalizedKey.slice('xiaohongshu:host:'.length));
+    targetHostId =
+      sanitizeXiaohongshuHostId(normalizedKey.slice('xiaohongshu:host:'.length)) || targetHostId;
   } else {
     out.add(normalizedKey);
     const rec = store.streamers[normalizedKey];
     if (rec?.platform === 'xiaohongshu') {
-      targetHostId = sanitizeXiaohongshuHostId(rec.hostId);
+      targetHostId =
+        sanitizeXiaohongshuHostId(rec.hostId) ||
+        channelHostByRawKey.get(normalizedKey) ||
+        targetHostId;
     }
   }
 
   if (targetHostId) {
     for (const [k, rec] of Object.entries(store.streamers)) {
-      if (rec.platform === 'xiaohongshu' && sanitizeXiaohongshuHostId(rec.hostId) === targetHostId) {
+      if (rec.platform !== 'xiaohongshu') continue;
+      const effectiveHost =
+        sanitizeXiaohongshuHostId(rec.hostId) || channelHostByRawKey.get(k);
+      if (effectiveHost === targetHostId) {
+        out.add(k);
+      }
+    }
+    for (const [k, hId] of channelHostByRawKey.entries()) {
+      if (hId === targetHostId && (k in store.streamers || Object.values(store.daily).some((b) => (b.byStreamer[k] ?? 0) > 0))) {
         out.add(k);
       }
     }
@@ -1229,20 +1377,36 @@ function computeGroupOverlapDeductions(
 export function removeStreamerFromWatchStats(
   store: WatchStatsStore,
   streamerKey: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  explicitMemberKeys?: Iterable<string>,
+  channels?: readonly Pick<Channel, 'platform' | 'roomId' | 'url' | 'hostId'>[]
 ): WatchStatsStore {
-  const keysToRemove = resolveStreamerMemberKeys(store, streamerKey);
+  const keysToRemove = resolveStreamerMemberKeys(
+    store,
+    streamerKey,
+    explicitMemberKeys,
+    channels
+  );
   if (keysToRemove.size === 0) {
     return store;
   }
 
   const removedRecords: StreamerWatchRecord[] = [];
+  const removedGroupKeys = new Set<string>();
+  const normInputKey = streamerKey.trim().toLowerCase();
+  if (normInputKey.startsWith('xiaohongshu:host:')) {
+    removedGroupKeys.add(normInputKey);
+  }
   let fallbackPlatform: PlatformId | null = null;
   for (const k of keysToRemove) {
     const rec = store.streamers[k];
     if (rec) {
       removedRecords.push(rec);
       if (!fallbackPlatform) fallbackPlatform = rec.platform;
+      if (rec.platform === 'xiaohongshu') {
+        const cleanHost = sanitizeXiaohongshuHostId(rec.hostId);
+        if (cleanHost) removedGroupKeys.add(`xiaohongshu:host:${cleanHost}`);
+      }
     } else if (!fallbackPlatform) {
       fallbackPlatform = asLivePlatform(k.split(':')[0]);
     }
@@ -1261,16 +1425,28 @@ export function removeStreamerFromWatchStats(
   let deltaStreamSum = 0;
   let deltaWallSum = 0;
   let deltaUnmutedSum = 0;
+  let retainedRemovedStreamSum = 0;
+  let retainedRemovedUnmutedSum = 0;
+  let retainedTotalWallBefore = 0;
+  let retainedTotalUnmutedBefore = 0;
+  let retainedTotalWallAfter = 0;
+  let retainedTotalUnmutedAfter = 0;
   const deltaHourly = createZeroHourlyArray();
 
   const nextDaily: Record<string, DailyWatchBucket> = {};
   for (const [dateKey, bucket] of Object.entries(store.daily)) {
+    retainedTotalWallBefore = round2(retainedTotalWallBefore + bucket.wallClockSeconds);
+    retainedTotalUnmutedBefore = round2(retainedTotalUnmutedBefore + bucket.unmutedSeconds);
+
     let removedSecInBucket = 0;
     let removedUnmutedInBucket = 0;
     for (const k of keysToRemove) {
       removedSecInBucket += bucket.byStreamer[k] ?? 0;
       removedUnmutedInBucket += bucket.byStreamerUnmuted?.[k] ?? 0;
     }
+    retainedRemovedStreamSum = round2(retainedRemovedStreamSum + removedSecInBucket);
+    retainedRemovedUnmutedSum = round2(retainedRemovedUnmutedSum + removedUnmutedInBucket);
+
     const hasSliceRef =
       bucket.slices &&
       Object.keys(bucket.slices).some((sk) => {
@@ -1282,6 +1458,8 @@ export function removeStreamerFromWatchStats(
 
     if (removedSecInBucket <= 0 && removedUnmutedInBucket <= 0 && !hasSliceRef) {
       nextDaily[dateKey] = bucket;
+      retainedTotalWallAfter = round2(retainedTotalWallAfter + bucket.wallClockSeconds);
+      retainedTotalUnmutedAfter = round2(retainedTotalUnmutedAfter + bucket.unmutedSeconds);
       continue;
     }
 
@@ -1312,6 +1490,8 @@ export function removeStreamerFromWatchStats(
 
       if (rebuilt.streamSeconds > 0 || rebuilt.wallClockSeconds > 0) {
         nextDaily[dateKey] = rebuilt;
+        retainedTotalWallAfter = round2(retainedTotalWallAfter + rebuilt.wallClockSeconds);
+        retainedTotalUnmutedAfter = round2(retainedTotalUnmutedAfter + rebuilt.unmutedSeconds);
       }
       continue;
     }
@@ -1360,19 +1540,35 @@ export function removeStreamerFromWatchStats(
       byStreamerUnmuted: nextByStreamerUnmuted,
       byPlatform: nextByPlatform,
     };
+    retainedTotalWallAfter = round2(retainedTotalWallAfter + nextWallClock);
+    retainedTotalUnmutedAfter = round2(retainedTotalUnmutedAfter + nextUnmuted);
   }
 
+  // Same-basis split between retained (<=366d) and archived (>366d) periods so co-watch overlap
+  // in retained buckets is NEVER mistaken for archived audible seconds!
   const targetAllTimeSec =
     removedRecords.length > 0
       ? round2(removedRecords.reduce((acc, r) => acc + r.totalSeconds, 0))
-      : deltaStreamSum;
-  const archivedExcessSec = Math.max(0, round2(targetAllTimeSec - deltaStreamSum));
+      : retainedRemovedStreamSum;
+  const archivedExcessSec = Math.max(0, round2(targetAllTimeSec - retainedRemovedStreamSum));
+
   const removedAllTimeUnmuted =
     removedRecords.length > 0
       ? round2(removedRecords.reduce((acc, r) => acc + r.unmutedSeconds, 0))
-      : 0;
-  const targetArchivedUnmuted =
-    removedRecords.length > 0 ? Math.max(0, round2(removedAllTimeUnmuted - deltaUnmutedSum)) : 0;
+      : retainedRemovedUnmutedSum;
+  let archivedRemovedOverlapUnmuted = 0;
+  for (const gKey of removedGroupKeys) {
+    archivedRemovedOverlapUnmuted += store.totals.archivedGroupOverlapUnmuted?.[gKey] ?? 0;
+  }
+  const archivedRemovedUnmuted = Math.max(
+    0,
+    round2(removedAllTimeUnmuted - retainedRemovedUnmutedSum - archivedRemovedOverlapUnmuted)
+  );
+  const archivedGlobalUnmutedBefore = Math.max(
+    0,
+    round2(store.totals.unmutedSeconds - retainedTotalUnmutedBefore)
+  );
+  const targetArchivedUnmuted = Math.min(archivedGlobalUnmutedBefore, archivedRemovedUnmuted);
 
   const sumRemainingStreamers = round2(
     remainingStreamersList.reduce((acc, s) => acc + s.totalSeconds, 0)
@@ -1386,14 +1582,14 @@ export function removeStreamerFromWatchStats(
     round2(store.totals.streamSeconds - deltaStreamSum - archivedExcessSec)
   );
   const nextTotalWallClock = Math.max(
-    0,
+    retainedTotalWallAfter,
     Math.min(
       nextTotalStreamSeconds,
       round2(store.totals.wallClockSeconds - deltaWallSum)
     )
   );
   const nextTotalUnmuted = Math.max(
-    0,
+    retainedTotalUnmutedAfter,
     Math.min(
       nextTotalWallClock,
       sumRemainingUnmuted,
@@ -1414,6 +1610,24 @@ export function removeStreamerFromWatchStats(
     delete nextArchivedStreamerDays[k];
   }
 
+  const remainingHostGroups = new Set<string>();
+  for (const rec of remainingStreamersList) {
+    if (rec.platform === 'xiaohongshu') {
+      const cleanHost = sanitizeXiaohongshuHostId(rec.hostId);
+      if (cleanHost) remainingHostGroups.add(`xiaohongshu:host:${cleanHost}`);
+    }
+  }
+  const nextArchivedGroupOverlapSec = { ...(store.totals.archivedGroupOverlapSeconds ?? {}) };
+  const nextArchivedGroupOverlapUnm = { ...(store.totals.archivedGroupOverlapUnmuted ?? {}) };
+  const nextArchivedGroupDays = { ...(store.totals.archivedGroupActiveDays ?? {}) };
+  for (const gKey of removedGroupKeys) {
+    if (!remainingHostGroups.has(gKey)) {
+      delete nextArchivedGroupOverlapSec[gKey];
+      delete nextArchivedGroupOverlapUnm[gKey];
+      delete nextArchivedGroupDays[gKey];
+    }
+  }
+
   return {
     version: WATCH_STATS_SCHEMA_VERSION,
     updatedAt: nowMs,
@@ -1427,6 +1641,9 @@ export function removeStreamerFromWatchStats(
       archivedTailDate: store.totals.archivedTailDate,
       archivedTailStreakDays: store.totals.archivedTailStreakDays ?? 0,
       archivedStreamerActiveDays: nextArchivedStreamerDays,
+      archivedGroupOverlapSeconds: nextArchivedGroupOverlapSec,
+      archivedGroupOverlapUnmuted: nextArchivedGroupOverlapUnm,
+      archivedGroupActiveDays: nextArchivedGroupDays,
     },
     streamers: nextStreamers,
     daily: nextDaily,
@@ -2130,27 +2347,37 @@ export function buildWatchStatsReport(
       }
     }
 
+    const archivedOverlapSec = store.totals.archivedGroupOverlapSeconds?.[gKey] ?? 0;
+    const archivedOverlapUnm = store.totals.archivedGroupOverlapUnmuted?.[gKey] ?? 0;
     const dedupPeriodSec = Math.max(
       0,
-      rawPeriodSum - (periodOverlap.overlapSecByGroup.get(gKey) ?? 0)
+      rawPeriodSum -
+        (periodOverlap.overlapSecByGroup.get(gKey) ?? 0) -
+        (period === 'all' ? archivedOverlapSec : 0)
     );
     if (dedupPeriodSec <= 0) continue;
     const dedupPeriodUnmuted = Math.max(
       0,
       Math.min(
         dedupPeriodSec,
-        rawPeriodUnmutedSum - (periodOverlap.overlapUnmutedByGroup.get(gKey) ?? 0)
+        rawPeriodUnmutedSum -
+          (periodOverlap.overlapUnmutedByGroup.get(gKey) ?? 0) -
+          (period === 'all' ? archivedOverlapUnm : 0)
       )
     );
     const dedupAllTimeSec = Math.max(
       dedupPeriodSec,
-      rawAllTimeSum - (allTimeOverlap.overlapSecByGroup.get(gKey) ?? 0)
+      rawAllTimeSum -
+        (allTimeOverlap.overlapSecByGroup.get(gKey) ?? 0) -
+        archivedOverlapSec
     );
     const dedupAllTimeUnmuted = Math.max(
       0,
       Math.min(
         dedupAllTimeSec,
-        rawAllTimeUnmutedSum - (allTimeOverlap.overlapUnmutedByGroup.get(gKey) ?? 0)
+        rawAllTimeUnmutedSum -
+          (allTimeOverlap.overlapUnmutedByGroup.get(gKey) ?? 0) -
+          archivedOverlapUnm
       )
     );
 
@@ -2197,16 +2424,21 @@ export function buildWatchStatsReport(
           distinctDates.add(b.date);
         }
       }
-      let archivedDaysMax = 0;
-      if (period === 'all' && store.totals.archivedStreamerActiveDays) {
-        for (const k of members) {
-          archivedDaysMax = Math.max(
-            archivedDaysMax,
-            store.totals.archivedStreamerActiveDays[k] ?? 0
-          );
+      let archivedDaysCount = 0;
+      if (period === 'all') {
+        const archivedGroupDays = store.totals.archivedGroupActiveDays?.[gKey];
+        if (typeof archivedGroupDays === 'number' && archivedGroupDays > 0) {
+          archivedDaysCount = archivedGroupDays;
+        } else if (store.totals.archivedStreamerActiveDays) {
+          for (const k of members) {
+            archivedDaysCount = Math.max(
+              archivedDaysCount,
+              store.totals.archivedStreamerActiveDays[k] ?? 0
+            );
+          }
         }
       }
-      activeDaysCount = Math.max(1, distinctDates.size + archivedDaysMax);
+      activeDaysCount = Math.max(1, distinctDates.size + archivedDaysCount);
     }
 
     const liveInfo = ch ? liveStatuses[ch.id] : undefined;
@@ -2225,6 +2457,7 @@ export function buildWatchStatsReport(
 
     rawLeaderboard.push({
       key: gKey,
+      memberKeys: [...members],
       platform,
       roomId,
       ...(hostId ? { hostId } : {}),
@@ -2382,7 +2615,11 @@ export function buildStreamerSecondsLookup(store: WatchStatsStore): Record<strin
       multiGroups
     );
     for (const [gKey, sumSec] of rawHostSum.entries()) {
-      const dedup = Math.max(0, Math.round(sumSec - (overlapSecByGroup.get(gKey) ?? 0)));
+      const archivedOverlap = store.totals.archivedGroupOverlapSeconds?.[gKey] ?? 0;
+      const dedup = Math.max(
+        0,
+        Math.round(sumSec - (overlapSecByGroup.get(gKey) ?? 0) - archivedOverlap)
+      );
       if (dedup > 0) {
         map[gKey] = dedup;
       }

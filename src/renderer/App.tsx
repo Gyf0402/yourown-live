@@ -24,8 +24,10 @@ import type {
   ChannelSortMode,
   DanmakuArea,
   DanmakuMode,
+  DirectStreamResult,
   LayoutMode,
   LiveRoomStatus,
+  LiveStatusState,
   PaneSlot,
   PaneViewMode,
   PersistedState,
@@ -150,7 +152,9 @@ export function App() {
   // Preserve exact array reference unless a channel's id/platform/name actually changed,
   // so 60s status/group refreshes, pin toggles, or drags never pierce React.memo(LivePane)!
   const channelOptions = useMemo<ReadonlyArray<ChannelQuickOption>>(() => {
-    const sig = channels.map((c) => `${c.id}\t${c.platform}\t${c.name}`).join('\n');
+    const sig = channels
+      .map((c) => `${c.id}\t${c.platform}\t${c.name}\t${c.roomId}\t${c.hostId || ''}`)
+      .join('\n');
     if (sig === prevChannelOptionsRef.current.sig) {
       return prevChannelOptionsRef.current.list;
     }
@@ -158,6 +162,8 @@ export function App() {
       id: c.id,
       platform: c.platform,
       name: c.name,
+      roomId: c.roomId,
+      ...(c.hostId ? { hostId: c.hostId } : {}),
     }));
     prevChannelOptionsRef.current = { sig, list };
     return list;
@@ -380,7 +386,12 @@ export function App() {
     const requestedRoomById = new Map<string, string>(list.map((c) => [c.id, c.roomId]));
     try {
       const res = await window.livehub.checkLiveStatuses(
-        list.map((c) => ({ id: c.id, platform: c.platform, roomId: c.roomId }))
+        list.map((c) => ({
+          id: c.id,
+          platform: c.platform,
+          roomId: c.roomId,
+          ...(c.platform === 'xiaohongshu' ? { roomUrl: c.url } : {}),
+        }))
       );
       if (res && typeof res === 'object') {
         const currentById = new Map(channelsRef.current.map((c) => [c.id, c]));
@@ -683,24 +694,57 @@ export function App() {
         }
 
         if (roomChanged || urlChanged || typeof bindSlotIndex === 'number') {
+          const paneMatchesOldChannelRoom = (p: PaneSlot): boolean => {
+            if (!p.url) return false;
+            if (p.url === existing.url) return true;
+            if (!isLivePlatform(existing.platform)) return false;
+            const parsedPane = parseLiveInput(p.url, p.platform ?? undefined);
+            return (
+              parsedPane.ok &&
+              parsedPane.platform === existing.platform &&
+              parsedPane.roomId.trim().toLowerCase() === existing.roomId.trim().toLowerCase()
+            );
+          };
+
           setSettings((prev) => {
             let changed = false;
             const nextPanes = prev.panes.map((p) => {
               if (typeof bindSlotIndex === 'number' && p.slotIndex === bindSlotIndex) {
-                if (p.channelId !== merged.id || (!existing.remarkLocked && p.title !== merged.name)) {
+                const nextTitle = existing.remarkLocked ? merged.name : merged.name;
+                if (
+                  p.channelId !== merged.id ||
+                  p.platform !== merged.platform ||
+                  p.url !== merged.url ||
+                  p.title !== nextTitle
+                ) {
                   changed = true;
-                  return { ...p, channelId: merged.id, title: merged.name };
+                  return {
+                    ...p,
+                    channelId: merged.id,
+                    platform: merged.platform,
+                    url: merged.url,
+                    title: nextTitle,
+                  };
                 }
                 return p;
               }
-              if (p.channelId === existing.id && p.url === existing.url && (roomChanged || urlChanged)) {
+              if (
+                p.channelId === existing.id &&
+                paneMatchesOldChannelRoom(p) &&
+                (roomChanged || urlChanged)
+              ) {
                 changed = true;
                 return {
                   ...p,
+                  platform: merged.platform,
                   url: merged.url,
                   title: merged.name,
-                  preferredQualityId: undefined,
-                  preferredLineId: undefined,
+                  ...(roomChanged
+                    ? {
+                        preferredQualityId: undefined,
+                        preferredLineId: undefined,
+                      }
+                    : {}),
                 };
               }
               return p;
@@ -721,7 +765,13 @@ export function App() {
           ...prev,
           panes: prev.panes.map((p) =>
             p.slotIndex === bindSlotIndex
-              ? { ...p, channelId: channel.id, title: channel.name }
+              ? {
+                  ...p,
+                  channelId: channel.id,
+                  platform: channel.platform,
+                  url: channel.url,
+                  title: channel.name,
+                }
               : p
           ),
         }));
@@ -825,32 +875,44 @@ export function App() {
       category?: string,
       title?: string,
       anchorName?: string,
-      hostId?: string
+      hostId?: string,
+      detectedStatus?: DirectStreamResult['status']
     ) => {
-      if (!channelId || (!category && !hostId && !anchorName)) return;
+      if (!channelId || (!category && !hostId && !anchorName && !detectedStatus)) return;
       const currentTarget = channelsRef.current.find((c) => c.id === channelId);
       if (!currentTarget || currentTarget.roomId !== roomId) return;
 
+      const resolvedStatus: LiveStatusState | undefined =
+        detectedStatus === 'live'
+          ? 'live'
+          : detectedStatus === 'offline'
+            ? 'offline'
+            : undefined;
+
       setLiveStatuses((prev) => {
         const existing = prev[channelId];
+        const nextStatus = resolvedStatus ?? existing?.status;
+        if (!nextStatus) return prev;
         if (
           existing &&
+          existing.status === nextStatus &&
           (!category || existing.category === category) &&
           (!hostId || existing.hostId === hostId) &&
-          (!anchorName || existing.anchorName === anchorName)
+          (!anchorName || existing.anchorName === anchorName) &&
+          (!title || existing.title === title)
         ) {
           return prev;
         }
         return {
           ...prev,
           [channelId]: {
-            status: existing?.status ?? 'live',
+            status: nextStatus,
             roomId,
             hostId: hostId || existing?.hostId,
             title: title || existing?.title,
             anchorName: anchorName || existing?.anchorName,
             category: category || existing?.category,
-            checkedAt: existing?.checkedAt ?? Date.now(),
+            checkedAt: Date.now(),
           },
         };
       });

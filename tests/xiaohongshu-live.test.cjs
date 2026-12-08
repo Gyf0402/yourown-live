@@ -3,9 +3,12 @@ const { test } = require('node:test');
 const {
   detectPlatformFromUrl,
   findMatchingLiveChannel,
+  isAuthenticatedXiaohongshuWebSession,
+  isUniformBlankVideoFrame,
   mergeImportedChannels,
   parseBackupChannels,
   parseLiveInput,
+  sanitizeXiaohongshuLiveRoomUrl,
   supportsDirectDanmaku,
 } = require('../dist-electron/shared/platforms.js');
 const {
@@ -95,10 +98,40 @@ test('Xiaohongshu input routing preserves xsec_token on rooms, separates plaza a
   assert.equal(parseLiveInput('小红书 6ad62b400000000005007c00').ok, false);
   assert.equal(parseLiveInput('12345', 'xiaohongshu').ok, false);
 
-  // Strict hostname boundary in detectPlatformFromUrl (never matches query-param substrings)
+  // Strict hostname boundary in detectPlatformFromUrl AND bare-domain / share-text parseLiveInput (P2-3)
   assert.equal(detectPlatformFromUrl('https://www.xiaohongshu.com/explore'), 'xiaohongshu');
   assert.equal(detectPlatformFromUrl('https://example.com/article?from=xiaohongshu.com'), null);
   assert.equal(detectPlatformFromUrl('https://evilxiaohongshu.com/livestream/570576144839352149'), null);
+  for (const spoof of [
+    'myxiaohongshu.com/livestream/570576144839352149',
+    '分享链接 myxiaohongshu.com/livestream/570576144839352149',
+    'myhuya.com/660000',
+    'fakedouyu.com/288016',
+    'fakelive.bilibili.com/6',
+    'mydouyin.com/live/123456',
+  ]) {
+    const spoofParsed = parseLiveInput(spoof);
+    if (spoofParsed.ok) {
+      assert.equal(spoofParsed.platform, 'web', `Spoof domain must not match live platform: ${spoof}`);
+    }
+  }
+
+  // `/livestream/user/{roomId}` valid alias is NOT rejected by `/user/` heuristics (P2-2)
+  const userAliasRoomUrl =
+    'https://www.xiaohongshu.com/livestream/user/570576144839352149?xsec_token=TokUserAlias';
+  const trackedUserAlias = resolveTrackedLiveTarget(userAliasRoomUrl, userAliasRoomUrl, 'xiaohongshu');
+  assert.ok(trackedUserAlias);
+  assert.equal(trackedUserAlias.platform, 'xiaohongshu');
+  assert.equal(trackedUserAlias.roomId, '570576144839352149');
+  assert.equal(
+    sanitizeXiaohongshuLiveRoomUrl(userAliasRoomUrl, '570576144839352149'),
+    userAliasRoomUrl
+  );
+  assert.equal(
+    sanitizeXiaohongshuLiveRoomUrl('https://evil.com/livestream/570576144839352149', '570576144839352149'),
+    'https://www.xiaohongshu.com/livestream/570576144839352149'
+  );
+
   assert.equal(supportsDirectDanmaku('xiaohongshu'), false);
   assert.equal(supportsDirectDanmaku('bilibili'), true);
 });
@@ -106,13 +139,16 @@ test('Xiaohongshu input routing preserves xsec_token on rooms, separates plaza a
 test('Xiaohongshu SSR parser, H.264 stream extractor, line selection, and terminal ended-room cache work cleanly', async (t) => {
   cleanupStreamExtractor();
 
-  // String-aware __INITIAL_STATE__ parser preserves "undefined" and braces inside string literals
-  const trickyHtml = `<script>window.__INITIAL_STATE__={"liveStream":{"liveStatus":"success","emptyField":undefined,"nanVal":NaN,"roomData":{"hostInfo":{"nickName":"淞淞 {undefined}"},"roomInfo":{"roomTitle":"才艺 \\"undefined\\" 测试","pullConfig":undefined}}}}</script>`;
+  // String-aware __INITIAL_STATE__ parser handles undefined, NaN, Infinity, -Infinity, +Infinity without breaking JSON (P2-11)
+  const trickyHtml = `<script>window.__INITIAL_STATE__={"liveStream":{"liveStatus":"success","emptyField":undefined,"nanVal":NaN,"negInf":-Infinity,"posInf":+Infinity,"infVal":Infinity,"roomData":{"hostInfo":{"nickName":"淞淞 {undefined -Infinity}"},"roomInfo":{"roomTitle":"才艺 \\"undefined\\" 测试","pullConfig":undefined}}}}</script>`;
   const parsedState = parseXiaohongshuInitialState(trickyHtml);
   assert.ok(parsedState);
   assert.equal(parsedState.liveStream.emptyField, null);
   assert.equal(parsedState.liveStream.nanVal, null);
-  assert.equal(parsedState.liveStream.roomData.hostInfo.nickName, '淞淞 {undefined}');
+  assert.equal(parsedState.liveStream.negInf, null);
+  assert.equal(parsedState.liveStream.posInf, null);
+  assert.equal(parsedState.liveStream.infVal, null);
+  assert.equal(parsedState.liveStream.roomData.hostInfo.nickName, '淞淞 {undefined -Infinity}');
   assert.equal(parsedState.liveStream.roomData.roomInfo.roomTitle, '才艺 "undefined" 测试');
 
   const liveRoomId = '570576144839352149';
@@ -153,11 +189,15 @@ test('Xiaohongshu SSR parser, H.264 stream extractor, line selection, and termin
         liveStream: {
           liveStatus: 'success',
           roomData: {
-            hostInfo: { nickName: '淞淞' },
+            hostInfo: {
+              nickName: '淞淞',
+              avatar: 'http://sns-avatar-qc.xhscdn.com/avatar/1040g2jo31du8e4m?imageView2/2/w/80/format/jpg',
+            },
             roomInfo: {
               status: 2,
               roomId: liveRoomId,
               roomTitle: '才艺（钻圈）',
+              roomCover: 'http://sns-na-i1.xhscdn.com/alpha_image/1040g050328e?imageView2/2/w/640/format/webp',
               pullConfig,
               deeplink: `xhsdiscover://live_audience?room_id=${liveRoomId}&host_nickname=%E6%B7%9E%E6%B7%9E&host_id=${hostId}`,
             },
@@ -202,7 +242,15 @@ test('Xiaohongshu SSR parser, H.264 stream extractor, line selection, and termin
   assert.equal(liveRes.hostId, hostId);
   assert.equal(liveRes.anchorName, '淞淞');
   assert.equal(liveRes.title, '才艺（钻圈）');
-  assert.equal(liveRes.referer, '');
+  assert.equal(
+    liveRes.avatarUrl,
+    'https://sns-avatar-qc.xhscdn.com/avatar/1040g2jo31du8e4m?imageView2/2/w/80/format/jpg'
+  );
+  assert.equal(
+    liveRes.coverUrl,
+    'https://sns-na-i1.xhscdn.com/alpha_image/1040g050328e?imageView2/2/w/640/format/webp'
+  );
+  assert.equal(liveRes.referer, 'https://www.xiaohongshu.com/');
   assert.equal(liveRes.flvUrl, `https://live-source-play-hw.xhscdn.com/live/${liveRoomId}.flv`);
   assert.equal(liveRes.hlsUrl, `https://live-source-play.xhscdn.com/live/${liveRoomId}.m3u8`);
   // Phase 1 filters _hcv5401.flv HEVC variant cleanly
@@ -453,4 +501,313 @@ test('Xiaohongshu same-streamer hostId bookmark upsert, mid-session hostId backf
   assert.equal(afterDelete.totals.streamSeconds, 10);
   assert.equal(afterDelete.totals.wallClockSeconds, 10);
   assert.equal(afterDelete.totals.unmutedSeconds, 0);
+});
+
+test('Xiaohongshu guest 0300 web_session filtering and voice-room blank dummy video frame classifier', () => {
+  // Guest sessions minted by `/api/sns/web/v1/login/activate` start with `0300` and must NOT mark loggedIn=true
+  assert.equal(isAuthenticatedXiaohongshuWebSession(''), false);
+  assert.equal(isAuthenticatedXiaohongshuWebSession(undefined), false);
+  assert.equal(isAuthenticatedXiaohongshuWebSession('030037ac2b478da9e84db555602c4a4fb6fefd'), false);
+  assert.equal(isAuthenticatedXiaohongshuWebSession('040069b22b478da9e84db555602c4a4fb6fefd'), true);
+
+  const W = 24;
+  const H = 24;
+  const makeSolidFrame = (r, g, b, a = 255) => {
+    const buf = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < buf.length; i += 4) {
+      buf[i] = r;
+      buf[i + 1] = g;
+      buf[i + 2] = b;
+      buf[i + 3] = a;
+    }
+    return buf;
+  };
+
+  // 1) Unpainted transparent canvas -> false
+  assert.equal(isUniformBlankVideoFrame(makeSolidFrame(0, 0, 0, 0), W, H), false);
+
+  // 2) Xiaohongshu 9-mic voice room smooth dark diagonal gradient (`#27292f` -> `#31323a`, spread ~11, std ~2.75) -> true
+  const voiceGradient = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const t = (x + y) / (W + H - 2);
+      const idx = (y * W + x) * 4;
+      voiceGradient[idx] = Math.round(39 + t * 10);
+      voiceGradient[idx + 1] = Math.round(41 + t * 9);
+      voiceGradient[idx + 2] = Math.round(47 + t * 11);
+      voiceGradient[idx + 3] = 255;
+    }
+  }
+  assert.equal(isUniformBlankVideoFrame(voiceGradient, W, H), true);
+
+  // 2b) Dark screen with even a faint local UI/caption edge (adjacent jump > 9) -> false
+  const darkWithCaption = new Uint8ClampedArray(voiceGradient);
+  const capIdx = (12 * W + 12) * 4;
+  darkWithCaption[capIdx] = 62;
+  darkWithCaption[capIdx + 1] = 64;
+  darkWithCaption[capIdx + 2] = 70;
+  assert.equal(isUniformBlankVideoFrame(darkWithCaption, W, H), false);
+
+  // 3) Pure black `#000000` opaque dummy stream -> true
+  assert.equal(isUniformBlankVideoFrame(makeSolidFrame(0, 0, 0, 255), W, H), true);
+
+  // 4) Bright white uniform frame -> false (not a dark blank canvas)
+  assert.equal(isUniformBlankVideoFrame(makeSolidFrame(245, 245, 245, 255), W, H), false);
+
+  // 5) Dim real camera stream with natural lighting gradient / subject silhouette -> false
+  const dimCamera = makeSolidFrame(28, 30, 34, 255);
+  for (let y = 6; y < 18; y++) {
+    for (let x = 8; x < 16; x++) {
+      const idx = (y * W + x) * 4;
+      dimCamera[idx] = 68;
+      dimCamera[idx + 1] = 56;
+      dimCamera[idx + 2] = 52;
+    }
+  }
+  assert.equal(isUniformBlankVideoFrame(dimCamera, W, H), false);
+});
+
+test('Xiaohongshu review hardening: empty tier non-shadowing, HEVC m3u8/deeplink filter, signed roomUrl pass-through, ended-cache TTL & live invalidation', async (t) => {
+  cleanupStreamExtractor();
+
+  const roomId = '570588888888888888';
+  const signedUrl = `https://www.xiaohongshu.com/livestream/aliasX/${roomId}?xsec_token=SignedTok999`;
+  let requestedUrls = [];
+  let roomIsLive = false;
+  let mockNow = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => mockNow);
+
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const str = String(url);
+    requestedUrls.push(str);
+    if (str.includes('xiaohongshu.com/livestream/')) {
+      if (!roomIsLive) {
+        const endedState = {
+          liveStream: {
+            liveStatus: 'end',
+            roomData: {
+              hostInfo: { nickName: '语音主播' },
+              roomInfo: { status: 3, roomId, roomTitle: '已下播' },
+            },
+          },
+        };
+        return new Response(`<script>window.__INITIAL_STATE__=${JSON.stringify(endedState)}</script>`, { status: 200 });
+      }
+      // ORIGIN tier only has an unplayable .mp4 + HEVC _hcv5401.m3u8; SD tier has a valid H.264 .flv (P2-5 & P2-6)
+      const pullConfig = JSON.stringify({
+        h264: [
+          {
+            master_url: `http://live-source-play.xhscdn.com/live/${roomId}.mp4`,
+            quality_type: 'ORIGIN',
+            quality_type_name: '真原画',
+          },
+          {
+            master_url: `http://live-source-play.xhscdn.com/live/${roomId}_hcv5401.m3u8`,
+            quality_type: 'ORIGIN',
+            quality_type_name: '真原画',
+          },
+          {
+            master_url: `http://live-source-play-tx.xhscdn.com/live/${roomId}.flv`,
+            quality_type: 'SD',
+            quality_type_name: '高清',
+          },
+        ],
+      });
+      const liveState = {
+        liveStream: {
+          liveStatus: 'success',
+          roomData: {
+            hostInfo: { nickName: '语音主播' },
+            roomInfo: {
+              status: 2,
+              roomId,
+              roomTitle: '深夜电台',
+              pullConfig,
+              deeplink: `xhsdiscover://live_audience?room_id=${roomId}&flvUrl=${encodeURIComponent(
+                `http://live.xhscdn.com/live/${roomId}_hcv5401.flv`
+              )}`,
+            },
+          },
+        },
+      };
+      return new Response(`<script>window.__INITIAL_STATE__=${JSON.stringify(liveState)}</script>`, { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  });
+
+  // 1) Initial ended room caches terminal offline state; even after 20s (>6s short cache), status poll uses ended-room cache (0 extra HTTP fetches!)
+  const st1 = await checkLiveStatuses([{ id: 'c1', platform: 'xiaohongshu', roomId, roomUrl: signedUrl }]);
+  assert.equal(st1.c1.status, 'offline');
+  assert.equal(requestedUrls.length, 1);
+  assert.equal(requestedUrls[0], signedUrl);
+
+  mockNow += 20_000;
+  const st2 = await checkLiveStatuses([{ id: 'c1', platform: 'xiaohongshu', roomId, roomUrl: signedUrl }]);
+  assert.equal(st2.c1.status, 'offline');
+  assert.equal(requestedUrls.length, 1);
+
+  // 2) Direct stream check when room becomes live bypasses allowEndedFastPath, drops empty ORIGIN/.mp4/_hcv5401.m3u8 tier, selects playable SD FLV, AND invalidates ended-room cache!
+  roomIsLive = true;
+  const streamRes = await resolveDirectStream(
+    { platform: 'xiaohongshu', roomId, roomUrl: signedUrl, autoHighestQuality: true },
+    {}
+  );
+  assert.equal(streamRes.ok, true);
+  assert.deepEqual(streamRes.qualities.map((q) => q.id), ['SD']);
+  assert.equal(streamRes.flvUrl, `https://live-source-play-tx.xhscdn.com/live/${roomId}.flv`);
+  assert.equal(streamRes.hlsUrl, undefined);
+
+  // Subsequent status poll after >6s sees 'live' instead of stale ended-room 'offline' (P2-7)
+  mockNow += 20_000;
+  const st3 = await checkLiveStatuses([{ id: 'c1', platform: 'xiaohongshu', roomId, roomUrl: signedUrl }]);
+  assert.equal(st3.c1.status, 'live');
+
+  cleanupStreamExtractor();
+});
+
+test('Xiaohongshu WatchStats review hardening: 3-way audible co-watch deletion, bookmark-bridged deletion, >366d archived overlap/days, and strict backup hostId/roomId validation', () => {
+  const hostId = '694a608b0000000037032cf1';
+  const roomA = '570501740524334550';
+  const roomB = '570575737974044724';
+  const roomWebOnly = '570599999999999999';
+
+  // A) 3-way ALL-AUDIBLE co-watch (P1-3): roomA (audible) + roomB (audible) + bilibili:6 (audible) for 10s
+  const dayNow = new Date(2026, 11, 8, 21, 0, 0, 0).getTime();
+  const audibleStore = createEmptyWatchStatsStore(dayNow);
+  recordWatchElapsed(
+    audibleStore,
+    [
+      { slotIndex: 0, platform: 'xiaohongshu', roomId: roomA, hostId, displayName: '主播E', unmuted: true },
+      { slotIndex: 1, platform: 'xiaohongshu', roomId: roomB, hostId, displayName: '主播E', unmuted: true },
+      { slotIndex: 2, platform: 'bilibili', roomId: '6', displayName: 'B站赛事', unmuted: true },
+    ],
+    10,
+    dayNow
+  );
+  assert.equal(audibleStore.totals.streamSeconds, 30);
+  assert.equal(audibleStore.totals.wallClockSeconds, 10);
+  assert.equal(audibleStore.totals.unmutedSeconds, 10);
+
+  const afterAudibleDel = removeStreamerFromWatchStats(
+    audibleStore,
+    `xiaohongshu:host:${hostId}`,
+    dayNow
+  );
+  assert.deepEqual(Object.keys(afterAudibleDel.streamers), ['bilibili:6']);
+  assert.equal(afterAudibleDel.totals.streamSeconds, 10);
+  assert.equal(afterAudibleDel.totals.wallClockSeconds, 10);
+  // Global audible duration MUST remain 10s for Bilibili (never wiped to 0s!)
+  assert.equal(afterAudibleDel.totals.unmutedSeconds, 10);
+
+  // B) Bookmark-bridged hostId deletion when raw record was captured in Webview without rec.hostId (P1-4)
+  const webStore = createEmptyWatchStatsStore(dayNow);
+  recordWatchElapsed(
+    webStore,
+    [{ slotIndex: 0, platform: 'xiaohongshu', roomId: roomWebOnly, displayName: '网页记录主播', unmuted: true }],
+    15,
+    dayNow
+  );
+  assert.equal(webStore.streamers[`xiaohongshu:${roomWebOnly}`].hostId, undefined);
+  const bookmarks = [
+    {
+      id: 'ch-bridged',
+      platform: 'xiaohongshu',
+      roomId: roomWebOnly,
+      hostId,
+      name: '网页记录主播',
+      group: '综合',
+      url: `https://www.xiaohongshu.com/livestream/${roomWebOnly}`,
+      createdAt: 1,
+    },
+  ];
+  const bridgedReport = buildWatchStatsReport(webStore, {
+    period: 'all',
+    channels: bookmarks,
+    nowMs: dayNow,
+  });
+  assert.equal(bridgedReport.leaderboard.length, 1);
+  assert.equal(bridgedReport.leaderboard[0].key, `xiaohongshu:host:${hostId}`);
+  assert.deepEqual(bridgedReport.leaderboard[0].memberKeys, [`xiaohongshu:${roomWebOnly}`]);
+
+  const afterBridgedDel = removeStreamerFromWatchStats(
+    webStore,
+    bridgedReport.leaderboard[0].key,
+    dayNow,
+    bridgedReport.leaderboard[0].memberKeys
+  );
+  assert.deepEqual(Object.keys(afterBridgedDel.streamers), []);
+  assert.equal(afterBridgedDel.totals.streamSeconds, 0);
+
+  // C) >366d retention archiving preserves exact hostId overlap (10s, NOT 20s) AND date-union active days (2 days, NOT 1 day) (P2-10)
+  const day1 = new Date(2025, 0, 10, 20, 0, 0, 0).getTime();
+  const day2 = new Date(2025, 0, 11, 20, 0, 0, 0).getTime();
+  const futureDay = new Date(2026, 5, 1, 20, 0, 0, 0).getTime(); // >500 days later -> archives Jan 2025!
+  const archiveStore = createEmptyWatchStatsStore(day1);
+  // Day 1: roomA + roomB co-watched simultaneously for 10s (dedup = 10s, raw sum = 20s)
+  recordWatchElapsed(
+    archiveStore,
+    [
+      { slotIndex: 0, platform: 'xiaohongshu', roomId: roomA, hostId, displayName: '主播E', unmuted: true },
+      { slotIndex: 1, platform: 'xiaohongshu', roomId: roomB, hostId, displayName: '主播E', unmuted: true },
+    ],
+    10,
+    day1
+  );
+  // Day 2: only roomB watched for 5s (distinct second day!)
+  const roomC = '570511111111111111';
+  recordWatchElapsed(
+    archiveStore,
+    [{ slotIndex: 0, platform: 'xiaohongshu', roomId: roomC, hostId, displayName: '主播E', unmuted: true }],
+    5,
+    day2
+  );
+  // Roll over >366d later with another streamer so Jan 2025 buckets are archived & pruned
+  recordWatchElapsed(
+    archiveStore,
+    [{ slotIndex: 0, platform: 'bilibili', roomId: '6', displayName: 'B站赛事', unmuted: true }],
+    8,
+    futureDay
+  );
+  assert.equal(Object.keys(archiveStore.daily).length, 1); // Jan 2025 pruned!
+
+  const postArchiveReport = buildWatchStatsReport(archiveStore, {
+    period: 'all',
+    channels: [],
+    nowMs: futureDay,
+  });
+  const archivedXhsRow = postArchiveReport.leaderboard.find((r) => r.platform === 'xiaohongshu');
+  assert.ok(archivedXhsRow);
+  // Deduplicated duration remains 10s (day 1) + 5s (day 2) = 15s (NOT 25s!)
+  assert.equal(archivedXhsRow.allTimeSeconds, 15);
+  assert.equal(archivedXhsRow.allTimeUnmutedSeconds, 15);
+  // Distinct active days across roomA/B (day 1) and roomC (day 2) remains 2 (NOT collapsed to 1!)
+  assert.equal(archivedXhsRow.activeDaysInPeriod, 2);
+  assert.equal(buildStreamerSecondsLookup(archiveStore)[`xiaohongshu:host:${hostId}`], 15);
+
+  // D) Strict backup validation rejects invalid hostId or non-digit Xiaohongshu roomId, while allowing omitted hostId (P2-12)
+  const legacyNoHostBackup = JSON.parse(JSON.stringify(webStore));
+  assert.equal(validateWatchStatsBackup(legacyNoHostBackup, dayNow).ok, true);
+
+  const corruptHostBackup = JSON.parse(JSON.stringify(webStore));
+  corruptHostBackup.streamers[`xiaohongshu:${roomWebOnly}`].hostId = 'bad host!';
+  assert.equal(validateWatchStatsBackup(corruptHostBackup, dayNow).ok, false);
+
+  const corruptRoomBackup = createEmptyWatchStatsStore(dayNow);
+  corruptRoomBackup.totals.streamSeconds = 10;
+  corruptRoomBackup.totals.wallClockSeconds = 10;
+  corruptRoomBackup.streamers['xiaohongshu:notdigits'] = {
+    key: 'xiaohongshu:notdigits',
+    platform: 'xiaohongshu',
+    roomId: 'notdigits',
+    displayName: '非法房间',
+    url: 'https://www.xiaohongshu.com/livestream/notdigits',
+    totalSeconds: 10,
+    unmutedSeconds: 0,
+    soloSeconds: 0,
+    sessionCount: 1,
+    longestSessionSeconds: 10,
+    firstWatchedAt: dayNow,
+    lastWatchedAt: dayNow,
+  };
+  assert.equal(validateWatchStatsBackup(corruptRoomBackup, dayNow).ok, false);
 });

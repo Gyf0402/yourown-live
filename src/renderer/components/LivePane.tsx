@@ -354,9 +354,10 @@ interface LivePaneProps {
     category?: string,
     title?: string,
     anchorName?: string,
-    hostId?: string
+    hostId?: string,
+    detectedStatus?: DirectStreamResult['status']
   ) => void;
-  onBookmarkFromPane?: (channel: Channel, slotIndex: number) => void;
+  onBookmarkFromPane?: (channel: Channel, slotIndex?: number) => void;
   onSelectPane: (slotIndex: number) => void;
   onLoadUrlInPane: (
     slotIndex: number,
@@ -502,6 +503,18 @@ export const LivePane = memo(function LivePane({
   const directLineId = pane.preferredLineId;
   const supportsHevc = useMemo(() => supportsMseHevc(), []);
   const localDanmakuOn = pane.danmakuEnabled ?? danmakuEnabled;
+  const purifyConfigRef = useRef<WebviewPurifyConfig>({
+    mode: pane.mode,
+    autoHighestQuality,
+    hideGiftEffects,
+    danmakuEnabled: localDanmakuOn,
+  });
+  purifyConfigRef.current = {
+    mode: pane.mode,
+    autoHighestQuality,
+    hideGiftEffects,
+    danmakuEnabled: localDanmakuOn,
+  };
   const paneVolume = pane.volume ?? 1;
   const paneFitMode: VideoFitMode = pane.fitMode ?? 'contain';
   const webUaMode: WebUserAgentMode = pane.webUserAgentMode ?? 'desktop';
@@ -524,10 +537,15 @@ export const LivePane = memo(function LivePane({
       pane.mode === 'pure' &&
       parsedTarget &&
       parsedTarget.roomId !== 'home' &&
-      !pane.url.includes('/user/') &&
+      !(parsedTarget.platform !== 'xiaohongshu' && pane.url.includes('/user/')) &&
       typeof window !== 'undefined' &&
       typeof window.livehub?.resolveStream === 'function'
   );
+  const paneUrlRef = useRef(pane.url);
+  paneUrlRef.current = pane.url;
+  const directStreamRef = useRef(directStream);
+  directStreamRef.current = directStream;
+  const lastDirectTargetKeyRef = useRef<string | null>(null);
 
   const webCookiePlatform = useMemo(() => {
     if (!isWebPane) return null;
@@ -615,17 +633,37 @@ export const LivePane = memo(function LivePane({
     }
 
     const sameRoomAsPane = useDirectStream || trackedTarget.sameAsInitial;
-    const bookmarkedName =
+    const normTrackedRoom = trackedTarget.roomId.trim().toLowerCase();
+    const directStreamMatchesTarget = Boolean(
+      useDirectStream &&
+        directStream &&
+        directStream.platform === trackedTarget.platform &&
+        directStream.roomId.trim().toLowerCase() === normTrackedRoom
+    );
+    const boundChannelCandidate =
       sameRoomAsPane && pane.channelId
-        ? channelOptions.find((c) => c.id === pane.channelId)?.name
+        ? channelOptions.find((c) => c.id === pane.channelId)
         : undefined;
+    const matchedChannel =
+      boundChannelCandidate &&
+      boundChannelCandidate.platform === trackedTarget.platform &&
+      (boundChannelCandidate.roomId || '').trim().toLowerCase() === normTrackedRoom
+        ? boundChannelCandidate
+        : channelOptions.find(
+            (c) =>
+              c.platform === trackedTarget.platform &&
+              (c.roomId || '').trim().toLowerCase() === normTrackedRoom
+          );
+    const bookmarkedName = matchedChannel?.name;
     const titleSource = sameRoomAsPane
-      ? pane.title || ''
+      ? directStreamMatchesTarget
+        ? pane.title || ''
+        : matchedChannel?.name || ''
       : liveGuestTitleRef.current || '';
     const titleHead = titleSource.split(' · ')[0]?.trim();
     const displayName =
       bookmarkedName ||
-      (sameRoomAsPane ? directStream?.anchorName?.trim() : undefined) ||
+      (directStreamMatchesTarget ? directStream?.anchorName?.trim() : undefined) ||
       titleHead ||
       undefined;
 
@@ -633,11 +671,17 @@ export const LivePane = memo(function LivePane({
       slotIndex: pane.slotIndex,
       platform: trackedTarget.platform,
       roomId: trackedTarget.roomId,
-      hostId: sameRoomAsPane ? directStream?.hostId : undefined,
-      channelId: sameRoomAsPane ? pane.channelId : null,
+      hostId: directStreamMatchesTarget
+        ? directStream?.hostId || matchedChannel?.hostId
+        : matchedChannel?.hostId,
+      channelId: matchedChannel?.id ?? (sameRoomAsPane ? pane.channelId : null),
       displayName,
-      title: sameRoomAsPane ? directStream?.title : liveGuestTitleRef.current || undefined,
-      category: sameRoomAsPane ? directStream?.category : undefined,
+      title: directStreamMatchesTarget
+        ? directStream?.title
+        : !useDirectStream
+          ? liveGuestTitleRef.current || undefined
+          : undefined,
+      category: directStreamMatchesTarget ? directStream?.category : undefined,
       url: trackedTarget.url,
       unmuted: !effectiveMuted,
       solo: isSolo || !canMaximize,
@@ -708,8 +752,31 @@ export const LivePane = memo(function LivePane({
     return () => window.clearTimeout(timer);
   }, [mountReady, pane.slotIndex]);
 
-  // Reset transient state when URL changes
+  // Reset transient state when URL changes (preserving active direct playback when only query/alias changed for the same room!)
   useEffect(() => {
+    const nextDirectKey =
+      useDirectStream && parsedTarget
+        ? `${parsedTarget.platform}:${parsedTarget.roomId.trim().toLowerCase()}`
+        : null;
+    const isSameDirectTarget = Boolean(
+      nextDirectKey && lastDirectTargetKeyRef.current === nextDirectKey
+    );
+    lastDirectTargetKeyRef.current = nextDirectKey;
+
+    if (isSameDirectTarget) {
+      setWebCurrentUrl(pane.url || '');
+      setWebAddressInput(pane.url || '');
+      liveGuestUrlRef.current = pane.url || '';
+      // If stream extraction was still pending or had failed (e.g. stale token), re-extract with the updated URL;
+      // if already resolved (`ok: true`), keep playback running with zero interruption!
+      if (!directStreamRef.current?.ok) {
+        autoRetryCountRef.current = 0;
+        setDirectPlayError(null);
+        setDirectReloadTick((n) => n + 1);
+      }
+      return;
+    }
+
     setDomReady(false);
     setIsLoading(Boolean(pane.url));
     setProbing(false);
@@ -749,6 +816,9 @@ export const LivePane = memo(function LivePane({
   }, [pane.url, stopMediaWatchTracking]);
 
   useEffect(() => {
+    if (!useDirectStream) {
+      lastDirectTargetKeyRef.current = null;
+    }
     stopMediaWatchTracking();
   }, [useDirectStream, stopMediaWatchTracking]);
 
@@ -928,6 +998,9 @@ export const LivePane = memo(function LivePane({
         .resolveStream({
           platform: parsedTarget.platform,
           roomId: parsedTarget.roomId,
+          ...(parsedTarget.platform === 'xiaohongshu' && paneUrlRef.current
+            ? { roomUrl: paneUrlRef.current }
+            : {}),
           qualityId: directQualityId,
           lineId: effectiveLineId,
           autoHighestQuality,
@@ -965,7 +1038,7 @@ export const LivePane = memo(function LivePane({
           if (
             pane.channelId &&
             parsedTarget &&
-            (res.category || res.hostId || res.anchorName)
+            (res.category || res.hostId || res.anchorName || res.status === 'offline')
           ) {
             onDetectedCategoryRef.current?.(
               pane.channelId,
@@ -973,7 +1046,8 @@ export const LivePane = memo(function LivePane({
               res.category,
               res.title,
               res.anchorName,
-              res.hostId
+              res.hostId,
+              res.status
             );
           }
           const pendingQ = pendingQualityRef.current;
@@ -1198,13 +1272,7 @@ export const LivePane = memo(function LivePane({
           void el.insertCSS?.(FREE_WEB_POLISH_CSS)?.catch(() => {});
           scheduleTimer(tryBoostFreeWebVideoQuality, 1600);
         } else {
-          const cfg: WebviewPurifyConfig = {
-            mode: pane.mode,
-            autoHighestQuality,
-            hideGiftEffects,
-            danmakuEnabled,
-          };
-          el.send('livehub:config', cfg);
+          el.send('livehub:config', purifyConfigRef.current);
           scheduleTimer(() => {
             try {
               const rect = el.getBoundingClientRect();
@@ -1485,13 +1553,13 @@ export const LivePane = memo(function LivePane({
         mode: pane.mode,
         autoHighestQuality,
         hideGiftEffects,
-        danmakuEnabled,
+        danmakuEnabled: localDanmakuOn,
       };
       el.send('livehub:config', cfg);
     } catch {
       // Ignore
     }
-  }, [isWebPane, pane.mode, autoHighestQuality, hideGiftEffects, danmakuEnabled, domReady]);
+  }, [isWebPane, pane.mode, autoHighestQuality, hideGiftEffects, localDanmakuOn, domReady]);
 
   // Auto-reload webview when platform login status changes or manual refresh triggered
   const lastEpochPlatformRef = useRef<PlatformId | null>(webCookiePlatform);
@@ -1679,14 +1747,17 @@ export const LivePane = memo(function LivePane({
 
   const handleBookmarkNavigatedRoom = async () => {
     if (!activeNavigatedGuestRoom || !onBookmarkFromPane || bookmarkingRoom) return;
+    const targetSnap = activeNavigatedGuestRoom;
+    const initialSlotUrl = paneUrlRef.current;
+    const titleSnap = liveGuestTitleRef.current;
     setBookmarkingRoom(true);
     try {
       let hostId: string | undefined;
       let suggestedName: string | undefined;
-      let finalUrl = activeNavigatedGuestRoom.url;
+      let finalUrl = targetSnap.url;
       if (typeof window.livehub?.resolveLiveInput === 'function') {
         const resolved = await window.livehub
-          .resolveLiveInput(activeNavigatedGuestRoom.url, activeNavigatedGuestRoom.platform)
+          .resolveLiveInput(targetSnap.url, targetSnap.platform)
           .catch(() => null);
         if (resolved?.ok && resolved.url) {
           finalUrl = resolved.url;
@@ -1694,23 +1765,23 @@ export const LivePane = memo(function LivePane({
           suggestedName = resolved.suggestedName;
         }
       }
-      const cleanGuestTitle = liveGuestTitleRef.current
+      const cleanGuestTitle = titleSnap
         .replace(/的小红书直播间$|的抖音直播间$|\s*-\s*小红书$/g, '')
         .trim();
-      const meta = getChannelPlatformMeta(activeNavigatedGuestRoom.platform);
+      const meta = getChannelPlatformMeta(targetSnap.platform);
       const displayName =
         suggestedName ||
         cleanGuestTitle ||
-        `${meta.shortName} ${activeNavigatedGuestRoom.roomId}`;
+        `${meta.shortName} ${targetSnap.roomId}`;
       const existingIds = new Set(channelOptions.map((c) => c.id));
       const newCh: Channel = {
         id: createUniqueChannelId(
-          activeNavigatedGuestRoom.platform,
-          activeNavigatedGuestRoom.roomId,
+          targetSnap.platform,
+          targetSnap.roomId,
           existingIds
         ),
-        platform: activeNavigatedGuestRoom.platform,
-        roomId: activeNavigatedGuestRoom.roomId,
+        platform: targetSnap.platform,
+        roomId: targetSnap.roomId,
         ...(hostId ? { hostId } : {}),
         name: displayName,
         group: '综合',
@@ -1720,7 +1791,16 @@ export const LivePane = memo(function LivePane({
         groupLocked: false,
         createdAt: Date.now(),
       };
-      onBookmarkFromPane(newCh, pane.slotIndex);
+      const currentGuestParsed = parseLiveInput(
+        liveGuestUrlRef.current || '',
+        pane.platform ?? undefined
+      );
+      const stillOnTargetRoom =
+        paneUrlRef.current === initialSlotUrl &&
+        currentGuestParsed.ok &&
+        currentGuestParsed.platform === targetSnap.platform &&
+        currentGuestParsed.roomId === targetSnap.roomId;
+      onBookmarkFromPane(newCh, stillOnTargetRoom ? pane.slotIndex : undefined);
       showTempHint(`已收藏「${displayName}」`);
     } finally {
       setBookmarkingRoom(false);
@@ -2596,6 +2676,10 @@ export const LivePane = memo(function LivePane({
               slotIndex={pane.slotIndex}
               platform={parsedTarget?.platform}
               roomId={parsedTarget?.roomId}
+              anchorName={directStream.anchorName}
+              roomTitle={directStream.title}
+              avatarUrl={directStream.avatarUrl}
+              coverUrl={directStream.coverUrl}
               isPlatformLoggedIn={isPlatformLoggedIn}
               streamKey={parsedTarget ? `${parsedTarget.platform}:${parsedTarget.roomId}` : pane.url || ''}
               flvUrl={directStream.flvUrl}

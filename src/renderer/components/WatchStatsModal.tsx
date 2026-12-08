@@ -1118,9 +1118,11 @@ export function WatchStatsModal({
             onConfirm={() => {
               const target = pendingDeleteItem;
               setPendingDeleteItem(null);
-              void watchStatsTracker.removeStreamerAsync(target.key).then(() => {
-                showToast(`已移除「${target.displayName}」的观看时长记录`);
-              });
+              void watchStatsTracker
+                .removeStreamerAsync(target.key, target.memberKeys)
+                .then(() => {
+                  showToast(`已移除「${target.displayName}」的观看时长记录`);
+                });
             }}
           />
         )}

@@ -12,6 +12,7 @@ import type {
 import {
   isValidXiaohongshuRoomId,
   sanitizeXiaohongshuHostId,
+  sanitizeXiaohongshuLiveRoomUrl,
 } from '../shared/platforms';
 import { recordDiagnostic } from './diagnostics';
 import {
@@ -2187,6 +2188,8 @@ interface XiaohongshuSsrResult {
   roomId: string;
   hostId?: string;
   anchorName?: string;
+  avatarUrl?: string;
+  coverUrl?: string;
   title?: string;
   h264Streams: XiaohongshuPullStreamItem[];
   deeplinkFlvUrl?: string;
@@ -2313,6 +2316,24 @@ export function parseXiaohongshuInitialState(html: string): Record<string, unkno
     }
 
     if (
+      (ch === '-' || ch === '+') &&
+      !isIdentChar(html[i - 1])
+    ) {
+      let k = i + 1;
+      while (k < len && (html[k] === ' ' || html[k] === '\t')) k += 1;
+      if (html.startsWith('Infinity', k) && !isIdentChar(html[k + 8])) {
+        out.push('null');
+        i = k + 8;
+        continue;
+      }
+      if (html.startsWith('NaN', k) && !isIdentChar(html[k + 3])) {
+        out.push('null');
+        i = k + 3;
+        continue;
+      }
+    }
+
+    if (
       (ch === 'u' || ch === 'N' || ch === 'I') &&
       !isIdentChar(html[i - 1])
     ) {
@@ -2375,12 +2396,19 @@ function classifyXhsLineFromUrl(urlStr: string): { id: string; label: string; ra
   }
 }
 
+function isXiaohongshuHevcStreamPath(pathname: string): boolean {
+  return /_hcv\d+\.(?:flv|m3u8)$/i.test(pathname);
+}
+
 function isXhsReplayTitle(title?: string): boolean {
   if (!title) return false;
   return /(?:【\s*(?:重播|回放)\s*】|^[\s[]*(?:重播|回放)[\]:：\s]|直播回放)/.test(title);
 }
 
-async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuSsrResult> {
+async function fetchXiaohongshuRoomMetaRaw(
+  roomId: string,
+  roomUrl?: string
+): Promise<XiaohongshuSsrResult> {
   const cleanId = roomId.trim();
   if (!isValidXiaohongshuRoomId(cleanId)) {
     return {
@@ -2401,7 +2429,7 @@ async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuS
     };
   }
 
-  const pageUrl = `https://www.xiaohongshu.com/livestream/${encodeURIComponent(cleanId)}`;
+  const pageUrl = sanitizeXiaohongshuLiveRoomUrl(roomUrl, cleanId);
   let respStatus = 0;
   let html = '';
   try {
@@ -2489,12 +2517,15 @@ async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuS
 
   let deeplinkNick = '';
   let deeplinkHostId: string | undefined;
+  let deeplinkAvatarUrl: string | undefined;
   let deeplinkFlvUrl: string | undefined;
   if (deeplink) {
     try {
       const dlUrl = new URL(deeplink);
       deeplinkNick = (dlUrl.searchParams.get('host_nickname') || '').trim();
       deeplinkHostId = sanitizeXiaohongshuHostId(dlUrl.searchParams.get('host_id'));
+      const rawDlAvatar = normalizeXiaohongshuCdnUrl(dlUrl.searchParams.get('host_avatar'));
+      if (rawDlAvatar) deeplinkAvatarUrl = rawDlAvatar;
       const rawDlFlv = normalizeXiaohongshuCdnUrl(dlUrl.searchParams.get('flvUrl'));
       if (rawDlFlv) deeplinkFlvUrl = rawDlFlv;
     } catch {
@@ -2511,6 +2542,11 @@ async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuS
     (typeof hostInfo.nickName === 'string' && hostInfo.nickName.trim()) ||
     deeplinkNick ||
     undefined;
+  const avatarUrl =
+    normalizeXiaohongshuCdnUrl(hostInfo.avatar) ||
+    deeplinkAvatarUrl ||
+    undefined;
+  const coverUrl = normalizeXiaohongshuCdnUrl(roomInfo.roomCover) || undefined;
 
   const numericRoomStatus =
     typeof roomInfo.status === 'number' ? roomInfo.status : undefined;
@@ -2582,12 +2618,16 @@ async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuS
     }
   }
 
+  // Confirmed live/replay invalidates any stale ended-room cache entry for this roomId
+  xhsEndedRoomCache.delete(cleanId);
   const kind = isXhsReplayTitle(title) ? 'replay' : 'live';
   return {
     kind,
     roomId: cleanId,
     hostId,
     anchorName,
+    avatarUrl,
+    coverUrl,
     title,
     h264Streams,
     deeplinkFlvUrl,
@@ -2596,7 +2636,7 @@ async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuS
 
 async function fetchXiaohongshuRoomMeta(
   roomId: string,
-  options: { bypassShortCache?: boolean; allowEndedFastPath?: boolean } = {}
+  options: { bypassShortCache?: boolean; allowEndedFastPath?: boolean; roomUrl?: string } = {}
 ): Promise<XiaohongshuSsrResult> {
   const cleanId = roomId.trim();
   const now = Date.now();
@@ -2625,8 +2665,11 @@ async function fetchXiaohongshuRoomMeta(
   const inflight = xhsInFlightRequests.get(cleanId);
   if (inflight) return inflight;
 
-  const task = fetchXiaohongshuRoomMetaRaw(cleanId)
+  const task = fetchXiaohongshuRoomMetaRaw(cleanId, options.roomUrl)
     .then((res) => {
+      if (res.kind === 'live' || res.kind === 'replay') {
+        xhsEndedRoomCache.delete(cleanId);
+      }
       if (res.kind === 'live' || res.kind === 'replay' || res.kind === 'offline') {
         if (xhsShortMetaCache.size >= 200 && !xhsShortMetaCache.has(cleanId)) {
           const oldest = xhsShortMetaCache.keys().next().value;
@@ -2644,14 +2687,17 @@ async function fetchXiaohongshuRoomMeta(
   return task;
 }
 
-export async function enrichXiaohongshuRoomMeta(roomId: string): Promise<{
+export async function enrichXiaohongshuRoomMeta(
+  roomId: string,
+  roomUrl?: string
+): Promise<{
   hostId?: string;
   anchorName?: string;
   title?: string;
   status?: 'live' | 'replay' | 'offline';
 } | null> {
   if (!roomId || roomId === 'home' || !isValidXiaohongshuRoomId(roomId)) return null;
-  const meta = await fetchXiaohongshuRoomMeta(roomId).catch(() => null);
+  const meta = await fetchXiaohongshuRoomMeta(roomId, { roomUrl }).catch(() => null);
   if (!meta) return null;
   const status =
     meta.kind === 'live' || meta.kind === 'replay' || meta.kind === 'offline'
@@ -2672,6 +2718,10 @@ async function probeXiaohongshuDirectFlv(flvUrl: string): Promise<boolean> {
     const resp = await fetch(flvUrl, {
       method: 'GET',
       signal: controller.signal,
+      headers: {
+        'User-Agent': DESKTOP_UA,
+        Referer: 'https://www.xiaohongshu.com/',
+      },
     });
     if (resp.status !== 200) {
       await resp.body?.cancel().catch(() => {});
@@ -2695,20 +2745,21 @@ async function probeXiaohongshuDirectFlv(flvUrl: string): Promise<boolean> {
 
 async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStreamResult> {
   const cleanId = req.roomId.trim();
+  const XHS_WEB_REFERER = 'https://www.xiaohongshu.com/';
   if (!cleanId || cleanId === 'home' || !isValidXiaohongshuRoomId(cleanId)) {
     return {
       ok: false,
       platform: 'xiaohongshu',
       roomId: req.roomId,
       status: 'error',
-      referer: '',
+      referer: XHS_WEB_REFERER,
       qualities: [],
       lines: [],
       error: '无效的小红书直播房间号',
     };
   }
 
-  const meta = await fetchXiaohongshuRoomMeta(cleanId);
+  const meta = await fetchXiaohongshuRoomMeta(cleanId, { roomUrl: req.roomUrl });
 
   if (meta.kind === 'offline') {
     return {
@@ -2719,7 +2770,9 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       status: 'offline',
       title: meta.title,
       anchorName: meta.anchorName,
-      referer: '',
+      avatarUrl: meta.avatarUrl,
+      coverUrl: meta.coverUrl,
+      referer: XHS_WEB_REFERER,
       qualities: [],
       lines: [],
       error: '当前小红书直播场次已结束（主播下次开播后粘贴新链接即可自动续接）',
@@ -2770,10 +2823,12 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       } catch {
         continue;
       }
-      if (/_hcv\d+\.flv$/i.test(pathname)) continue;
+      const isFlv = pathname.endsWith('.flv');
+      const isHls = pathname.endsWith('.m3u8');
+      if ((!isFlv && !isHls) || isXiaohongshuHevcStreamPath(pathname)) continue;
 
       const bucket = ensureBucket(item.quality_type, item.quality_type_name);
-      if (pathname.endsWith('.flv')) {
+      if (isFlv) {
         const lineMeta = classifyXhsLineFromUrl(normalized);
         let lineId = lineMeta.id;
         let suffix = 2;
@@ -2788,7 +2843,7 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
             url: normalized,
           });
         }
-      } else if (pathname.endsWith('.m3u8')) {
+      } else if (isHls) {
         if (!bucket.hlsUrls.includes(normalized)) {
           bucket.hlsUrls.push(normalized);
         }
@@ -2803,20 +2858,31 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       `https://live-source-play-hw.xhscdn.com/live/${cleanId}.flv`,
     ]
       .map((u) => normalizeXiaohongshuCdnUrl(u))
-      .filter((u): u is string => Boolean(u));
+      .filter((u): u is string => {
+        if (!u) return false;
+        try {
+          const p = new URL(u).pathname.toLowerCase();
+          return p.endsWith('.flv') && !isXiaohongshuHevcStreamPath(p);
+        } catch {
+          return false;
+        }
+      });
 
     for (const candidate of new Set(fallbackCandidates)) {
       if (await probeXiaohongshuDirectFlv(candidate)) {
         const bucket = ensureBucket('HD', '原画');
         const lineMeta = classifyXhsLineFromUrl(candidate);
         bucket.flvByLine.set(lineMeta.id, { ...lineMeta, url: candidate });
-        bucket.hlsUrls.push(`https://live-source-play.xhscdn.com/live/${cleanId}.m3u8`);
         break;
       }
     }
   }
 
-  if (buckets.size === 0) {
+  const playableBuckets = Array.from(buckets.values())
+    .filter((b) => b.flvByLine.size > 0 || b.hlsUrls.length > 0)
+    .sort((a, b) => b.rank - a.rank);
+
+  if (playableBuckets.length === 0) {
     return {
       ok: false,
       platform: 'xiaohongshu',
@@ -2825,7 +2891,9 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       status: 'error',
       title: meta.title,
       anchorName: meta.anchorName,
-      referer: '',
+      avatarUrl: meta.avatarUrl,
+      coverUrl: meta.coverUrl,
+      referer: XHS_WEB_REFERER,
       qualities: [],
       lines: [],
       error:
@@ -2836,7 +2904,7 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
     };
   }
 
-  const orderedBuckets = Array.from(buckets.values()).sort((a, b) => b.rank - a.rank);
+  const orderedBuckets = playableBuckets;
   const defaultBucket =
     req.autoHighestQuality === false && orderedBuckets.length > 1
       ? orderedBuckets[1]
@@ -2868,7 +2936,9 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       status: 'error',
       title: meta.title,
       anchorName: meta.anchorName,
-      referer: '',
+      avatarUrl: meta.avatarUrl,
+      coverUrl: meta.coverUrl,
+      referer: XHS_WEB_REFERER,
       qualities: [],
       lines: [],
       error: '未找到可用的小红书 FLV / HLS 播放地址',
@@ -2903,9 +2973,11 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
     status: 'live',
     title: meta.title,
     anchorName: meta.anchorName,
+    avatarUrl: meta.avatarUrl,
+    coverUrl: meta.coverUrl,
     flvUrl: selectedFlv,
     hlsUrl: selectedHls,
-    referer: '',
+    referer: XHS_WEB_REFERER,
     qualities,
     lines,
   };
@@ -2920,7 +2992,7 @@ export async function resolveDirectStream(
     douyu: 'https://www.douyu.com/',
     bilibili: 'https://live.bilibili.com/',
     douyin: 'https://live.douyin.com/',
-    xiaohongshu: '',
+    xiaohongshu: 'https://www.xiaohongshu.com/',
   };
 
   try {
@@ -3147,6 +3219,7 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
         }
         const meta = await fetchXiaohongshuRoomMeta(item.roomId, {
           allowEndedFastPath: true,
+          roomUrl: item.roomUrl,
         });
         if (meta.kind === 'live' || meta.kind === 'replay') {
           return {

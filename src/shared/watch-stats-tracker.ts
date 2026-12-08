@@ -366,18 +366,29 @@ export class WatchStatsTracker {
     }
   }
 
-  async removeStreamerAsync(streamerKey: string): Promise<void> {
+  async removeStreamerAsync(
+    streamerKey: string,
+    memberKeys?: readonly string[]
+  ): Promise<void> {
     if (!this.hydrated) {
       await this.hydrate();
     }
     const now = this.nowFn();
     this.settleCurrentTick(now);
     const normKey = streamerKey.trim().toLowerCase();
-    const removedKeys = resolveStreamerMemberKeys(this.store, normKey);
-    this.store = removeStreamerFromWatchStats(this.store, normKey, now);
+    const removedKeys = resolveStreamerMemberKeys(this.store, normKey, memberKeys);
+    this.store = removeStreamerFromWatchStats(this.store, normKey, now, removedKeys);
     for (const k of removedKeys) {
       this.sessionMap.delete(k);
     }
+    this.preHydrationTicks = this.preHydrationTicks
+      .map((t) => ({
+        ...t,
+        panes: t.panes.filter(
+          (p) => !removedKeys.has(getStreamerWatchKey(p.platform, p.roomId))
+        ),
+      }))
+      .filter((t) => t.panes.length > 0);
     this.unmergedRecoveryTicks = this.unmergedRecoveryTicks
       .map((t) => ({
         ...t,
@@ -393,8 +404,8 @@ export class WatchStatsTracker {
     await this.flushAsync();
   }
 
-  removeStreamer(streamerKey: string): void {
-    void this.removeStreamerAsync(streamerKey);
+  removeStreamer(streamerKey: string, memberKeys?: readonly string[]): void {
+    void this.removeStreamerAsync(streamerKey, memberKeys);
   }
 
   async clearAllAsync(): Promise<void> {

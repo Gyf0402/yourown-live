@@ -9,6 +9,7 @@ import type {
   ChannelQuickOption,
   DanmakuArea,
   DanmakuMode,
+  DirectStreamResult,
   PaneSlot,
   PaneViewMode,
   PlatformId,
@@ -37,9 +38,10 @@ interface SplitGridProps {
     category?: string,
     title?: string,
     anchorName?: string,
-    hostId?: string
+    hostId?: string,
+    detectedStatus?: DirectStreamResult['status']
   ) => void;
-  onBookmarkFromPane: (channel: Channel, slotIndex: number) => void;
+  onBookmarkFromPane: (channel: Channel, slotIndex?: number) => void;
   onChangeSplitRatios: (ratios: SplitRatios) => void;
   onLoadUrlInPane: (
     slotIndex: number,

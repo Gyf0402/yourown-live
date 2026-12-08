@@ -402,7 +402,9 @@ export function TopBar({
                 ))}
               </span>
               <span>账号</span>
-              <span className="account-count">{loggedInCount}/4</span>
+              <span className="account-count">
+                {loggedInCount}/{PLATFORM_LIST.length}
+              </span>
             </>
           ) : (
             <>

@@ -138,6 +138,90 @@ export function sanitizeXiaohongshuHostId(raw: unknown): string | undefined {
   return trimmed.toLowerCase();
 }
 
+/**
+ * Xiaohongshu `/api/sns/web/v1/login/activate` automatically sets an anonymous guest
+ * `web_session` cookie prefixed with `0300...` on first page visit (for which `/user/me`
+ * returns `-101 无登录信息`). Real authenticated user sessions use non-`0300` prefixes (`0400...`).
+ */
+export function isAuthenticatedXiaohongshuWebSession(rawValue?: string): boolean {
+  const clean = (rawValue || '').trim();
+  return clean.length >= 24 && !clean.startsWith('0300');
+}
+
+/**
+ * Detect whether a sampled RGBA video frame is an opaque, spatially uniform dark placeholder canvas
+ * (such as Xiaohongshu voice/multi-mic rooms pushing `#2a2b2f` dummy video while rendering mic avatars in DOM).
+ */
+export function isUniformBlankVideoFrame(
+  rgba: ArrayLike<number>,
+  width: number,
+  height: number
+): boolean {
+  if (width < 8 || height < 8 || rgba.length < width * height * 4) {
+    return false;
+  }
+  const margin = 2;
+  let minR = 255;
+  let maxR = 0;
+  let minG = 255;
+  let maxG = 0;
+  let minB = 255;
+  let maxB = 0;
+  let sumLuma = 0;
+  let sumLumaSq = 0;
+  let maxAdj = 0;
+  let count = 0;
+  const innerW = width - margin * 2;
+  const innerH = height - margin * 2;
+  if (innerW < 4 || innerH < 4) return false;
+  const lumas = new Float32Array(innerW * innerH);
+
+  for (let iy = 0; iy < innerH; iy++) {
+    const y = iy + margin;
+    for (let ix = 0; ix < innerW; ix++) {
+      const x = ix + margin;
+      const idx = (y * width + x) * 4;
+      const a = rgba[idx + 3] ?? 0;
+      if (a < 200) {
+        return false;
+      }
+      const r = rgba[idx] ?? 0;
+      const g = rgba[idx + 1] ?? 0;
+      const b = rgba[idx + 2] ?? 0;
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (g < minG) minG = g;
+      if (g > maxG) maxG = g;
+      if (b < minB) minB = b;
+      if (b > maxB) maxB = b;
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const lIdx = iy * innerW + ix;
+      lumas[lIdx] = luma;
+      if (ix > 0) {
+        const dx = Math.abs(luma - lumas[lIdx - 1]);
+        if (dx > maxAdj) maxAdj = dx;
+      }
+      if (iy > 0) {
+        const dy = Math.abs(luma - lumas[lIdx - innerW]);
+        if (dy > maxAdj) maxAdj = dy;
+      }
+      sumLuma += luma;
+      sumLumaSq += luma * luma;
+      count += 1;
+    }
+  }
+
+  if (count < 16) return false;
+  const maxSpread = Math.max(maxR - minR, maxG - minG, maxB - minB);
+  const meanLuma = sumLuma / count;
+  const variance = Math.max(0, sumLumaSq / count - meanLuma * meanLuma);
+  const stdDev = Math.sqrt(variance);
+
+  // Covers both solid black/charcoal and Xiaohongshu voice-room smooth dark gradient (#27292f -> #31323a),
+  // while `maxAdj <= 9` immediately rejects any real camera edge, UI watermark, or dim text.
+  return meanLuma < 88 && maxSpread <= 22 && stdDev <= 6.5 && maxAdj <= 9;
+}
+
 export function getChannelPlatformMeta(platform: ChannelPlatform): ChannelPlatformMeta {
   return CHANNEL_PLATFORMS[platform] ?? WEB_PLATFORM_META;
 }
@@ -662,18 +746,46 @@ export function formatWebUrlLabel(rawUrl: string): string {
   }
 }
 
+function matchesDomainBoundary(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 function extractEmbeddedUrl(input: string): string | null {
   const httpMatch = input.match(/https?:\/\/[^\s"'<>，。；！]+/i);
   if (httpMatch) {
     return httpMatch[0].replace(/[),.;!?，。；！？]+$/, '');
   }
+  const trimmed = input.trim();
+  if (!/\s/.test(trimmed)) {
+    const direct = normalizeWebUrl(trimmed);
+    if (direct) return direct;
+  }
   const bareDomainMatch = input.match(
-    /(?:[a-z0-9-]+\.)?(?:huya\.com|douyu\.com|douyucdn\.cn|live\.bilibili\.com|bilibili\.com|b23\.tv|live\.douyin\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com|webcast\.amemv\.com|xiaohongshu\.com|xhslink\.com)[^\s"'<>，。；！]*/i
+    /(?:^|[^a-z0-9.-])((?:[a-z0-9-]+\.)*(?:huya\.com|douyu\.com|douyucdn\.cn|live\.bilibili\.com|bilibili\.com|b23\.tv|live\.douyin\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com|webcast\.amemv\.com|xiaohongshu\.com|xhslink\.com)(?::\d{2,5})?(?:[/?#][^\s"'<>，。；！]*)?)/i
   );
-  if (bareDomainMatch) {
-    return `https://${bareDomainMatch[0].replace(/[),.;!?，。；！？]+$/, '')}`;
+  if (bareDomainMatch && bareDomainMatch[1]) {
+    return `https://${bareDomainMatch[1].replace(/[),.;!?，。；！？]+$/, '')}`;
   }
   return null;
+}
+
+export function sanitizeXiaohongshuLiveRoomUrl(
+  rawUrl: string | undefined,
+  expectedRoomId: string
+): string {
+  const cleanId = expectedRoomId.trim();
+  const fallback = `https://www.xiaohongshu.com/livestream/${encodeURIComponent(cleanId)}`;
+  if (!rawUrl || !rawUrl.trim()) return fallback;
+  const parsed = parseLiveInput(rawUrl.trim());
+  if (
+    parsed.ok &&
+    parsed.platform === 'xiaohongshu' &&
+    parsed.roomId === cleanId &&
+    /^https:\/\/(?:[a-z0-9-]+\.)*xiaohongshu\.com\/(?:hina\/)?livestream\//i.test(parsed.url)
+  ) {
+    return parsed.url;
+  }
+  return fallback;
 }
 
 export function parseLiveInput(
@@ -762,9 +874,9 @@ export function parseLiveInput(
       const pathname = parsed.pathname.replace(/\/+$/, '');
       const segments = pathname.split('/').filter(Boolean);
 
-      if (host.includes('huya.com')) {
+      if (matchesDomainBoundary(host, 'huya.com')) {
         const roomId = segments[0];
-        if (!roomId) {
+        if (!roomId || host === 'i.huya.com') {
           return {
             ok: true,
             platform: 'web',
@@ -786,7 +898,7 @@ export function parseLiveInput(
       if (
         host === 'c.douyu.com' ||
         host === 'v.douyu.com' ||
-        host.includes('wxshare.douyucdn.cn')
+        matchesDomainBoundary(host, 'wxshare.douyucdn.cn')
       ) {
         return {
           ok: false,
@@ -799,7 +911,7 @@ export function parseLiveInput(
         };
       }
 
-      if (host.includes('douyu.com') || host.includes('douyucdn.cn')) {
+      if (matchesDomainBoundary(host, 'douyu.com') || matchesDomainBoundary(host, 'douyucdn.cn')) {
         const ridParam =
           parsed.searchParams.get('rid') ||
           parsed.searchParams.get('roomId') ||
@@ -863,7 +975,7 @@ export function parseLiveInput(
         };
       }
 
-      if (host.includes('live.bilibili.com')) {
+      if (matchesDomainBoundary(host, 'live.bilibili.com')) {
         const first = (segments[0] || '').toLowerCase();
         const roomId = first === 'blanc' || first === 'h5' ? segments[1] : segments[0];
         if (!roomId || !/^\d+$/.test(roomId)) {
@@ -897,10 +1009,9 @@ export function parseLiveInput(
 
       // Douyin short links & mobile reflow links (v.douyin.com, iesdouyin.com, webcast.amemv.com)
       if (
-        host === 'v.douyin.com' ||
-        host.endsWith('.v.douyin.com') ||
-        host.includes('iesdouyin.com') ||
-        host.includes('webcast.amemv.com')
+        matchesDomainBoundary(host, 'v.douyin.com') ||
+        matchesDomainBoundary(host, 'iesdouyin.com') ||
+        matchesDomainBoundary(host, 'webcast.amemv.com')
       ) {
         return {
           ok: false,
@@ -916,13 +1027,13 @@ export function parseLiveInput(
       // Douyin Web URLs:
       // - live.douyin.com/{id} or www.douyin.com/follow/live/{id} or /root/live/{id} or /live/{id} -> Douyin Live
       // - www.douyin.com (main feed, /video/..., /discover, /jingxuan, /user/..., etc.) -> Free Web!
-      if (host.includes('douyin.com')) {
+      if (matchesDomainBoundary(host, 'douyin.com')) {
         const queryRoomId =
           parsed.searchParams.get('web_rid') ||
           parsed.searchParams.get('room_id') ||
           parsed.searchParams.get('roomId');
 
-        if (host.includes('live.douyin.com')) {
+        if (matchesDomainBoundary(host, 'live.douyin.com')) {
           if (segments[0] === 'webcast' && segments[1] === 'reflow' && segments[2]) {
             return {
               ok: false,
@@ -1096,10 +1207,6 @@ export function parseLiveInput(
   }
 
   return { ok: false, needsPlatform: false, reason: '无法识别的链接或房间号' };
-}
-
-function matchesDomainBoundary(host: string, domain: string): boolean {
-  return host === domain || host.endsWith(`.${domain}`);
 }
 
 export function detectPlatformFromUrl(url: string): PlatformId | null {

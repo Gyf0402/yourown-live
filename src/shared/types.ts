@@ -64,6 +64,8 @@ export interface ChannelQuickOption {
   id: string;
   platform: ChannelPlatform;
   name: string;
+  roomId?: string;
+  hostId?: string;
 }
 
 export interface PaneSlot {
@@ -191,6 +193,7 @@ export interface ResolvedLiveInput {
 export interface DirectStreamRequest {
   platform: PlatformId;
   roomId: string;
+  roomUrl?: string;
   qualityId?: string;
   lineId?: string;
   autoHighestQuality?: boolean;
@@ -206,6 +209,8 @@ export interface DirectStreamResult {
   status: 'live' | 'offline' | 'error';
   title?: string;
   anchorName?: string;
+  avatarUrl?: string;
+  coverUrl?: string;
   category?: string;
   flvUrl?: string;
   flvFallbackUrl?: string;
@@ -240,6 +245,7 @@ export interface LiveStatusCheckItem {
   id: string;
   platform: PlatformId;
   roomId: string;
+  roomUrl?: string;
 }
 
 export interface LiveRoomStatus {
@@ -345,6 +351,9 @@ export interface WatchStatsTotals {
   archivedTailDate?: string;
   archivedTailStreakDays?: number;
   archivedStreamerActiveDays?: Record<string, number>;
+  archivedGroupOverlapSeconds?: Record<string, number>;
+  archivedGroupOverlapUnmuted?: Record<string, number>;
+  archivedGroupActiveDays?: Record<string, number>;
 }
 
 export interface WatchStatsLoadResult {
