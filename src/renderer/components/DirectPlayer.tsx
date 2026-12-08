@@ -233,9 +233,7 @@ export function DirectPlayer({
   const hudTimerRef = useRef<number | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const controlsHoveredRef = useRef(false);
-  const playbackButtonHoveredRef = useRef(false);
-  const playbackButtonTimerRef = useRef<number | null>(null);
-  const [playbackButtonVisible, setPlaybackButtonVisible] = useState(false);
+  const controlsFocusedRef = useRef(false);
   const [useHlsFallback, setUseHlsFallback] = useState(false);
   const [useFlvFallback, setUseFlvFallback] = useState(false);
   const [disableFlvWorker, setDisableFlvWorker] = useState(false);
@@ -353,7 +351,7 @@ export function DirectPlayer({
     }
     idleTimerRef.current = window.setTimeout(() => {
       idleTimerRef.current = null;
-      if (!controlsHoveredRef.current) {
+      if (!controlsHoveredRef.current && !controlsFocusedRef.current) {
         setControlsIdle(true);
       }
     }, 2200);
@@ -363,39 +361,6 @@ export function DirectPlayer({
     setControlsIdle(false);
     scheduleIdleHide();
   }, [scheduleIdleHide]);
-
-  const hidePlaybackButton = useCallback(() => {
-    if (playbackButtonTimerRef.current !== null) {
-      window.clearTimeout(playbackButtonTimerRef.current);
-      playbackButtonTimerRef.current = null;
-    }
-    playbackButtonHoveredRef.current = false;
-    setPlaybackButtonVisible(false);
-  }, []);
-
-  const wakePlaybackButton = useCallback(() => {
-    if (playbackButtonTimerRef.current !== null) {
-      window.clearTimeout(playbackButtonTimerRef.current);
-      playbackButtonTimerRef.current = null;
-    }
-    setPlaybackButtonVisible(true);
-    if (!playbackButtonHoveredRef.current) {
-      playbackButtonTimerRef.current = window.setTimeout(() => {
-        playbackButtonTimerRef.current = null;
-        setPlaybackButtonVisible(false);
-      }, 2000);
-    }
-  }, []);
-
-  useEffect(() => {
-    window.addEventListener('blur', hidePlaybackButton);
-    return () => {
-      window.removeEventListener('blur', hidePlaybackButton);
-      if (playbackButtonTimerRef.current !== null) {
-        window.clearTimeout(playbackButtonTimerRef.current);
-      }
-    };
-  }, [hidePlaybackButton]);
 
   useEffect(() => {
     if (!isFullscreen) {
@@ -1260,6 +1225,38 @@ export function DirectPlayer({
   ]);
 
   useEffect(() => {
+    if (!isPriorityPane || isObscured || suspended) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (composerOpenRef.current) return;
+      if (document.querySelector('.modal-backdrop, [role="dialog"], .dm-style-popover')) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target && containerRef.current?.contains(target)) return;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        tag === 'button' ||
+        tag === 'a' ||
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        target?.closest(
+          'button, a[href], [role="button"], [role="slider"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="tab"], [contenteditable="true"]'
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (!e.repeat) {
+        togglePlayPause();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [isPriorityPane, isObscured, suspended, togglePlayPause]);
+
+  useEffect(() => {
     if (!dmPanelOpen) return;
     const onDown = (e: MouseEvent) => {
       if (dmPanelRef.current && !dmPanelRef.current.contains(e.target as Node)) {
@@ -1282,16 +1279,13 @@ export function DirectPlayer({
       tabIndex={0}
       onMouseEnter={() => {
         playerHoveredRef.current = true;
-        wakePlaybackButton();
         const latest = latestBadgeTextRef.current;
         setLiveBadge((prev) => (prev === latest ? prev : latest));
       }}
       onMouseLeave={() => {
         playerHoveredRef.current = false;
-        hidePlaybackButton();
       }}
       onMouseMove={() => {
-        wakePlaybackButton();
         if (isFullscreen) wakeControls();
       }}
       onMouseDown={() => {
@@ -1319,9 +1313,15 @@ export function DirectPlayer({
           setDmPanelOpen(false);
           return;
         }
+        if (e.nativeEvent.isComposing) return;
         if (
-          target?.closest('button') || tag === 'input' || tag === 'textarea' ||
-          tag === 'select' || target?.isContentEditable
+          target?.closest(
+            'button, a[href], [role="button"], [role="slider"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="tab"]'
+          ) ||
+          tag === 'input' ||
+          tag === 'textarea' ||
+          tag === 'select' ||
+          target?.isContentEditable
         ) {
           return;
         }
@@ -1332,8 +1332,22 @@ export function DirectPlayer({
           return;
         }
         if (e.code === 'Space') {
-          // Playback changes only through the center button, including its native keyboard action.
+          if (
+            e.ctrlKey ||
+            e.metaKey ||
+            e.altKey ||
+            !isPriorityPane ||
+            isObscured ||
+            suspended ||
+            composerOpen ||
+            document.querySelector('.modal-backdrop, [role="dialog"], .dm-style-popover')
+          ) {
+            return;
+          }
           e.preventDefault();
+          if (!e.repeat) {
+            togglePlayPause();
+          }
         } else if (e.key === 'f' || e.key === 'F') {
           e.preventDefault();
           toggleFullscreen();
@@ -1483,31 +1497,21 @@ export function DirectPlayer({
 
       {hudToast && <div className="direct-hud-toast">{hudToast}</div>}
 
-      <button
-        type="button"
-        className={`direct-playback-center ${playbackButtonVisible ? 'is-visible' : ''}`}
-        aria-label={isPaused ? '继续播放直播' : '暂停直播'}
-        title={isPaused ? '继续播放直播' : '暂停直播'}
-        onMouseEnter={() => {
-          playbackButtonHoveredRef.current = true;
-          wakePlaybackButton();
-        }}
-        onMouseLeave={() => {
-          playbackButtonHoveredRef.current = false;
-          wakePlaybackButton();
-        }}
-        onClick={(e) => {
-          e.stopPropagation();
-          togglePlayPause();
-        }}
-        onDoubleClick={(e) => e.stopPropagation()}
-      >
-        {isPaused ? (
-          <Play size={26} fill="currentColor" style={{ marginLeft: 3 }} />
-        ) : (
-          <Pause size={26} fill="currentColor" />
-        )}
-      </button>
+      {isPaused && (
+        <button
+          type="button"
+          className="direct-playback-center"
+          aria-label="继续播放直播"
+          title="继续播放直播 (Space)"
+          onClick={(e) => {
+            e.stopPropagation();
+            togglePlayPause();
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <Play size={30} fill="currentColor" style={{ marginLeft: 3 }} />
+        </button>
+      )}
 
       <div
         className="direct-controls-bar"
@@ -1523,10 +1527,38 @@ export function DirectPlayer({
           controlsHoveredRef.current = false;
           if (isFullscreen) scheduleIdleHide();
         }}
+        onFocus={() => {
+          controlsFocusedRef.current = true;
+          if (idleTimerRef.current !== null) {
+            window.clearTimeout(idleTimerRef.current);
+            idleTimerRef.current = null;
+          }
+          setControlsIdle(false);
+        }}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            controlsFocusedRef.current = false;
+            if (isFullscreen) scheduleIdleHide();
+          }
+        }}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
       >
         <div className="direct-controls-group">
+          <button
+            type="button"
+            className="direct-ctrl-btn"
+            onClick={togglePlayPause}
+            aria-label={isPaused ? '继续播放直播' : '暂停直播'}
+            title={isPaused ? '继续播放直播 (Space)' : '暂停直播 (Space)'}
+          >
+            {isPaused ? (
+              <Play size={13} fill="currentColor" style={{ marginLeft: 1 }} />
+            ) : (
+              <Pause size={13} fill="currentColor" />
+            )}
+          </button>
+
           <button
             className="direct-ctrl-btn"
             onClick={onReload}
