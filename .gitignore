@@ -20,3 +20,6 @@ pnpm-debug.log*
 Thumbs.db
 *.tmp
 *.tsbuildinfo
+
+# Local agent notes
+.workbuddy/
