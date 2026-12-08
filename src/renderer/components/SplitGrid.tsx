@@ -31,14 +31,23 @@ interface SplitGridProps {
   onToggleMaximize: (slotIndex: number) => void;
   onToggleFullscreen: (slotIndex: number) => void;
   onWebviewHtmlFullscreenChange: (slotIndex: number, entering: boolean) => void;
-  onDetectedCategory: (channelId: string, category: string, title?: string, anchorName?: string) => void;
+  onDetectedCategory: (
+    channelId: string,
+    roomId: string,
+    category?: string,
+    title?: string,
+    anchorName?: string,
+    hostId?: string
+  ) => void;
+  onBookmarkFromPane: (channel: Channel, slotIndex: number) => void;
   onChangeSplitRatios: (ratios: SplitRatios) => void;
   onLoadUrlInPane: (
     slotIndex: number,
     url: string,
     title?: string,
     channelId?: string | null,
-    explicitPlatform?: ChannelPlatform | null
+    explicitPlatform?: ChannelPlatform | null,
+    modeOverride?: PaneViewMode
   ) => void;
   onLoadChannelInPane: (slotIndex: number, channel: Channel) => void;
   onSelectChannelId: (slotIndex: number, channelId: string) => void;
@@ -93,6 +102,7 @@ export function SplitGrid({
   onToggleFullscreen,
   onWebviewHtmlFullscreenChange,
   onDetectedCategory,
+  onBookmarkFromPane,
   onChangeSplitRatios,
   onLoadUrlInPane,
   onLoadChannelInPane,
@@ -303,6 +313,7 @@ export function SplitGrid({
               onToggleFullscreen={onToggleFullscreen}
               onWebviewHtmlFullscreenChange={onWebviewHtmlFullscreenChange}
               onDetectedCategory={onDetectedCategory}
+              onBookmarkFromPane={onBookmarkFromPane}
               onSelectPane={onSelectPane}
               onLoadUrlInPane={onLoadUrlInPane}
               onLoadChannelInPane={onLoadChannelInPane}

@@ -284,7 +284,7 @@ export function UpdateModal({
             <div className="update-safe-tip">
               <ShieldCheck size={14} />
               <span>
-                覆盖安装或解压替换均会完整保留你的收藏主播、自定义分组、偏好设置与四平台登录状态。
+                覆盖安装或解压替换均会完整保留你的收藏主播、自定义分组、偏好设置与各平台登录状态。
               </span>
             </div>
 

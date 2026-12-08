@@ -253,7 +253,9 @@ export function LoginModal({
                       <span className={`auth-status-tag ${auth?.loggedIn ? 'online' : 'offline'}`}>
                         {auth?.loggedIn
                           ? `已登录${auth.accountHint ? ` · ${auth.accountHint}` : ''}`
-                          : '未登录 · 游客画质'}
+                          : p.id === 'xiaohongshu'
+                            ? '未登录 · 游客模式'
+                            : '未登录 · 游客画质'}
                       </span>
                     </div>
                     <div className="login-card-actions">
@@ -295,7 +297,7 @@ export function LoginModal({
               <button
                 className="icon-btn"
                 onClick={() =>
-                  void onRefreshAuth().then(() => setStatusMsg('已重新检测四平台登录状态。'))
+                  void onRefreshAuth().then(() => setStatusMsg('已重新检测各平台登录状态。'))
                 }
               >
                 <span>重新检测登录态</span>

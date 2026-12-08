@@ -1,5 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Globe, KeyRound, Send } from 'lucide-react';
+import {
+  supportsDirectDanmaku,
+  supportsDirectDanmakuSend,
+} from '../../shared/platforms';
 import type {
   DanmakuArea,
   DanmakuMessage,
@@ -710,8 +714,13 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
   if (!enabled) return null;
 
+  const canReceiveDirect = !platform || supportsDirectDanmaku(platform);
+  if (!canReceiveDirect && mode === 'scroll') {
+    return null;
+  }
+
   if (mode === 'chat') {
-    const canDirectSend = platform === 'bilibili';
+    const canDirectSend = supportsDirectDanmakuSend(platform);
     return (
       <div
         className="danmaku-chat-panel"
@@ -725,7 +734,11 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       >
         <div className="danmaku-chat-scroll" ref={chatScrollRef}>
           {chatMessages.length === 0 ? (
-            <div className="danmaku-chat-empty">等待弹幕流入...</div>
+            <div className="danmaku-chat-empty">
+              {canReceiveDirect
+                ? '等待弹幕流入...'
+                : '小红书暂不支持直连弹幕，切网页模式可看/发评论'}
+            </div>
           ) : (
             chatMessages.map((m) => (
               <div

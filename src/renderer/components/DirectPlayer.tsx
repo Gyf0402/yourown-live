@@ -20,6 +20,10 @@ import {
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import { HuyaHevcLoader } from '../player/huya-hevc-loader';
+import {
+  supportsDirectDanmaku,
+  supportsDirectDanmakuSend,
+} from '../../shared/platforms';
 import type {
   DanmakuArea,
   DanmakuMode,
@@ -1268,7 +1272,7 @@ export function DirectPlayer({
   }, [dmPanelOpen]);
 
   const isIdleHidden = isFullscreen && controlsIdle && !isPaused && !dmPanelOpen && !composerOpen;
-  const canDirectSend = platform === 'bilibili';
+  const canDirectSend = supportsDirectDanmakuSend(platform);
 
   return (
     <div
@@ -1607,6 +1611,21 @@ export function DirectPlayer({
           </span>
 
           {danmakuEnabled &&
+            platform &&
+            !supportsDirectDanmaku(platform) &&
+            onSwitchToWebMode && (
+              <button
+                type="button"
+                className="direct-dm-status-pill"
+                onClick={() => onSwitchToWebMode()}
+                title="小红书暂不支持直连弹幕，点击切换网页模式查看与发送评论"
+              >
+                网页可看评论
+              </button>
+            )}
+
+          {danmakuEnabled &&
+            (!platform || supportsDirectDanmaku(platform)) &&
             danmakuStatus &&
             (danmakuStatus.state === 'reconnecting' || danmakuStatus.state === 'error') && (
               <button

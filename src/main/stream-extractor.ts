@@ -9,6 +9,10 @@ import type {
   PlatformId,
   StreamOptionItem,
 } from '../shared/types';
+import {
+  isValidXiaohongshuRoomId,
+  sanitizeXiaohongshuHostId,
+} from '../shared/platforms';
 import { recordDiagnostic } from './diagnostics';
 import {
   DOUYIN_WEB_BROWSER_VERSION,
@@ -1393,6 +1397,10 @@ const douyuSignerCache = new Map<string, DouyuCompiledSigner>();
 
 export function cleanupStreamExtractor(): void {
   douyuSignerCache.clear();
+  xhsInFlightRequests.clear();
+  xhsShortMetaCache.clear();
+  xhsEndedRoomCache.clear();
+  xhsRateLimitUntil = 0;
 }
 
 function compileDouyuSignerContext(jsCode: string, rid: string): vm.Context | null {
@@ -2143,6 +2151,766 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   };
 }
 
+// ==================== 5. Xiaohongshu (小红书直播) ====================
+const XHS_APP_UA =
+  'ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))';
+const XHS_APP_REFERER = 'https://app.xhs.cn/';
+const XHS_PROCESS_SID = `session.${Date.now()}${crypto.randomInt(100_000_000, 999_999_999)}`;
+
+const XHS_QUALITY_RANK: Record<string, number> = {
+  ORIGIN: 500,
+  OD: 500,
+  UHD: 450,
+  HD: 400,
+  SD: 250,
+  LD: 150,
+};
+
+const XHS_QUALITY_LABELS: Record<string, string> = {
+  ORIGIN: '原画',
+  OD: '原画',
+  UHD: '蓝光',
+  HD: '原画',
+  SD: '高清',
+  LD: '标清',
+};
+
+interface XiaohongshuPullStreamItem {
+  master_url?: string;
+  backup_urls?: string[];
+  quality_type?: string;
+  quality_type_name?: string;
+}
+
+interface XiaohongshuSsrResult {
+  kind: 'live' | 'replay' | 'offline' | 'rate_limited' | 'error';
+  roomId: string;
+  hostId?: string;
+  anchorName?: string;
+  title?: string;
+  h264Streams: XiaohongshuPullStreamItem[];
+  deeplinkFlvUrl?: string;
+  error?: string;
+}
+
+const xhsInFlightRequests = new Map<string, Promise<XiaohongshuSsrResult>>();
+const xhsShortMetaCache = new Map<string, { data: XiaohongshuSsrResult; expiresAt: number }>();
+const xhsEndedRoomCache = new Map<
+  string,
+  { hostId?: string; anchorName?: string; title?: string; recordedAt: number }
+>();
+let xhsRateLimitUntil = 0;
+
+function rememberEndedXhsRoom(
+  roomId: string,
+  meta: { hostId?: string; anchorName?: string; title?: string }
+): void {
+  if (xhsEndedRoomCache.size >= 500 && !xhsEndedRoomCache.has(roomId)) {
+    const oldest = xhsEndedRoomCache.keys().next().value;
+    if (oldest) xhsEndedRoomCache.delete(oldest);
+  }
+  xhsEndedRoomCache.set(roomId, { ...meta, recordedAt: Date.now() });
+}
+
+async function fetchTextWithBodyTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 7500,
+  maxBytes = 1_500_000
+): Promise<{ status: number; text: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { ...init, signal: controller.signal });
+    const status = resp.status;
+    if (!resp.body) {
+      const text = await resp.text();
+      return { status, text: text.slice(0, maxBytes) };
+    }
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error('SSR 响应体积超出安全上限');
+        }
+        chunks.push(value);
+      }
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { status, text: new TextDecoder('utf-8').decode(merged) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Safely extract and JSON-parse `window.__INITIAL_STATE__ = { ... }` without executing remote JS.
+ * Replaces unquoted JS `undefined` / `NaN` / `Infinity` tokens outside string literals with `null`.
+ */
+export function parseXiaohongshuInitialState(html: string): Record<string, unknown> | null {
+  const markerMatch = html.match(/window\.__INITIAL_STATE__\s*=\s*\{/);
+  if (!markerMatch || typeof markerMatch.index !== 'number') return null;
+
+  const braceStart = html.indexOf('{', markerMatch.index);
+  if (braceStart === -1) return null;
+
+  const out: string[] = [];
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let i = braceStart;
+  const len = html.length;
+
+  const isIdentChar = (ch: string | undefined): boolean =>
+    Boolean(ch && /[A-Za-z0-9_$]/.test(ch));
+
+  while (i < len) {
+    const ch = html[i];
+    if (inString) {
+      out.push(ch);
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (ch === '{') {
+      depth += 1;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      depth -= 1;
+      out.push(ch);
+      i += 1;
+      if (depth === 0) break;
+      continue;
+    }
+
+    if (
+      (ch === 'u' || ch === 'N' || ch === 'I') &&
+      !isIdentChar(html[i - 1])
+    ) {
+      if (html.startsWith('undefined', i) && !isIdentChar(html[i + 9])) {
+        out.push('null');
+        i += 9;
+        continue;
+      }
+      if (html.startsWith('NaN', i) && !isIdentChar(html[i + 3])) {
+        out.push('null');
+        i += 3;
+        continue;
+      }
+      if (html.startsWith('Infinity', i) && !isIdentChar(html[i + 8])) {
+        out.push('null');
+        i += 8;
+        continue;
+      }
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  if (depth !== 0) return null;
+  try {
+    const parsed = JSON.parse(out.join('')) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeXiaohongshuCdnUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'xhscdn.com' && !host.endsWith('.xhscdn.com')) return null;
+    parsed.protocol = 'https:';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function classifyXhsLineFromUrl(urlStr: string): { id: string; label: string; rank: number } {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    if (host.includes('-bak-hw')) return { id: 'bak-hw', label: '华为备线', rank: 30 };
+    if (host.includes('-hw')) return { id: 'hw', label: '华为线路', rank: 10 };
+    if (host.includes('-tx')) return { id: 'tx', label: '腾讯线路', rank: 15 };
+    if (host.includes('-ali')) return { id: 'ali', label: '阿里线路', rank: 18 };
+    if (host.startsWith('live-source-play.')) return { id: 'main', label: '主线路', rank: 20 };
+    const prefix = host.split('.')[0] || 'cdn';
+    return { id: prefix, label: '备用线路', rank: 40 };
+  } catch {
+    return { id: 'main', label: '默认线路', rank: 20 };
+  }
+}
+
+function isXhsReplayTitle(title?: string): boolean {
+  if (!title) return false;
+  return /(?:【\s*(?:重播|回放)\s*】|^[\s[]*(?:重播|回放)[\]:：\s]|直播回放)/.test(title);
+}
+
+async function fetchXiaohongshuRoomMetaRaw(roomId: string): Promise<XiaohongshuSsrResult> {
+  const cleanId = roomId.trim();
+  if (!isValidXiaohongshuRoomId(cleanId)) {
+    return {
+      kind: 'error',
+      roomId: cleanId,
+      h264Streams: [],
+      error: '无效的小红书房间号',
+    };
+  }
+
+  const now = Date.now();
+  if (now < xhsRateLimitUntil) {
+    return {
+      kind: 'rate_limited',
+      roomId: cleanId,
+      h264Streams: [],
+      error: '小红书接口请求过于频繁，请稍后重试或切网页模式观看',
+    };
+  }
+
+  const pageUrl = `https://www.xiaohongshu.com/livestream/${encodeURIComponent(cleanId)}`;
+  let respStatus = 0;
+  let html = '';
+  try {
+    const fetched = await fetchTextWithBodyTimeout(
+      pageUrl,
+      {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': XHS_APP_UA,
+          'xy-common-params': `platform=iOS&sid=${XHS_PROCESS_SID}`,
+          Referer: XHS_APP_REFERER,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+      },
+      7500
+    );
+    respStatus = fetched.status;
+    html = fetched.text;
+  } catch (err) {
+    return {
+      kind: 'error',
+      roomId: cleanId,
+      h264Streams: [],
+      error: err instanceof Error ? err.message : '小红书直播间连接超时',
+    };
+  }
+
+  if (respStatus === 429 || respStatus === 461) {
+    xhsRateLimitUntil = Date.now() + 30_000;
+    return {
+      kind: 'rate_limited',
+      roomId: cleanId,
+      h264Streams: [],
+      error: `小红书触发频控保护 (HTTP ${respStatus})，可切换网页模式观看`,
+    };
+  }
+
+  if (respStatus === 404 || respStatus === 410) {
+    return { kind: 'offline', roomId: cleanId, h264Streams: [] };
+  }
+
+  if (respStatus < 200 || respStatus >= 300) {
+    return {
+      kind: 'error',
+      roomId: cleanId,
+      h264Streams: [],
+      error: `小红书直播页返回异常状态 (HTTP ${respStatus})`,
+    };
+  }
+
+  const state = parseXiaohongshuInitialState(html);
+  const liveStream =
+    state && typeof state.liveStream === 'object' && state.liveStream
+      ? (state.liveStream as Record<string, unknown>)
+      : null;
+  if (!liveStream) {
+    return {
+      kind: 'error',
+      roomId: cleanId,
+      h264Streams: [],
+      error: '未能解析小红书直播间状态，页面可能触发校验，请尝试切换网页模式',
+    };
+  }
+
+  const liveStatus = String(liveStream.liveStatus || '').toLowerCase();
+  const roomData =
+    typeof liveStream.roomData === 'object' && liveStream.roomData
+      ? (liveStream.roomData as Record<string, unknown>)
+      : {};
+  const roomInfo =
+    typeof roomData.roomInfo === 'object' && roomData.roomInfo
+      ? (roomData.roomInfo as Record<string, unknown>)
+      : {};
+  const hostInfo =
+    typeof roomData.hostInfo === 'object' && roomData.hostInfo
+      ? (roomData.hostInfo as Record<string, unknown>)
+      : {};
+
+  const title =
+    typeof roomInfo.roomTitle === 'string' && roomInfo.roomTitle.trim()
+      ? roomInfo.roomTitle.trim()
+      : undefined;
+  const deeplink = typeof roomInfo.deeplink === 'string' ? roomInfo.deeplink : '';
+
+  let deeplinkNick = '';
+  let deeplinkHostId: string | undefined;
+  let deeplinkFlvUrl: string | undefined;
+  if (deeplink) {
+    try {
+      const dlUrl = new URL(deeplink);
+      deeplinkNick = (dlUrl.searchParams.get('host_nickname') || '').trim();
+      deeplinkHostId = sanitizeXiaohongshuHostId(dlUrl.searchParams.get('host_id'));
+      const rawDlFlv = normalizeXiaohongshuCdnUrl(dlUrl.searchParams.get('flvUrl'));
+      if (rawDlFlv) deeplinkFlvUrl = rawDlFlv;
+    } catch {
+      // Ignore malformed deeplink
+    }
+  }
+
+  const hostId =
+    deeplinkHostId ||
+    sanitizeXiaohongshuHostId(hostInfo.userId) ||
+    sanitizeXiaohongshuHostId(roomInfo.hostId) ||
+    sanitizeXiaohongshuHostId(liveStream.userId);
+  const anchorName =
+    (typeof hostInfo.nickName === 'string' && hostInfo.nickName.trim()) ||
+    deeplinkNick ||
+    undefined;
+
+  const numericRoomStatus =
+    typeof roomInfo.status === 'number' ? roomInfo.status : undefined;
+
+  if (
+    liveStatus === 'end' ||
+    liveStatus === 'ended' ||
+    liveStatus === 'close' ||
+    numericRoomStatus === 3 ||
+    numericRoomStatus === 4
+  ) {
+    rememberEndedXhsRoom(cleanId, { hostId, anchorName, title });
+    return {
+      kind: 'offline',
+      roomId: cleanId,
+      hostId,
+      anchorName,
+      title,
+      h264Streams: [],
+    };
+  }
+
+  if (liveStatus !== 'success') {
+    const errMsg =
+      typeof liveStream.errorMessage === 'string' && liveStream.errorMessage.trim()
+        ? liveStream.errorMessage.trim()
+        : '';
+    if (/结束|下播|关闭|不存在/.test(errMsg)) {
+      rememberEndedXhsRoom(cleanId, { hostId, anchorName, title });
+      return {
+        kind: 'offline',
+        roomId: cleanId,
+        hostId,
+        anchorName,
+        title,
+        h264Streams: [],
+      };
+    }
+    return {
+      kind: 'error',
+      roomId: cleanId,
+      hostId,
+      anchorName,
+      title,
+      h264Streams: [],
+      error: errMsg || `小红书直播状态异常 (${liveStatus || 'unknown'})`,
+    };
+  }
+
+  let h264Streams: XiaohongshuPullStreamItem[] = [];
+  const rawPullConfig = roomInfo.pullConfig;
+  if (typeof rawPullConfig === 'string' && rawPullConfig.trim()) {
+    try {
+      const parsedCfg = JSON.parse(rawPullConfig) as { h264?: unknown };
+      if (Array.isArray(parsedCfg?.h264)) {
+        h264Streams = parsedCfg.h264.filter(
+          (s): s is XiaohongshuPullStreamItem => Boolean(s && typeof s === 'object')
+        );
+      }
+    } catch {
+      // Ignore malformed pullConfig JSON
+    }
+  } else if (rawPullConfig && typeof rawPullConfig === 'object') {
+    const cfgObj = rawPullConfig as { h264?: unknown };
+    if (Array.isArray(cfgObj.h264)) {
+      h264Streams = cfgObj.h264.filter(
+        (s): s is XiaohongshuPullStreamItem => Boolean(s && typeof s === 'object')
+      );
+    }
+  }
+
+  const kind = isXhsReplayTitle(title) ? 'replay' : 'live';
+  return {
+    kind,
+    roomId: cleanId,
+    hostId,
+    anchorName,
+    title,
+    h264Streams,
+    deeplinkFlvUrl,
+  };
+}
+
+async function fetchXiaohongshuRoomMeta(
+  roomId: string,
+  options: { bypassShortCache?: boolean; allowEndedFastPath?: boolean } = {}
+): Promise<XiaohongshuSsrResult> {
+  const cleanId = roomId.trim();
+  const now = Date.now();
+
+  if (options.allowEndedFastPath) {
+    const ended = xhsEndedRoomCache.get(cleanId);
+    if (ended && now - ended.recordedAt < 6 * 60 * 60 * 1000) {
+      return {
+        kind: 'offline',
+        roomId: cleanId,
+        hostId: ended.hostId,
+        anchorName: ended.anchorName,
+        title: ended.title,
+        h264Streams: [],
+      };
+    }
+  }
+
+  if (!options.bypassShortCache) {
+    const cached = xhsShortMetaCache.get(cleanId);
+    if (cached && now < cached.expiresAt) {
+      return cached.data;
+    }
+  }
+
+  const inflight = xhsInFlightRequests.get(cleanId);
+  if (inflight) return inflight;
+
+  const task = fetchXiaohongshuRoomMetaRaw(cleanId)
+    .then((res) => {
+      if (res.kind === 'live' || res.kind === 'replay' || res.kind === 'offline') {
+        if (xhsShortMetaCache.size >= 200 && !xhsShortMetaCache.has(cleanId)) {
+          const oldest = xhsShortMetaCache.keys().next().value;
+          if (oldest) xhsShortMetaCache.delete(oldest);
+        }
+        xhsShortMetaCache.set(cleanId, { data: res, expiresAt: Date.now() + 6_000 });
+      }
+      return res;
+    })
+    .finally(() => {
+      xhsInFlightRequests.delete(cleanId);
+    });
+
+  xhsInFlightRequests.set(cleanId, task);
+  return task;
+}
+
+export async function enrichXiaohongshuRoomMeta(roomId: string): Promise<{
+  hostId?: string;
+  anchorName?: string;
+  title?: string;
+  status?: 'live' | 'replay' | 'offline';
+} | null> {
+  if (!roomId || roomId === 'home' || !isValidXiaohongshuRoomId(roomId)) return null;
+  const meta = await fetchXiaohongshuRoomMeta(roomId).catch(() => null);
+  if (!meta) return null;
+  const status =
+    meta.kind === 'live' || meta.kind === 'replay' || meta.kind === 'offline'
+      ? meta.kind
+      : undefined;
+  return {
+    hostId: meta.hostId,
+    anchorName: meta.anchorName,
+    title: meta.title,
+    status,
+  };
+}
+
+async function probeXiaohongshuDirectFlv(flvUrl: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const resp = await fetch(flvUrl, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (resp.status !== 200) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.body) {
+      return ct.includes('flv') || ct.includes('octet-stream');
+    }
+    const reader = resp.body.getReader();
+    const { value } = await reader.read();
+    await reader.cancel().catch(() => {});
+    if (!value || value.byteLength < 3) return false;
+    return value[0] === 0x46 && value[1] === 0x4c && value[2] === 0x56;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStreamResult> {
+  const cleanId = req.roomId.trim();
+  if (!cleanId || cleanId === 'home' || !isValidXiaohongshuRoomId(cleanId)) {
+    return {
+      ok: false,
+      platform: 'xiaohongshu',
+      roomId: req.roomId,
+      status: 'error',
+      referer: '',
+      qualities: [],
+      lines: [],
+      error: '无效的小红书直播房间号',
+    };
+  }
+
+  const meta = await fetchXiaohongshuRoomMeta(cleanId);
+
+  if (meta.kind === 'offline') {
+    return {
+      ok: false,
+      platform: 'xiaohongshu',
+      roomId: cleanId,
+      hostId: meta.hostId,
+      status: 'offline',
+      title: meta.title,
+      anchorName: meta.anchorName,
+      referer: '',
+      qualities: [],
+      lines: [],
+      error: '当前小红书直播场次已结束（主播下次开播后粘贴新链接即可自动续接）',
+    };
+  }
+
+  interface XhsQualityBucket {
+    id: string;
+    label: string;
+    rank: number;
+    flvByLine: Map<string, { id: string; label: string; rank: number; url: string }>;
+    hlsUrls: string[];
+  }
+
+  const buckets = new Map<string, XhsQualityBucket>();
+
+  const ensureBucket = (rawQType?: string, rawQName?: string): XhsQualityBucket => {
+    const qKey = (rawQType || 'HD').trim().toUpperCase() || 'HD';
+    const existing = buckets.get(qKey);
+    if (existing) return existing;
+    const label =
+      (rawQName && rawQName.trim()) ||
+      XHS_QUALITY_LABELS[qKey] ||
+      qKey;
+    const rank = XHS_QUALITY_RANK[qKey] ?? 300;
+    const created: XhsQualityBucket = {
+      id: qKey,
+      label,
+      rank,
+      flvByLine: new Map(),
+      hlsUrls: [],
+    };
+    buckets.set(qKey, created);
+    return created;
+  };
+
+  for (const item of meta.h264Streams) {
+    const candidates = [
+      item.master_url,
+      ...(Array.isArray(item.backup_urls) ? item.backup_urls : []),
+    ];
+    for (const rawCandidate of candidates) {
+      const normalized = normalizeXiaohongshuCdnUrl(rawCandidate);
+      if (!normalized) continue;
+      let pathname = '';
+      try {
+        pathname = new URL(normalized).pathname.toLowerCase();
+      } catch {
+        continue;
+      }
+      if (/_hcv\d+\.flv$/i.test(pathname)) continue;
+
+      const bucket = ensureBucket(item.quality_type, item.quality_type_name);
+      if (pathname.endsWith('.flv')) {
+        const lineMeta = classifyXhsLineFromUrl(normalized);
+        let lineId = lineMeta.id;
+        let suffix = 2;
+        while (bucket.flvByLine.has(lineId) && bucket.flvByLine.get(lineId)?.url !== normalized) {
+          lineId = `${lineMeta.id}-${suffix++}`;
+        }
+        if (!bucket.flvByLine.has(lineId)) {
+          bucket.flvByLine.set(lineId, {
+            id: lineId,
+            label: suffix > 2 ? `${lineMeta.label} ${suffix - 1}` : lineMeta.label,
+            rank: lineMeta.rank + (suffix - 2),
+            url: normalized,
+          });
+        }
+      } else if (pathname.endsWith('.m3u8')) {
+        if (!bucket.hlsUrls.includes(normalized)) {
+          bucket.hlsUrls.push(normalized);
+        }
+      }
+    }
+  }
+
+  if (buckets.size === 0 && (meta.kind === 'live' || meta.kind === 'replay')) {
+    const fallbackCandidates = [
+      meta.deeplinkFlvUrl,
+      `https://live-source-play.xhscdn.com/live/${cleanId}.flv`,
+      `https://live-source-play-hw.xhscdn.com/live/${cleanId}.flv`,
+    ]
+      .map((u) => normalizeXiaohongshuCdnUrl(u))
+      .filter((u): u is string => Boolean(u));
+
+    for (const candidate of new Set(fallbackCandidates)) {
+      if (await probeXiaohongshuDirectFlv(candidate)) {
+        const bucket = ensureBucket('HD', '原画');
+        const lineMeta = classifyXhsLineFromUrl(candidate);
+        bucket.flvByLine.set(lineMeta.id, { ...lineMeta, url: candidate });
+        bucket.hlsUrls.push(`https://live-source-play.xhscdn.com/live/${cleanId}.m3u8`);
+        break;
+      }
+    }
+  }
+
+  if (buckets.size === 0) {
+    return {
+      ok: false,
+      platform: 'xiaohongshu',
+      roomId: cleanId,
+      hostId: meta.hostId,
+      status: 'error',
+      title: meta.title,
+      anchorName: meta.anchorName,
+      referer: '',
+      qualities: [],
+      lines: [],
+      error:
+        meta.error ||
+        (meta.kind === 'live' || meta.kind === 'replay'
+          ? '直播间已开播，但暂未获取到可用直连流，请切换网页模式观看'
+          : '无法获取小红书直播流，请稍后重试或切换网页模式'),
+    };
+  }
+
+  const orderedBuckets = Array.from(buckets.values()).sort((a, b) => b.rank - a.rank);
+  const defaultBucket =
+    req.autoHighestQuality === false && orderedBuckets.length > 1
+      ? orderedBuckets[1]
+      : orderedBuckets[0];
+  const activeBucket =
+    (req.qualityId ? orderedBuckets.find((b) => b.id === req.qualityId) : undefined) ||
+    defaultBucket;
+
+  const orderedFlvLines = Array.from(activeBucket.flvByLine.values()).sort(
+    (a, b) => a.rank - b.rank
+  );
+  const primaryHls = activeBucket.hlsUrls[0];
+
+  const preferHlsOnly = req.lineId === 'hls' && Boolean(primaryHls);
+  const activeFlvLine =
+    !preferHlsOnly && orderedFlvLines.length > 0
+      ? orderedFlvLines.find((l) => l.id === req.lineId) || orderedFlvLines[0]
+      : undefined;
+
+  const selectedFlv = preferHlsOnly ? undefined : activeFlvLine?.url;
+  const selectedHls = primaryHls;
+
+  if (!selectedFlv && !selectedHls) {
+    return {
+      ok: false,
+      platform: 'xiaohongshu',
+      roomId: cleanId,
+      hostId: meta.hostId,
+      status: 'error',
+      title: meta.title,
+      anchorName: meta.anchorName,
+      referer: '',
+      qualities: [],
+      lines: [],
+      error: '未找到可用的小红书 FLV / HLS 播放地址',
+    };
+  }
+
+  const qualities: StreamOptionItem[] = orderedBuckets.map((b) => ({
+    id: b.id,
+    label: b.label,
+    active: b.id === activeBucket.id,
+  }));
+
+  const lines: StreamOptionItem[] = orderedFlvLines.map((l) => ({
+    id: l.id,
+    label: l.label,
+    active: !preferHlsOnly && activeFlvLine?.id === l.id,
+  }));
+
+  if (primaryHls) {
+    lines.push({
+      id: 'hls',
+      label: 'HLS 兼容线路',
+      active: preferHlsOnly || !activeFlvLine,
+    });
+  }
+
+  return {
+    ok: true,
+    platform: 'xiaohongshu',
+    roomId: cleanId,
+    hostId: meta.hostId,
+    status: 'live',
+    title: meta.title,
+    anchorName: meta.anchorName,
+    flvUrl: selectedFlv,
+    hlsUrl: selectedHls,
+    referer: '',
+    qualities,
+    lines,
+  };
+}
+
 export async function resolveDirectStream(
   req: DirectStreamRequest,
   liveSession: Session
@@ -2152,6 +2920,7 @@ export async function resolveDirectStream(
     douyu: 'https://www.douyu.com/',
     bilibili: 'https://live.bilibili.com/',
     douyin: 'https://live.douyin.com/',
+    xiaohongshu: '',
   };
 
   try {
@@ -2168,6 +2937,9 @@ export async function resolveDirectStream(
         break;
       case 'douyin':
         result = await extractDouyin(req);
+        break;
+      case 'xiaohongshu':
+        result = await extractXiaohongshu(req);
         break;
       default:
         result = {
@@ -2239,12 +3011,13 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
           };
         };
         const d = json?.data;
-        if (!d) return { status: 'unknown', checkedAt };
+        if (!d) return { status: 'unknown', roomId: item.roomId, checkedAt };
         const rawState = String(d.liveStatus || d.realLiveStatus || '').toUpperCase();
         const status =
           rawState === 'ON' ? 'live' : rawState === 'REPLAY' ? 'replay' : 'offline';
         return {
           status,
+          roomId: item.roomId,
           anchorName: d.profileInfo?.nick || d.liveData?.nick,
           title: d.liveData?.introduction,
           category: d.liveData?.gameFullName?.trim() || undefined,
@@ -2254,7 +3027,7 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
 
       case 'douyu': {
         const { room } = await resolveDouyuRealRid(item.roomId);
-        if (!room) return { status: 'unknown', checkedAt };
+        if (!room) return { status: 'unknown', roomId: item.roomId, checkedAt };
         const status =
           room.show_status === 1
             ? room.videoLoop === 1
@@ -2263,6 +3036,7 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
             : 'offline';
         return {
           status,
+          roomId: item.roomId,
           anchorName: room.nickname,
           title: room.room_name,
           category: (room.second_lvl_name || room.cate_name || '').trim() || undefined,
@@ -2293,12 +3067,13 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
           };
         };
         const info = json?.data;
-        if (json?.code !== 0 || !info) return { status: 'unknown', checkedAt };
+        if (json?.code !== 0 || !info) return { status: 'unknown', roomId: item.roomId, checkedAt };
         const status =
           info.live_status === 1 ? 'live' : info.live_status === 2 ? 'replay' : 'offline';
         const anchorName = await getBilibiliAnchorName(info.uid);
         return {
           status,
+          roomId: item.roomId,
           anchorName,
           title: info.title,
           category: resolveBilibiliCategory(info),
@@ -2308,7 +3083,7 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
 
       case 'douyin': {
         if (!item.roomId || item.roomId === 'home' || !/^\d+$/.test(item.roomId)) {
-          return { status: 'unknown', checkedAt };
+          return { status: 'unknown', roomId: item.roomId, checkedAt };
         }
 
         const queryEnter = async (forceRefreshCookie: boolean) => {
@@ -2347,7 +3122,7 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
         if (!parsed) {
           parsed = await queryEnter(true).catch(() => null);
         }
-        if (!parsed?.data) return { status: 'unknown', checkedAt };
+        if (!parsed?.data) return { status: 'unknown', roomId: item.roomId, checkedAt };
         const room = parsed.data.data?.[0];
         const status = room?.status === 2 ? 'live' : 'offline';
         const category =
@@ -2358,6 +3133,7 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
           ).trim() || undefined;
         return {
           status,
+          roomId: item.roomId,
           anchorName: parsed.data.user?.nickname || room?.owner?.nickname,
           title: room?.title,
           category,
@@ -2365,11 +3141,48 @@ async function checkSingleLiveStatus(item: LiveStatusCheckItem): Promise<LiveRoo
         };
       }
 
+      case 'xiaohongshu': {
+        if (!item.roomId || item.roomId === 'home' || !isValidXiaohongshuRoomId(item.roomId)) {
+          return { status: 'unknown', roomId: item.roomId, checkedAt };
+        }
+        const meta = await fetchXiaohongshuRoomMeta(item.roomId, {
+          allowEndedFastPath: true,
+        });
+        if (meta.kind === 'live' || meta.kind === 'replay') {
+          return {
+            status: meta.kind,
+            roomId: item.roomId,
+            hostId: meta.hostId,
+            anchorName: meta.anchorName,
+            title: meta.title,
+            checkedAt,
+          };
+        }
+        if (meta.kind === 'offline') {
+          return {
+            status: 'offline',
+            roomId: item.roomId,
+            hostId: meta.hostId,
+            anchorName: meta.anchorName,
+            title: meta.title,
+            checkedAt,
+          };
+        }
+        return {
+          status: 'unknown',
+          roomId: item.roomId,
+          hostId: meta.hostId,
+          anchorName: meta.anchorName,
+          title: meta.title,
+          checkedAt,
+        };
+      }
+
       default:
-        return { status: 'unknown', checkedAt };
+        return { status: 'unknown', roomId: item.roomId, checkedAt };
     }
   } catch {
-    return { status: 'unknown', checkedAt };
+    return { status: 'unknown', roomId: item.roomId, checkedAt };
   }
 }
 
@@ -2453,6 +3266,7 @@ async function checkBilibiliStatusesBatch(
           info.live_status === 1 ? 'live' : info.live_status === 2 ? 'replay' : 'offline';
         results[item.id] = {
           status,
+          roomId: item.roomId,
           anchorName: info.uname?.trim() || undefined,
           title: info.title,
           category: resolveBilibiliCategory(info),

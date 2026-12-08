@@ -323,6 +323,7 @@ export function WatchStatsModal({
       id: createUniqueChannelId(item.platform, item.roomId, existingIds),
       platform: item.platform,
       roomId: item.roomId,
+      ...(item.hostId ? { hostId: item.hostId } : {}),
       name: item.displayName,
       group: matchedGroup,
       url: item.url,
@@ -699,7 +700,7 @@ export function WatchStatsModal({
           <div className="ws-panel-card ws-side-panel">
             <div className="ws-side-block">
               <div className="ws-panel-head">
-                <div className="ws-panel-title">四平台时长占比</div>
+                <div className="ws-panel-title">各平台时长占比</div>
                 <span className="ws-readout-sub">
                   {report.streamSeconds > 0
                     ? `共 ${report.watchedStreamerCount} 位主播`
@@ -715,7 +716,8 @@ export function WatchStatsModal({
                         key={p.platform}
                         className="ws-platform-ratio-seg"
                         style={{
-                          width: `${Math.max(2.5, p.sharePct)}%`,
+                          width: `${p.sharePct}%`,
+                          minWidth: '3px',
                           background: p.color,
                         }}
                         title={`${p.name}：${formatWatchDuration(p.seconds, 'full')} (${p.sharePct}%)`}

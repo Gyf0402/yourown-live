@@ -13,6 +13,7 @@ import type {
   PlatformId,
   SendDanmakuResult,
 } from '../shared/types';
+import { supportsDirectDanmaku } from '../shared/platforms';
 import { recordDiagnostic } from './diagnostics';
 import { getNativeCore } from './native-core';
 import { resolveDouyuRealRid } from './stream-extractor';
@@ -719,6 +720,16 @@ export class DanmakuManager {
     }
     this.stopSlot(slotIndex);
 
+    if (!supportsDirectDanmaku(platform)) {
+      this.notifyStatus(
+        slotIndex,
+        'disconnected',
+        platform,
+        '小红书暂不支持直连弹幕，切网页模式可看/发评论'
+      );
+      return { ok: true };
+    }
+
     const token = ++this.seq;
     const entry: ActiveSlotDanmaku = {
       slotIndex,
@@ -809,6 +820,8 @@ export class DanmakuManager {
       case 'douyin':
         await this.connectDouyin(entry);
         break;
+      case 'xiaohongshu':
+        return;
     }
   }
 

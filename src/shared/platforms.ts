@@ -60,6 +60,16 @@ export const PLATFORMS: Record<PlatformId, PlatformMeta> = {
     loginUrl: 'https://live.douyin.com/',
     domainPatterns: ['live.douyin.com', 'douyin.com'],
   },
+  xiaohongshu: {
+    id: 'xiaohongshu',
+    name: '小红书直播',
+    shortName: '小红书',
+    color: '#ff2442',
+    bgTint: 'rgba(255, 36, 66, 0.12)',
+    homeUrl: 'https://www.xiaohongshu.com/livelist',
+    loginUrl: 'https://www.xiaohongshu.com/livelist',
+    domainPatterns: ['xiaohongshu.com', 'xhslink.com'],
+  },
 };
 
 export const PLATFORM_LIST: PlatformMeta[] = [
@@ -67,6 +77,7 @@ export const PLATFORM_LIST: PlatformMeta[] = [
   PLATFORMS.douyu,
   PLATFORMS.bilibili,
   PLATFORMS.douyin,
+  PLATFORMS.xiaohongshu,
 ];
 
 export const WEB_PLATFORM_META: ChannelPlatformMeta = {
@@ -94,8 +105,37 @@ export function isLivePlatform(
     platform === 'huya' ||
     platform === 'douyu' ||
     platform === 'bilibili' ||
+    platform === 'douyin' ||
+    platform === 'xiaohongshu'
+  );
+}
+
+export function supportsDirectDanmaku(
+  platform: ChannelPlatform | null | undefined
+): boolean {
+  return (
+    platform === 'huya' ||
+    platform === 'douyu' ||
+    platform === 'bilibili' ||
     platform === 'douyin'
   );
+}
+
+export function supportsDirectDanmakuSend(
+  platform: ChannelPlatform | null | undefined
+): boolean {
+  return platform === 'bilibili';
+}
+
+export function isValidXiaohongshuRoomId(roomId: string): boolean {
+  return /^\d{12,21}$/.test(roomId.trim());
+}
+
+export function sanitizeXiaohongshuHostId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!/^[a-zA-Z0-9_-]{16,40}$/.test(trimmed)) return undefined;
+  return trimmed.toLowerCase();
 }
 
 export function getChannelPlatformMeta(platform: ChannelPlatform): ChannelPlatformMeta {
@@ -291,6 +331,10 @@ export function buildCanonicalUrl(platform: PlatformId, roomId: string): string 
       return !cleanId || cleanId === 'home'
         ? 'https://live.douyin.com'
         : `https://live.douyin.com/${cleanId}`;
+    case 'xiaohongshu':
+      return !cleanId || cleanId === 'home'
+        ? 'https://www.xiaohongshu.com/livelist'
+        : `https://www.xiaohongshu.com/livestream/${cleanId}`;
   }
 }
 
@@ -442,23 +486,59 @@ export function createUniqueChannelId(
   return `${base}-${seq}`;
 }
 
+export function findMatchingLiveChannel(
+  channels: readonly Channel[],
+  candidate: Pick<Channel, 'platform' | 'roomId' | 'url'> & { hostId?: string }
+): Channel | undefined {
+  const dedupKey = getChannelDedupKey(candidate);
+  const exact = channels.find((c) => getChannelDedupKey(c) === dedupKey);
+  if (exact) return exact;
+
+  if (
+    candidate.platform === 'xiaohongshu' &&
+    candidate.roomId.trim().toLowerCase() !== 'home'
+  ) {
+    const normalizedHostId = sanitizeXiaohongshuHostId(candidate.hostId);
+    if (normalizedHostId) {
+      return channels.find(
+        (c) =>
+          c.platform === 'xiaohongshu' &&
+          c.roomId.trim().toLowerCase() !== 'home' &&
+          sanitizeXiaohongshuHostId(c.hostId) === normalizedHostId
+      );
+    }
+  }
+  return undefined;
+}
+
 export function mergeImportedChannels(
   existingChannels: Channel[],
   importedChannels: Channel[],
   now = Date.now()
 ): { toAdd: Channel[]; added: number; skipped: number } {
   const existingKeys = new Set(existingChannels.map((c) => getChannelDedupKey(c)));
+  const existingXhsHostIds = new Set(
+    existingChannels
+      .filter((c) => c.platform === 'xiaohongshu' && c.roomId.trim().toLowerCase() !== 'home')
+      .map((c) => sanitizeXiaohongshuHostId(c.hostId))
+      .filter((id): id is string => Boolean(id))
+  );
   const existingIds = new Set(existingChannels.map((c) => c.id));
   const toAdd: Channel[] = [];
   let skipped = 0;
 
   for (const ch of importedChannels) {
     const key = getChannelDedupKey(ch);
-    if (existingKeys.has(key)) {
+    const xhsHostId =
+      ch.platform === 'xiaohongshu' && ch.roomId.trim().toLowerCase() !== 'home'
+        ? sanitizeXiaohongshuHostId(ch.hostId)
+        : undefined;
+    if (existingKeys.has(key) || (xhsHostId && existingXhsHostIds.has(xhsHostId))) {
       skipped += 1;
       continue;
     }
     existingKeys.add(key);
+    if (xhsHostId) existingXhsHostIds.add(xhsHostId);
     const nextId = createUniqueChannelId(ch.platform, ch.roomId, existingIds, ch.id, now);
     existingIds.add(nextId);
     toAdd.push(nextId === ch.id ? ch : { ...ch, id: nextId });
@@ -468,7 +548,14 @@ export function mergeImportedChannels(
 }
 
 export function parseBackupChannels(rawChannels: unknown[], now = Date.now()): Channel[] {
-  const validPlatforms = new Set<ChannelPlatform>(['huya', 'douyu', 'bilibili', 'douyin', 'web']);
+  const validPlatforms = new Set<ChannelPlatform>([
+    'huya',
+    'douyu',
+    'bilibili',
+    'douyin',
+    'xiaohongshu',
+    'web',
+  ]);
   const validChannels: Channel[] = [];
 
   rawChannels.forEach((raw, idx) => {
@@ -487,6 +574,15 @@ export function parseBackupChannels(rawChannels: unknown[], now = Date.now()): C
     const rawRoomId = typeof c.roomId === 'string' ? c.roomId.trim() : '';
     const roomId = rawRoomId || (c.platform === 'web' ? buildWebRoomId(url) : '');
     if (!roomId) return;
+    if (
+      c.platform === 'xiaohongshu' &&
+      roomId.toLowerCase() !== 'home' &&
+      !isValidXiaohongshuRoomId(roomId)
+    ) {
+      return;
+    }
+    const hostId =
+      c.platform === 'xiaohongshu' ? sanitizeXiaohongshuHostId(c.hostId) : undefined;
 
     validChannels.push({
       id:
@@ -494,7 +590,8 @@ export function parseBackupChannels(rawChannels: unknown[], now = Date.now()): C
           ? c.id.trim()
           : `${c.platform}-${roomId}-${now}-${idx}`,
       platform: c.platform,
-      roomId,
+      roomId: c.platform === 'xiaohongshu' && roomId.toLowerCase() === 'home' ? 'home' : roomId,
+      ...(hostId ? { hostId } : {}),
       name:
         typeof c.name === 'string' && c.name.trim()
           ? c.name.trim()
@@ -532,7 +629,11 @@ export function suggestWebSiteName(rawUrl: string): string {
       if (host.startsWith('search.')) return 'B站搜索';
       return 'B站';
     }
-    if (host.includes('xiaohongshu.com')) return '小红书';
+    if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com')) {
+      if (path.startsWith('/explore/') || path.startsWith('/discovery/item/')) return '小红书笔记';
+      if (path.startsWith('/user/profile/')) return '小红书主页';
+      return '小红书';
+    }
     if (host.includes('weibo.com') || host.includes('weibo.cn')) return '微博';
     if (host.includes('zhihu.com')) return '知乎';
     if (host.includes('youtube.com') || host === 'youtu.be') return 'YouTube';
@@ -567,7 +668,7 @@ function extractEmbeddedUrl(input: string): string | null {
     return httpMatch[0].replace(/[),.;!?，。；！？]+$/, '');
   }
   const bareDomainMatch = input.match(
-    /(?:[a-z0-9-]+\.)?(?:huya\.com|douyu\.com|douyucdn\.cn|live\.bilibili\.com|bilibili\.com|b23\.tv|live\.douyin\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com|webcast\.amemv\.com)[^\s"'<>，。；！]*/i
+    /(?:[a-z0-9-]+\.)?(?:huya\.com|douyu\.com|douyucdn\.cn|live\.bilibili\.com|bilibili\.com|b23\.tv|live\.douyin\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com|webcast\.amemv\.com|xiaohongshu\.com|xhslink\.com)[^\s"'<>，。；！]*/i
   );
   if (bareDomainMatch) {
     return `https://${bareDomainMatch[0].replace(/[),.;!?，。；！？]+$/, '')}`;
@@ -586,7 +687,9 @@ export function parseLiveInput(
 
   // Extract share title like 【主播名】 when available
   const shareTitleMatch = trimmed.match(/【([^【】]{1,28})】/);
-  const suggestedName = shareTitleMatch ? shareTitleMatch[1].replace(/的(?:斗鱼|虎牙|抖音|B站)?直播间?$/, '').trim() : undefined;
+  const suggestedName = shareTitleMatch
+    ? shareTitleMatch[1].replace(/的(?:斗鱼|虎牙|抖音|B站|小红书)?直播间?$/, '').trim()
+    : undefined;
 
   // 0. Explicit free-web mode: treat any valid URL / bare domain directly as a web bookmark
   if (fallbackPlatform === 'web') {
@@ -607,23 +710,45 @@ export function parseLiveInput(
     };
   }
 
-  // 1. Check prefixed syntax like "hy:660000", "虎牙 660000", "斗鱼房间号：728", "抖音123456"
+  // 1. Check prefixed syntax like "hy:660000", "虎牙 660000", "斗鱼房间号：728", "抖音123456", "小红书 5705..."
   const prefixMatch = trimmed.match(
-    /^(huya|hy|虎牙|douyu|dy|斗鱼|bilibili|bl|b站|bili|douyin|dyin|抖音)(?:直播间?|房间号?|房号)?(?:[\s:：/#]+|(?=\d))([a-zA-Z0-9_.-]+)$/i
+    /^(huya|hy|虎牙|douyu|dy|斗鱼|bilibili|bl|b站|bili|douyin|dyin|抖音|xiaohongshu|xhs|小红书)(?:直播间?|房间号?|房号)?(?:[\s:：/#]+|(?=\d))([a-zA-Z0-9_.-]+)$/i
   );
   if (prefixMatch) {
     const rawPrefix = prefixMatch[1].toLowerCase();
-    const roomId = prefixMatch[2];
+    const rawRoomId = prefixMatch[2].trim();
     let platform: PlatformId = 'huya';
     if (['huya', 'hy', '虎牙'].includes(rawPrefix)) platform = 'huya';
     else if (['douyu', 'dy', '斗鱼'].includes(rawPrefix)) platform = 'douyu';
     else if (['bilibili', 'bl', 'b站', 'bili'].includes(rawPrefix)) platform = 'bilibili';
     else if (['douyin', 'dyin', '抖音'].includes(rawPrefix)) platform = 'douyin';
+    else if (['xiaohongshu', 'xhs', '小红书'].includes(rawPrefix)) platform = 'xiaohongshu';
+
+    if (platform === 'xiaohongshu') {
+      const lowerRoom = rawRoomId.toLowerCase();
+      if (lowerRoom === 'home' || lowerRoom === 'livelist') {
+        return {
+          ok: true,
+          platform: 'xiaohongshu',
+          roomId: 'home',
+          url: buildCanonicalUrl('xiaohongshu', 'home'),
+          suggestedName: suggestedName || '小红书直播广场',
+        };
+      }
+      if (!isValidXiaohongshuRoomId(rawRoomId)) {
+        return {
+          ok: false,
+          needsPlatform: false,
+          reason: '小红书房间号需为 12–21 位数字，或直接粘贴直播分享链接 / xhslink 短链',
+        };
+      }
+    }
+
     return {
       ok: true,
       platform,
-      roomId,
-      url: buildCanonicalUrl(platform, roomId),
+      roomId: rawRoomId,
+      url: buildCanonicalUrl(platform, rawRoomId),
       suggestedName,
     };
   }
@@ -849,6 +974,75 @@ export function parseLiveInput(
         };
       }
 
+      // Xiaohongshu share short links (xhslink.com) -> server-side 302 resolve to inspect final landing path
+      if (host === 'xhslink.com' || host.endsWith('.xhslink.com')) {
+        return {
+          ok: false,
+          needsPlatform: false,
+          needsShortResolve: true,
+          shortUrl: extractedUrl,
+          platformHint: 'xiaohongshu',
+          suggestedName,
+          reason: '正在解析小红书分享短链...',
+        };
+      }
+
+      // Xiaohongshu Web URLs:
+      // - /livestream/{roomId}, /livestream/{alias}/{roomId}, /livestream/{roomId}/{alias}, /hina/livestream/{roomId} -> Xiaohongshu Live (preserve full landing URL incl. xsec_token!)
+      // - /livelist -> Xiaohongshu Live Plaza ('home')
+      // - /, /explore/..., /discovery/item/..., /user/profile/... -> Free Web!
+      if (host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com')) {
+        const firstLower = (segments[0] || '').toLowerCase();
+        if (firstLower === 'livelist') {
+          return {
+            ok: true,
+            platform: 'xiaohongshu',
+            roomId: 'home',
+            url: buildCanonicalUrl('xiaohongshu', 'home'),
+            suggestedName: suggestedName || '小红书直播广场',
+          };
+        }
+
+        const liveStreamIdx =
+          firstLower === 'livestream'
+            ? 0
+            : firstLower === 'hina' && (segments[1] || '').toLowerCase() === 'livestream'
+              ? 1
+              : -1;
+        if (liveStreamIdx !== -1) {
+          const rest = segments.slice(liveStreamIdx + 1);
+          let xhsRoomId: string | null = null;
+          if (rest.length === 1 && isValidXiaohongshuRoomId(rest[0])) {
+            xhsRoomId = rest[0];
+          } else if (rest.length === 2) {
+            const firstValid = isValidXiaohongshuRoomId(rest[0]);
+            const secondValid = isValidXiaohongshuRoomId(rest[1]);
+            if (firstValid && !secondValid) xhsRoomId = rest[0];
+            else if (!firstValid && secondValid) xhsRoomId = rest[1];
+          }
+          if (xhsRoomId) {
+            const preserved = new URL(parsed.toString());
+            preserved.protocol = 'https:';
+            preserved.hash = '';
+            return {
+              ok: true,
+              platform: 'xiaohongshu',
+              roomId: xhsRoomId,
+              url: preserved.toString(),
+              suggestedName,
+            };
+          }
+        }
+
+        return {
+          ok: true,
+          platform: 'web',
+          roomId: buildWebRoomId(extractedUrl),
+          url: extractedUrl,
+          suggestedName: suggestedName || suggestWebSiteName(extractedUrl),
+        };
+      }
+
       // Any other valid HTTP(S) website -> free web!
       return {
         ok: true,
@@ -865,6 +1059,25 @@ export function parseLiveInput(
   // 3. Bare room ID (allow dots for Douyin custom IDs)
   if (/^[a-zA-Z0-9_.-]{1,40}$/.test(trimmed)) {
     if (fallbackPlatform && isLivePlatform(fallbackPlatform)) {
+      if (fallbackPlatform === 'xiaohongshu') {
+        const lower = trimmed.toLowerCase();
+        if (lower === 'home' || lower === 'livelist') {
+          return {
+            ok: true,
+            platform: 'xiaohongshu',
+            roomId: 'home',
+            url: buildCanonicalUrl('xiaohongshu', 'home'),
+            suggestedName: suggestedName || '小红书直播广场',
+          };
+        }
+        if (!isValidXiaohongshuRoomId(trimmed)) {
+          return {
+            ok: false,
+            needsPlatform: false,
+            reason: '小红书房间号需为 12–21 位纯数字，或直接粘贴直播间链接 / xhslink 短链',
+          };
+        }
+      }
       return {
         ok: true,
         platform: fallbackPlatform,
@@ -885,13 +1098,43 @@ export function parseLiveInput(
   return { ok: false, needsPlatform: false, reason: '无法识别的链接或房间号' };
 }
 
+function matchesDomainBoundary(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 export function detectPlatformFromUrl(url: string): PlatformId | null {
-  const lower = url.toLowerCase();
-  if (lower.includes('huya.com')) return 'huya';
-  if (lower.includes('douyu.com')) return 'douyu';
-  if (lower.includes('bilibili.com')) return 'bilibili';
-  if (lower.includes('douyin.com') || lower.includes('iesdouyin.com') || lower.includes('amemv.com')) {
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  let host = '';
+  try {
+    host = new URL(trimmed).hostname.toLowerCase();
+  } catch {
+    const normalized = normalizeWebUrl(trimmed);
+    if (!normalized) return null;
+    try {
+      host = new URL(normalized).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  if (!host) return null;
+  if (matchesDomainBoundary(host, 'huya.com')) return 'huya';
+  if (matchesDomainBoundary(host, 'douyu.com')) return 'douyu';
+  if (matchesDomainBoundary(host, 'bilibili.com') || matchesDomainBoundary(host, 'b23.tv')) {
+    return 'bilibili';
+  }
+  if (
+    matchesDomainBoundary(host, 'douyin.com') ||
+    matchesDomainBoundary(host, 'iesdouyin.com') ||
+    matchesDomainBoundary(host, 'amemv.com')
+  ) {
     return 'douyin';
+  }
+  if (
+    matchesDomainBoundary(host, 'xiaohongshu.com') ||
+    matchesDomainBoundary(host, 'xhslink.com')
+  ) {
+    return 'xiaohongshu';
   }
   return null;
 }
@@ -936,5 +1179,15 @@ export const SAMPLE_CHANNELS: Channel[] = [
     url: 'https://live.douyin.com',
     pinned: false,
     createdAt: 4,
+  },
+  {
+    id: 'sample-xhs-home',
+    platform: 'xiaohongshu',
+    roomId: 'home',
+    name: '小红书直播广场',
+    group: '综合',
+    url: 'https://www.xiaohongshu.com/livelist',
+    pinned: false,
+    createdAt: 5,
   },
 ];

@@ -48,6 +48,7 @@ import { WatchStatsDiskPersistence } from './watch-stats-persistence';
 import {
   checkLiveStatuses,
   cleanupStreamExtractor,
+  enrichXiaohongshuRoomMeta,
   resolveDirectStream,
   resolveDouyuRealRid,
 } from './stream-extractor';
@@ -257,6 +258,11 @@ function savePersistedState(state: PersistedState): Promise<void> {
   return saveQueue;
 }
 
+function cookieDomainMatches(cookieDomain: string | undefined, domainKeyword: string): boolean {
+  const clean = (cookieDomain || '').toLowerCase().replace(/^\./, '');
+  return clean === domainKeyword || clean.endsWith(`.${domainKeyword}`);
+}
+
 async function computeAuthStatus(): Promise<AuthStatusMap> {
   const liveSession = session.fromPartition(LIVEHUB_PARTITION);
   const cookies = await liveSession.cookies.get({});
@@ -264,7 +270,7 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
   const findCookie = (domainKeyword: string, names: string[]) =>
     cookies.find(
       (c) =>
-        (c.domain || '').toLowerCase().includes(domainKeyword) &&
+        cookieDomainMatches(c.domain, domainKeyword) &&
         names.includes(c.name) &&
         Boolean(c.value)
     );
@@ -282,6 +288,7 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
     'uid_tt',
   ]);
   const douyinUid = findCookie('douyin.com', ['uid_tt'])?.value;
+  const xhsCookie = findCookie('xiaohongshu.com', ['web_session']);
 
   const decodeSafe = (val?: string) => {
     if (!val) return undefined;
@@ -308,6 +315,10 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
     douyin: {
       loggedIn: Boolean(douyinCookie),
       accountHint: douyinCookie ? (douyinUid ? '账号已登录' : '已验证') : undefined,
+    },
+    xiaohongshu: {
+      loggedIn: Boolean(xhsCookie),
+      accountHint: xhsCookie ? '账号已登录' : undefined,
     },
   };
 }
@@ -395,6 +406,7 @@ const AUTH_COOKIE_NAMES_BY_PLATFORM: Record<PlatformId, Set<string>> = {
   douyu: new Set(['acf_auth', 'dy_auth', 'acf_uid', 'acf_username']),
   bilibili: new Set(['SESSDATA', 'DedeUserID']),
   douyin: new Set(['sessionid', 'sessionid_ss', 'sid_tt', 'uid_tt']),
+  xiaohongshu: new Set(['web_session']),
 };
 
 let mobileHeaderHookWide = false;
@@ -517,10 +529,11 @@ function configureLiveSession(): void {
     if (removed && cause === 'overwrite') return;
     const domain = (cookie.domain || '').toLowerCase();
     let changedPlatform: PlatformId | undefined;
-    if (domain.includes('huya.com')) changedPlatform = 'huya';
-    else if (domain.includes('douyu.com')) changedPlatform = 'douyu';
-    else if (domain.includes('bilibili.com')) changedPlatform = 'bilibili';
-    else if (domain.includes('douyin.com')) changedPlatform = 'douyin';
+    if (cookieDomainMatches(domain, 'huya.com')) changedPlatform = 'huya';
+    else if (cookieDomainMatches(domain, 'douyu.com')) changedPlatform = 'douyu';
+    else if (cookieDomainMatches(domain, 'bilibili.com')) changedPlatform = 'bilibili';
+    else if (cookieDomainMatches(domain, 'douyin.com')) changedPlatform = 'douyin';
+    else if (cookieDomainMatches(domain, 'xiaohongshu.com')) changedPlatform = 'xiaohongshu';
     if (changedPlatform && AUTH_COOKIE_NAMES_BY_PLATFORM[changedPlatform].has(cookie.name)) {
       notifyAuthStatusChanged(changedPlatform);
     }
@@ -1256,17 +1269,26 @@ app.on('web-contents-created', (_event, contents) => {
           });
           return { action: 'deny' };
         }
+        const hostAndPath = `${parsed.hostname}${parsed.pathname}`.toLowerCase();
         const isAuthUrl =
-          /passport|login|oauth|qr|ptlogin|open\.weixin|graph\.qq|sso/i.test(url);
+          /(?:^|[./_-])(?:passport|login|oauth|qrcode|ptlogin|sso)(?:$|[./_-])|open\.weixin\.qq\.com|graph\.qq\.com/i.test(
+            hostAndPath
+          );
         if (isAuthUrl) {
           const detected =
             detectPlatformFromUrl(url) ?? detectPlatformFromUrl(currentHref) ?? undefined;
-          const isThirdPartyOAuth = /open\.weixin\.qq\.com|graph\.qq\.com|ptlogin/i.test(url);
+          const isThirdPartyOAuth = /open\.weixin\.qq\.com|graph\.qq\.com|ptlogin/i.test(
+            hostAndPath
+          );
           openAuthPopupWindow(url, undefined, detected, isThirdPartyOAuth);
           return { action: 'deny' };
         }
         // Navigate in-place if it's a valid live room link, deny random promo tabs
-        if (/huya\.com|douyu\.com|bilibili\.com|douyin\.com/i.test(parsed.hostname)) {
+        if (
+          /(?:^|\.)(?:huya\.com|douyu\.com|bilibili\.com|douyin\.com|xiaohongshu\.com)$/i.test(
+            parsed.hostname
+          )
+        ) {
           setImmediate(() => {
             if (!contents.isDestroyed()) {
               void contents.loadURL(url, loadOpts).catch(() => {});
@@ -1566,8 +1588,8 @@ app.whenReady().then(async () => {
     if (!meta) return computeAuthStatus();
     const cookies = await liveSession.cookies.get({});
     for (const cookie of cookies) {
-      const domain = cookie.domain?.replace(/^\./, '') || '';
-      if (meta.domainPatterns.some((pattern) => domain.includes(pattern))) {
+      const domain = (cookie.domain?.replace(/^\./, '') || '').toLowerCase();
+      if (meta.domainPatterns.some((pattern) => cookieDomainMatches(domain, pattern))) {
         const scheme = cookie.secure ? 'https' : 'http';
         const cookieUrl = `${scheme}://${domain}${cookie.path || '/'}`;
         await liveSession.cookies.remove(cookieUrl, cookie.name);
@@ -1648,6 +1670,18 @@ async function resolveShortLiveInput(
         return initial;
       }
     }
+    if (initial.platform === 'xiaohongshu' && initial.roomId !== 'home') {
+      try {
+        const enriched = await enrichXiaohongshuRoomMeta(initial.roomId);
+        return {
+          ...initial,
+          ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
+          suggestedName: initial.suggestedName || enriched?.anchorName,
+        };
+      } catch {
+        return initial;
+      }
+    }
     return initial;
   }
   if (!initial.needsShortResolve || !initial.shortUrl) {
@@ -1664,10 +1698,15 @@ async function resolveShortLiveInput(
   const timeout = setTimeout(() => controller.abort(), 7500);
   try {
     // Follow redirects step-by-step so offline Douyin rooms don't silently lose room_id/web_rid by redirecting to live.douyin.com/
+    const maxHops = 8;
     const visitedUrls: string[] = [initial.shortUrl];
+    const seenUrls = new Set<string>([initial.shortUrl]);
     let currentUrl = initial.shortUrl;
     let lastResp: Response | null = null;
-    for (let hop = 0; hop < 8; hop++) {
+    let redirectLoopDetected = false;
+    let redirectExhausted = false;
+
+    for (let hop = 0; hop < maxHops; hop++) {
       const resp = await fetch(currentUrl, {
         redirect: 'manual',
         signal: controller.signal,
@@ -1680,7 +1719,20 @@ async function resolveShortLiveInput(
       const loc = resp.headers.get('location');
       if (resp.status >= 300 && resp.status < 400 && loc) {
         try {
-          const nextUrl = new URL(loc, currentUrl).toString();
+          const nextParsed = new URL(loc, currentUrl);
+          if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+            break;
+          }
+          const nextUrl = nextParsed.toString();
+          if (seenUrls.has(nextUrl)) {
+            redirectLoopDetected = true;
+            break;
+          }
+          if (hop === maxHops - 1) {
+            redirectExhausted = true;
+            break;
+          }
+          seenUrls.add(nextUrl);
           visitedUrls.push(nextUrl);
           currentUrl = nextUrl;
           continue;
@@ -1692,13 +1744,79 @@ async function resolveShortLiveInput(
     }
 
     const finalUrl = currentUrl;
-    // Check visited URLs (preferring specific live room URLs first; NEVER accept Douyin plaza 'home' as a short-link match!)
+
+    // Xiaohongshu short links (xhslink.com): strictly classify by the verified final landing URL
+    // so intermediate redirects or non-live note links (/explore/...) are never misclassified.
+    let finalHost = '';
+    try {
+      finalHost = new URL(finalUrl).hostname.toLowerCase();
+    } catch {
+      finalHost = '';
+    }
+    const isXhsFlow =
+      initial.platformHint === 'xiaohongshu' ||
+      cookieDomainMatches(finalHost, 'xiaohongshu.com') ||
+      cookieDomainMatches(finalHost, 'xhslink.com');
+
+    if (isXhsFlow) {
+      await lastResp?.body?.cancel().catch(() => {});
+      if (redirectLoopDetected || redirectExhausted) {
+        return {
+          ok: false,
+          needsPlatform: false,
+          reason: '小红书分享短链跳转异常（重定向过多或循环），请粘贴直播间网页链接',
+        };
+      }
+      if (
+        !finalHost ||
+        cookieDomainMatches(finalHost, 'xhslink.com') ||
+        (lastResp && lastResp.status >= 400)
+      ) {
+        return {
+          ok: false,
+          needsPlatform: false,
+          reason: '该小红书分享短链已失效或无法访问，请重新复制最新直播链接',
+        };
+      }
+
+      const finalParsed = parseLiveInput(finalUrl);
+      if (finalParsed.ok && finalParsed.platform === 'xiaohongshu') {
+        if (finalParsed.roomId !== 'home') {
+          const enriched = await enrichXiaohongshuRoomMeta(finalParsed.roomId).catch(() => null);
+          return {
+            ...finalParsed,
+            ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
+            suggestedName:
+              finalParsed.suggestedName || initial.suggestedName || enriched?.anchorName,
+          };
+        }
+        return {
+          ...finalParsed,
+          suggestedName: finalParsed.suggestedName || initial.suggestedName,
+        };
+      }
+
+      if (finalParsed.ok && finalParsed.platform === 'web') {
+        return {
+          ...finalParsed,
+          suggestedName: initial.suggestedName || finalParsed.suggestedName,
+        };
+      }
+
+      return {
+        ok: false,
+        needsPlatform: false,
+        reason: '未能识别该小红书链接目标，请粘贴直播间链接或自由网页地址',
+      };
+    }
+
+    // Check visited URLs (preferring specific live room URLs first; NEVER accept plaza 'home' as a short-link match!)
     for (let i = visitedUrls.length - 1; i >= 0; i--) {
       const candidate = parseLiveInput(visitedUrls[i], initial.platformHint);
       if (
         candidate.ok &&
         isLivePlatform(candidate.platform) &&
-        !(candidate.platform === 'douyin' && candidate.roomId === 'home')
+        candidate.roomId !== 'home'
       ) {
         if (candidate.platform === 'douyu') {
           const resolved = await resolveDouyuRealRid(candidate.roomId).catch(() => null);

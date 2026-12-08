@@ -5,8 +5,10 @@ import {
   getStreamerWatchKey,
   recordWatchElapsed,
   removeStreamerFromWatchStats,
+  resolveStreamerMemberKeys,
   sanitizeWatchStatsStore,
 } from './watch-stats';
+import { sanitizeXiaohongshuHostId } from './platforms';
 import type {
   ActiveWatchPaneInput,
   ActiveWatchSessionState,
@@ -313,6 +315,17 @@ export class WatchStatsTracker {
     }
 
     this.activeSlots.set(slotIndex, next);
+    if (this.hydrated && nextKey && next.platform === 'xiaohongshu') {
+      const cleanHost = sanitizeXiaohongshuHostId(next.hostId);
+      const existingRec = this.store.streamers[nextKey];
+      if (cleanHost && existingRec && !existingRec.hostId) {
+        existingRec.hostId = cleanHost;
+        this.historyRevision += 1;
+        this.mutationSeq += 1;
+        this.refreshLookupAndNotifySummary(now);
+        this.notifyRealtime();
+      }
+    }
     this.syncTicker(now);
     if (prevKey !== nextKey) {
       this.refreshLookupAndNotifySummary(now);
@@ -360,13 +373,16 @@ export class WatchStatsTracker {
     const now = this.nowFn();
     this.settleCurrentTick(now);
     const normKey = streamerKey.trim().toLowerCase();
+    const removedKeys = resolveStreamerMemberKeys(this.store, normKey);
     this.store = removeStreamerFromWatchStats(this.store, normKey, now);
-    this.sessionMap.delete(normKey);
+    for (const k of removedKeys) {
+      this.sessionMap.delete(k);
+    }
     this.unmergedRecoveryTicks = this.unmergedRecoveryTicks
       .map((t) => ({
         ...t,
         panes: t.panes.filter(
-          (p) => getStreamerWatchKey(p.platform, p.roomId) !== normKey
+          (p) => !removedKeys.has(getStreamerWatchKey(p.platform, p.roomId))
         ),
       }))
       .filter((t) => t.panes.length > 0);

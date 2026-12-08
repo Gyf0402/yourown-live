@@ -17,13 +17,23 @@ let lastQualityUrl = '';
 let lastProbedUrl = '';
 let lastEmittedJson = '';
 
+function matchesDomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 function detectPlatform(): PlatformId | null {
   const host = window.location.hostname.toLowerCase();
-  if (host.includes('huya.com')) return 'huya';
-  if (host.includes('douyu.com')) return 'douyu';
-  if (host.includes('bilibili.com')) return 'bilibili';
-  if (host.includes('douyin.com')) return 'douyin';
+  if (matchesDomain(host, 'huya.com')) return 'huya';
+  if (matchesDomain(host, 'douyu.com')) return 'douyu';
+  if (matchesDomain(host, 'bilibili.com')) return 'bilibili';
+  if (matchesDomain(host, 'douyin.com')) return 'douyin';
+  if (matchesDomain(host, 'xiaohongshu.com')) return 'xiaohongshu';
   return null;
+}
+
+function isXiaohongshuLiveRoomDoc(doc: Document): boolean {
+  const path = (doc.location?.pathname || window.location.pathname || '').toLowerCase();
+  return path.startsWith('/livestream/') || path.startsWith('/hina/livestream/');
 }
 
 const PURIFY_CSS = `
@@ -315,6 +325,18 @@ html[data-livehub-danmaku="0"][data-livehub-platform="douyin"] xg-danmu,
 html[data-livehub-danmaku="0"][data-livehub-platform="douyin"] .xgplayer-danmu {
   opacity: 0 !important;
   pointer-events: none !important;
+}
+
+/* ---------------- XIAOHONGSHU (AdBlock + Pure) ---------------- */
+html[data-livehub-adblock="1"][data-livehub-platform="xiaohongshu"] [class*="app-download"],
+html[data-livehub-adblock="1"][data-livehub-platform="xiaohongshu"] [class*="download-guide"],
+html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] header,
+html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] .header-container,
+html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] [class*="side-bar"],
+html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] [class*="sidebar"],
+html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] [class*="chat-container"],
+html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] [class*="comment-container"] {
+  display: none !important;
 }
 `;
 
@@ -676,6 +698,7 @@ async function discoverGroups(): Promise<{
     douyu: ['[class*="rate"] ul li', '[class*="menu-"] li'],
     bilibili: ['.quality-wrap .list-it', '.quality-panel .item', '.quality-list li'],
     douyin: ['.xgplayer-definition ul li', '[data-e2e="quality-list"] li', '.gear .item', '[class*="clarity"] [class*="item"]'],
+    xiaohongshu: ['[class*="quality"] li', '[class*="clarity"] [class*="item"]', '.xgplayer-definition ul li'],
   };
 
   const lineSelectorsByPlatform: Record<PlatformId, string[]> = {
@@ -683,6 +706,7 @@ async function discoverGroups(): Promise<{
     douyu: ['[class*="line"] ul li', '[class*="cdn"] li'],
     bilibili: ['.line-wrap .list-it', '[class*="line-list"] li'],
     douyin: ['.xgplayer-line ul li', '[class*="line-list"] li'],
+    xiaohongshu: ['[class*="line"] li', '.xgplayer-line ul li'],
   };
 
   let qualityGroup: DiscoveredGroup | null = null;
@@ -899,6 +923,30 @@ function tagPlayerRootInDoc(doc: Document, platform: PlatformId): void {
     if (!candidate) {
       candidate = players[0] || doc.querySelector('[data-e2e="living-container"]') || null;
     }
+  } else if (platform === 'xiaohongshu') {
+    if (!isXiaohongshuLiveRoomDoc(doc)) {
+      doc
+        .querySelectorAll('[data-livehub-player-root="1"]')
+        .forEach((el) => el.removeAttribute('data-livehub-player-root'));
+      return;
+    }
+    const videos = Array.from(doc.querySelectorAll<HTMLVideoElement>('video'));
+    let activeVid: HTMLVideoElement | null = null;
+    let bestArea = -1;
+    for (const v of videos) {
+      const r = v.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        activeVid = v;
+      }
+    }
+    candidate =
+      activeVid?.closest(
+        '.xgplayer, [class*="player-container"], [class*="live-player"], [class*="video-container"]'
+      ) ||
+      activeVid?.parentElement ||
+      null;
   }
 
   if (candidate && candidate.getAttribute('data-livehub-player-root') !== '1') {
@@ -1018,6 +1066,19 @@ function applyConfigAttributes(forceResize = false): void {
   for (const doc of getPlayerDocuments()) {
     const root = doc.documentElement;
     if (!root) continue;
+
+    // Never apply overflow-hidden / pure player lock on Xiaohongshu Live Plaza (/livelist) or non-room SPA pages
+    const isNonRoomXhsPage = platform === 'xiaohongshu' && !isXiaohongshuLiveRoomDoc(doc);
+    if (isNonRoomXhsPage) {
+      root.removeAttribute('data-livehub-pure');
+      doc
+        .querySelectorAll('[data-livehub-player-root="1"]')
+        .forEach((el) => el.removeAttribute('data-livehub-player-root'));
+      if (platform && root.getAttribute('data-livehub-platform') !== platform) {
+        root.setAttribute('data-livehub-platform', platform);
+      }
+      continue;
+    }
 
     if (platform && root.getAttribute('data-livehub-platform') !== platform) {
       root.setAttribute('data-livehub-platform', platform);

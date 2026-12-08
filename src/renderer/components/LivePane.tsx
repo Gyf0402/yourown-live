@@ -12,6 +12,7 @@ import {
   Minimize2,
   Monitor,
   MonitorPlay,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
@@ -26,12 +27,14 @@ import {
   PLATFORM_LIST,
   PLATFORMS,
   QUICK_WEB_PRESETS,
+  createUniqueChannelId,
   detectPlatformFromUrl,
   formatWebUrlLabel,
   getChannelPlatformMeta,
   isLivePlatform,
   normalizeWebUrl,
   parseLiveInput,
+  supportsDirectDanmaku,
 } from '../../shared/platforms';
 import type {
   AuthStatusMap,
@@ -345,14 +348,23 @@ interface LivePaneProps {
   onToggleMaximize: (slotIndex: number) => void;
   onToggleFullscreen: (slotIndex: number) => void;
   onWebviewHtmlFullscreenChange: (slotIndex: number, entering: boolean) => void;
-  onDetectedCategory?: (channelId: string, category: string, title?: string, anchorName?: string) => void;
+  onDetectedCategory?: (
+    channelId: string,
+    roomId: string,
+    category?: string,
+    title?: string,
+    anchorName?: string,
+    hostId?: string
+  ) => void;
+  onBookmarkFromPane?: (channel: Channel, slotIndex: number) => void;
   onSelectPane: (slotIndex: number) => void;
   onLoadUrlInPane: (
     slotIndex: number,
     url: string,
     title?: string,
     channelId?: string | null,
-    explicitPlatform?: ChannelPlatform | null
+    explicitPlatform?: ChannelPlatform | null,
+    modeOverride?: PaneViewMode
   ) => void;
   onLoadChannelInPane: (slotIndex: number, channel: Channel) => void;
   onSelectChannelId: (slotIndex: number, channelId: string) => void;
@@ -404,6 +416,7 @@ export const LivePane = memo(function LivePane({
   onToggleFullscreen,
   onWebviewHtmlFullscreenChange,
   onDetectedCategory,
+  onBookmarkFromPane,
   onSelectPane,
   onLoadUrlInPane,
   onLoadChannelInPane,
@@ -476,6 +489,12 @@ export const LivePane = memo(function LivePane({
   const isMediaActivelyPlayingRef = useRef(false);
   const liveGuestUrlRef = useRef(pane.url || '');
   const liveGuestTitleRef = useRef('');
+  const [guestLiveRoom, setGuestLiveRoom] = useState<{
+    platform: PlatformId;
+    roomId: string;
+    url: string;
+  } | null>(null);
+  const [bookmarkingRoom, setBookmarkingRoom] = useState(false);
   const directHeartbeatWatchdogRef = useRef<number | null>(null);
   const syncWatchTrackerRef = useRef<() => void>(() => {});
 
@@ -614,6 +633,7 @@ export const LivePane = memo(function LivePane({
       slotIndex: pane.slotIndex,
       platform: trackedTarget.platform,
       roomId: trackedTarget.roomId,
+      hostId: sameRoomAsPane ? directStream?.hostId : undefined,
       channelId: sameRoomAsPane ? pane.channelId : null,
       displayName,
       title: sameRoomAsPane ? directStream?.title : liveGuestTitleRef.current || undefined,
@@ -635,6 +655,7 @@ export const LivePane = memo(function LivePane({
     parsedTarget?.platform,
     parsedTarget?.roomId,
     directStream?.ok,
+    directStream?.hostId,
     directStream?.anchorName,
     directStream?.title,
     directStream?.category,
@@ -698,6 +719,8 @@ export const LivePane = memo(function LivePane({
     setWebAddressInput(pane.url || '');
     liveGuestUrlRef.current = pane.url || '';
     liveGuestTitleRef.current = '';
+    setGuestLiveRoom(null);
+    setBookmarkingRoom(false);
     setWebAddressFocused(false);
     setWebCanGoBack(false);
     setWebCanGoForward(false);
@@ -832,6 +855,19 @@ export const LivePane = memo(function LivePane({
       return;
     }
 
+    if (!supportsDirectDanmaku(parsedTarget.platform)) {
+      setDanmakuStatus({
+        slotIndex: pane.slotIndex,
+        state: 'disconnected',
+        platform: parsedTarget.platform,
+        message: '小红书暂不支持直连弹幕，切网页模式可看/发评论',
+      });
+      if (typeof window.livehub?.stopDanmaku === 'function') {
+        void window.livehub.stopDanmaku(pane.slotIndex);
+      }
+      return;
+    }
+
     const unsubStatus = subscribeSlotDanmakuStatus(pane.slotIndex, (ev) => {
       setDanmakuStatus(ev);
     });
@@ -926,8 +962,19 @@ export const LivePane = memo(function LivePane({
               onUpdateTitleRef.current(pane.slotIndex, displayTitle);
             }
           }
-          if (res.ok && res.category && pane.channelId) {
-            onDetectedCategoryRef.current?.(pane.channelId, res.category, res.title, res.anchorName);
+          if (
+            pane.channelId &&
+            parsedTarget &&
+            (res.category || res.hostId || res.anchorName)
+          ) {
+            onDetectedCategoryRef.current?.(
+              pane.channelId,
+              parsedTarget.roomId,
+              res.category,
+              res.title,
+              res.anchorName,
+              res.hostId
+            );
           }
           const pendingQ = pendingQualityRef.current;
           pendingQualityRef.current = null;
@@ -1182,6 +1229,27 @@ export const LivePane = memo(function LivePane({
       const nextResolved = resolveTrackedLiveTarget(nextUrl, pane.url, pane.platform);
       const roomChanged = (prevResolved?.key ?? null) !== (nextResolved?.key ?? null);
 
+      const parsedGuest = parseLiveInput(nextUrl, pane.platform ?? undefined);
+      if (parsedGuest.ok && isLivePlatform(parsedGuest.platform) && parsedGuest.roomId !== 'home') {
+        const guestPlatform: PlatformId = parsedGuest.platform;
+        const guestRoomId = parsedGuest.roomId;
+        const guestUrl = parsedGuest.url;
+        setGuestLiveRoom((cur) =>
+          cur &&
+          cur.platform === guestPlatform &&
+          cur.roomId === guestRoomId &&
+          cur.url === guestUrl
+            ? cur
+            : {
+                platform: guestPlatform,
+                roomId: guestRoomId,
+                url: guestUrl,
+              }
+        );
+      } else {
+        setGuestLiveRoom(null);
+      }
+
       liveGuestUrlRef.current = nextUrl;
       if (roomChanged) {
         liveGuestTitleRef.current = '';
@@ -1298,11 +1366,15 @@ export const LivePane = memo(function LivePane({
           handleLiveGuestUrlChange(meta.url, false);
         }
         const cleanMetaTitle = meta.title?.trim() || '';
-        const isDouyinPlazaFallback =
-          pane.platform === 'douyin' &&
-          parsedTarget?.roomId !== 'home' &&
-          /^(抖音直播广场|抖音直播|直播广场|抖音-记录美好生活)$/i.test(cleanMetaTitle);
-        if (cleanMetaTitle && !isDouyinPlazaFallback) {
+        const isPlazaOrGenericFallback =
+          (pane.platform === 'douyin' &&
+            parsedTarget?.roomId !== 'home' &&
+            /^(抖音直播广场|抖音直播|直播广场|抖音-记录美好生活)$/i.test(cleanMetaTitle)) ||
+          (pane.platform === 'xiaohongshu' &&
+            /^(小红书|小红书直播|小红书直播广场|小红书\s*-\s*你的生活指南)$/i.test(
+              cleanMetaTitle
+            ));
+        if (cleanMetaTitle && !isPlazaOrGenericFallback) {
           liveGuestTitleRef.current = cleanMetaTitle;
           syncWatchTrackerRef.current();
           onUpdateTitleRef.current(pane.slotIndex, cleanMetaTitle);
@@ -1448,9 +1520,15 @@ export const LivePane = memo(function LivePane({
     if (quickResolving) return;
     const syncRes = parseLiveInput(quickInput);
     if (syncRes.ok) {
-      if (syncRes.platform === 'douyu' && typeof window.livehub?.resolveLiveInput === 'function') {
+      const needsEnrich =
+        (syncRes.platform === 'douyu' ||
+          (syncRes.platform === 'xiaohongshu' && syncRes.roomId !== 'home')) &&
+        typeof window.livehub?.resolveLiveInput === 'function';
+      if (needsEnrich) {
         setQuickResolving(true);
-        setQuickError('正在解析斗鱼真实房间号...');
+        setQuickError(
+          syncRes.platform === 'douyu' ? '正在解析斗鱼真实房间号...' : '正在获取小红书直播间信息...'
+        );
         try {
           const resolved = await window.livehub.resolveLiveInput(quickInput);
           if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
@@ -1529,11 +1607,23 @@ export const LivePane = memo(function LivePane({
 
   const handleQuickPickPlatform = async (platform: PlatformId) => {
     if (!quickPendingRoomId || quickResolving) return;
-    if (platform === 'douyu' && typeof window.livehub?.resolveLiveInput === 'function') {
+    if (platform === 'xiaohongshu') {
+      const check = parseLiveInput(quickPendingRoomId, 'xiaohongshu');
+      if (!check.ok) {
+        setQuickError(check.reason);
+        return;
+      }
+    }
+    if (
+      (platform === 'douyu' || platform === 'xiaohongshu') &&
+      typeof window.livehub?.resolveLiveInput === 'function'
+    ) {
       setQuickResolving(true);
-      setQuickError('正在解析斗鱼真实房间号...');
+      setQuickError(
+        platform === 'douyu' ? '正在解析斗鱼真实房间号...' : '正在获取小红书直播间信息...'
+      );
       try {
-        const resolved = await window.livehub.resolveLiveInput(quickPendingRoomId, 'douyu');
+        const resolved = await window.livehub.resolveLiveInput(quickPendingRoomId, platform);
         if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
           setQuickError(null);
           setQuickPendingRoomId(null);
@@ -1564,6 +1654,76 @@ export const LivePane = memo(function LivePane({
         null,
         res.platform
       );
+    } else {
+      setQuickError(res.reason);
+    }
+  };
+
+  const freeWebDetectedLiveRoom = useMemo(() => {
+    if (!isWebPane || !webCurrentUrl) return null;
+    const p = parseLiveInput(webCurrentUrl);
+    if (p.ok && isLivePlatform(p.platform) && p.roomId !== 'home') {
+      return { platform: p.platform, roomId: p.roomId, url: p.url };
+    }
+    return null;
+  }, [isWebPane, webCurrentUrl]);
+
+  const isPlazaPane = parsedTarget?.roomId === 'home';
+  const activeNavigatedGuestRoom =
+    !isWebPane &&
+    !useDirectStream &&
+    guestLiveRoom &&
+    (isPlazaPane || guestLiveRoom.roomId !== parsedTarget?.roomId)
+      ? guestLiveRoom
+      : null;
+
+  const handleBookmarkNavigatedRoom = async () => {
+    if (!activeNavigatedGuestRoom || !onBookmarkFromPane || bookmarkingRoom) return;
+    setBookmarkingRoom(true);
+    try {
+      let hostId: string | undefined;
+      let suggestedName: string | undefined;
+      let finalUrl = activeNavigatedGuestRoom.url;
+      if (typeof window.livehub?.resolveLiveInput === 'function') {
+        const resolved = await window.livehub
+          .resolveLiveInput(activeNavigatedGuestRoom.url, activeNavigatedGuestRoom.platform)
+          .catch(() => null);
+        if (resolved?.ok && resolved.url) {
+          finalUrl = resolved.url;
+          hostId = resolved.hostId;
+          suggestedName = resolved.suggestedName;
+        }
+      }
+      const cleanGuestTitle = liveGuestTitleRef.current
+        .replace(/的小红书直播间$|的抖音直播间$|\s*-\s*小红书$/g, '')
+        .trim();
+      const meta = getChannelPlatformMeta(activeNavigatedGuestRoom.platform);
+      const displayName =
+        suggestedName ||
+        cleanGuestTitle ||
+        `${meta.shortName} ${activeNavigatedGuestRoom.roomId}`;
+      const existingIds = new Set(channelOptions.map((c) => c.id));
+      const newCh: Channel = {
+        id: createUniqueChannelId(
+          activeNavigatedGuestRoom.platform,
+          activeNavigatedGuestRoom.roomId,
+          existingIds
+        ),
+        platform: activeNavigatedGuestRoom.platform,
+        roomId: activeNavigatedGuestRoom.roomId,
+        ...(hostId ? { hostId } : {}),
+        name: displayName,
+        group: '综合',
+        url: finalUrl,
+        pinned: false,
+        remarkLocked: false,
+        groupLocked: false,
+        createdAt: Date.now(),
+      };
+      onBookmarkFromPane(newCh, pane.slotIndex);
+      showTempHint(`已收藏「${displayName}」`);
+    } finally {
+      setBookmarkingRoom(false);
     }
   };
 
@@ -2055,6 +2215,26 @@ export const LivePane = memo(function LivePane({
               )}
             </div>
 
+            {freeWebDetectedLiveRoom && (
+              <button
+                className="pane-btn direct-badge"
+                onClick={() =>
+                  onLoadUrlInPane(
+                    pane.slotIndex,
+                    freeWebDetectedLiveRoom.url,
+                    undefined,
+                    null,
+                    freeWebDetectedLiveRoom.platform,
+                    'pure'
+                  )
+                }
+                title="检测到当前页面为直播间，点击一键切换为纯净无广告直连拉流"
+              >
+                <Zap size={11} />
+                {!microCompactWebBar && <span>切直连</span>}
+              </button>
+            )}
+
             <button
               className={`pane-btn ${compactWebBar ? 'web-icon-btn' : ''} ${
                 webUaMode === 'mobile' ? 'web-ua-mobile' : ''
@@ -2196,10 +2376,16 @@ export const LivePane = memo(function LivePane({
                   <button
                     className="pane-btn login-hint"
                     onClick={() => onLoginPlatform(livePlatformForAuth)}
-                    title={`当前未登录${PLATFORMS[livePlatformForAuth].name}，点击扫码登录解锁蓝光/原画高画质`}
+                    title={
+                      livePlatformForAuth === 'xiaohongshu'
+                        ? '当前未登录小红书，点击登录可同步直播广场关注列表与网页评论互动'
+                        : `当前未登录${PLATFORMS[livePlatformForAuth].name}，点击扫码登录解锁蓝光/原画高画质`
+                    }
                   >
                     <KeyRound size={12} />
-                    <span>登录解锁蓝光</span>
+                    <span>
+                      {livePlatformForAuth === 'xiaohongshu' ? '登录看关注' : '登录解锁蓝光'}
+                    </span>
                   </button>
                 )}
 
@@ -2292,16 +2478,57 @@ export const LivePane = memo(function LivePane({
                   </span>
                 )}
 
-                <button
-                  className={`pane-btn ${pane.mode === 'full' ? 'mode-full' : ''}`}
-                  onClick={() =>
-                    onToggleMode(pane.slotIndex, pane.mode === 'pure' ? 'full' : 'pure')
-                  }
-                  title="切换极速直连（超低延迟无广告） / 完整网页模式（发弹幕、看重播）"
-                >
-                  {pane.mode === 'pure' ? <Zap size={12} /> : <Globe size={12} />}
-                  <span>{pane.mode === 'pure' ? '直连' : '网页'}</span>
-                </button>
+                {activeNavigatedGuestRoom && onBookmarkFromPane && (
+                  <button
+                    className="pane-btn"
+                    disabled={bookmarkingRoom}
+                    onClick={() => void handleBookmarkNavigatedRoom()}
+                    title="收藏当前进入的直播间（同主播会自动续接更新）"
+                  >
+                    <Plus size={12} />
+                    <span>{bookmarkingRoom ? '收藏中' : '收藏'}</span>
+                  </button>
+                )}
+
+                {activeNavigatedGuestRoom ? (
+                  <button
+                    className="pane-btn mode-full"
+                    onClick={() =>
+                      onLoadUrlInPane(
+                        pane.slotIndex,
+                        activeNavigatedGuestRoom.url,
+                        liveGuestTitleRef.current || undefined,
+                        null,
+                        activeNavigatedGuestRoom.platform,
+                        'pure'
+                      )
+                    }
+                    title="将当前打开的直播间切换为极速纯净直连播放"
+                  >
+                    <Zap size={12} />
+                    <span>切直连</span>
+                  </button>
+                ) : isPlazaPane ? (
+                  <span
+                    className="pane-btn direct-badge"
+                    style={{ pointerEvents: 'none' }}
+                    title="当前在直播广场，点击任意直播卡片进入房间后即可一键切纯净直连或收藏"
+                  >
+                    <Globe size={11} />
+                    <span>广场</span>
+                  </span>
+                ) : (
+                  <button
+                    className={`pane-btn ${pane.mode === 'full' ? 'mode-full' : ''}`}
+                    onClick={() =>
+                      onToggleMode(pane.slotIndex, pane.mode === 'pure' ? 'full' : 'pure')
+                    }
+                    title="切换极速直连（超低延迟无广告） / 完整网页模式（发弹幕、看重播）"
+                  >
+                    {pane.mode === 'pure' ? <Zap size={12} /> : <Globe size={12} />}
+                    <span>{pane.mode === 'pure' ? '直连' : '网页'}</span>
+                  </button>
+                )}
 
                 {canMaximize && (
                   <button
@@ -2788,6 +3015,24 @@ export const LivePane = memo(function LivePane({
                   <span>{site.name}</span>
                 </button>
               ))}
+              <button
+                type="button"
+                className="quick-channel-chip"
+                onClick={() =>
+                  onLoadUrlInPane(
+                    pane.slotIndex,
+                    PLATFORMS.xiaohongshu.homeUrl,
+                    '小红书直播广场',
+                    null,
+                    'xiaohongshu',
+                    'full'
+                  )
+                }
+                title="打开小红书直播广场（登录后可看关注开播列表，进房可一键切纯净直连）"
+              >
+                <span style={{ color: PLATFORMS.xiaohongshu.color, fontWeight: 700 }}>小红书</span>
+                <span>直播广场</span>
+              </button>
             </div>
           </div>
         </div>

@@ -24,6 +24,7 @@ import {
   CHANNEL_PLATFORM_LIST,
   PLATFORM_LIST,
   createUniqueChannelId,
+  findMatchingLiveChannel,
   formatWebUrlLabel,
   getChannelDedupKey,
   getChannelPlatformMeta,
@@ -32,6 +33,7 @@ import {
   isLivePlatform,
   matchChannelGroup,
   parseLiveInput,
+  sanitizeXiaohongshuHostId,
 } from '../../shared/platforms';
 import type {
   AuthStatusMap,
@@ -81,6 +83,21 @@ const STATUS_SORT_RANK: Record<string, number> = {
   unknown: 2,
   offline: 3,
 };
+
+function lookupChannelWatchSeconds(
+  channel: Channel,
+  watchSecondsLookup: Record<string, number>
+): number {
+  if (!isLivePlatform(channel.platform)) return -1;
+  if (channel.platform === 'xiaohongshu') {
+    const cleanHost = sanitizeXiaohongshuHostId(channel.hostId);
+    if (cleanHost) {
+      const byHost = watchSecondsLookup[`xiaohongshu:host:${cleanHost}`];
+      if (typeof byHost === 'number') return byHost;
+    }
+  }
+  return watchSecondsLookup[getChannelDedupKey(channel)] ?? 0;
+}
 
 export function Sidebar({
   channels,
@@ -164,12 +181,8 @@ export function Sidebar({
         : channelSortMode === 'watch'
           ? [...channels].sort((a, b) => {
               if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-              const watchA = isLivePlatform(a.platform)
-                ? (watchSecondsLookup[getChannelDedupKey(a)] ?? 0)
-                : -1;
-              const watchB = isLivePlatform(b.platform)
-                ? (watchSecondsLookup[getChannelDedupKey(b)] ?? 0)
-                : -1;
+              const watchA = lookupChannelWatchSeconds(a, watchSecondsLookup);
+              const watchB = lookupChannelWatchSeconds(b, watchSecondsLookup);
               if (watchA !== watchB) return watchB - watchA;
               const rankA =
                 a.platform === 'web'
@@ -230,12 +243,23 @@ export function Sidebar({
     roomId: string,
     url: string,
     suggestedName?: string,
-    suggestedCategory?: string
+    suggestedCategory?: string,
+    hostId?: string
   ) => {
-    const targetKey = getChannelDedupKey({ platform, roomId, url });
-    const existing = channels.find((c) => getChannelDedupKey(c) === targetKey);
-    if (existing) {
-      onOpenChannel(existing);
+    const cleanHostId =
+      platform === 'xiaohongshu' ? sanitizeXiaohongshuHostId(hostId) : undefined;
+    const existing = findMatchingLiveChannel(channels, {
+      platform,
+      roomId,
+      url,
+      hostId: cleanHostId,
+    });
+    if (existing && existing.roomId === roomId && existing.url === url) {
+      if (cleanHostId && !existing.hostId) {
+        onAddChannel({ ...existing, hostId: cleanHostId }, true);
+      } else {
+        onOpenChannel(existing);
+      }
       setRawInput('');
       setCustomName('');
       setPendingRoomId(null);
@@ -247,6 +271,7 @@ export function Sidebar({
     const displayName =
       customName.trim() ||
       suggestedName ||
+      (existing && !existing.remarkLocked ? existing.name : '') ||
       (platform === 'web' ? formatWebUrlLabel(url) : `${meta.shortName} ${roomId}`);
     const isAutoGroup = selectedGroup === AUTO_GROUP_VALUE;
     const matchedGroup = isAutoGroup
@@ -266,22 +291,27 @@ export function Sidebar({
 
     const existingIds = new Set(channels.map((c) => c.id));
     const newChannel: Channel = {
-      id: createUniqueChannelId(platform, roomId, existingIds),
+      id: existing?.id ?? createUniqueChannelId(platform, roomId, existingIds),
       platform,
       roomId,
+      ...(cleanHostId ? { hostId: cleanHostId } : {}),
       name: displayName,
       group: matchedGroup,
       url,
-      pinned: false,
+      pinned: existing?.pinned ?? false,
       remarkLocked: Boolean(customName.trim()),
       groupLocked: !isAutoGroup,
-      createdAt: Date.now(),
+      createdAt: existing?.createdAt ?? Date.now(),
     };
     onAddChannel(newChannel, true);
     setRawInput('');
     setCustomName('');
     setPendingRoomId(null);
-    setHint(null);
+    setHint(
+      existing && existing.roomId !== roomId
+        ? `已将「${existing.name}」自动续接到最新直播场次并打开`
+        : null
+    );
   };
 
   const commitNewGroup = () => {
@@ -307,9 +337,13 @@ export function Sidebar({
     setEditingGroupTabValue('');
   };
 
-  const resolveAndCommitDouyu = async (raw: string, fallback?: ChannelPlatform) => {
+  const resolveAndCommitEnriched = async (
+    raw: string,
+    fallback: ChannelPlatform | undefined,
+    loadingHint: string
+  ) => {
     setResolving(true);
-    setHint('正在解析斗鱼真实房间号...');
+    setHint(loadingHint);
     try {
       const resolved = await window.livehub.resolveLiveInput(raw, fallback);
       if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
@@ -318,11 +352,12 @@ export function Sidebar({
           resolved.roomId,
           resolved.url,
           resolved.suggestedName,
-          resolved.suggestedCategory
+          resolved.suggestedCategory,
+          resolved.hostId
         );
         return;
       }
-      setHint(resolved.reason || '无法识别该斗鱼房间');
+      setHint(resolved.reason || '无法识别该直播间');
     } finally {
       setResolving(false);
     }
@@ -335,9 +370,16 @@ export function Sidebar({
     const syncRes = parseLiveInput(rawInput, fallback);
 
     if (syncRes.ok) {
-      // Resolve Douyu vanity short room IDs (e.g. 728 -> 12821) and fetch real nickname upfront
       if (syncRes.platform === 'douyu' && typeof window.livehub?.resolveLiveInput === 'function') {
-        await resolveAndCommitDouyu(rawInput, fallback);
+        await resolveAndCommitEnriched(rawInput, fallback, '正在解析斗鱼真实房间号...');
+        return;
+      }
+      if (
+        syncRes.platform === 'xiaohongshu' &&
+        syncRes.roomId !== 'home' &&
+        typeof window.livehub?.resolveLiveInput === 'function'
+      ) {
+        await resolveAndCommitEnriched(rawInput, fallback, '正在获取小红书主播信息...');
         return;
       }
       commitAdd(syncRes.platform, syncRes.roomId, syncRes.url, syncRes.suggestedName);
@@ -355,7 +397,8 @@ export function Sidebar({
             resolved.roomId,
             resolved.url,
             resolved.suggestedName,
-            resolved.suggestedCategory
+            resolved.suggestedCategory,
+            resolved.hostId
           );
           return;
         }
@@ -384,12 +427,25 @@ export function Sidebar({
   const handlePickPlatform = (platform: PlatformId) => {
     if (!pendingRoomId) return;
     if (platform === 'douyu' && typeof window.livehub?.resolveLiveInput === 'function') {
-      void resolveAndCommitDouyu(pendingRoomId, 'douyu');
+      void resolveAndCommitEnriched(pendingRoomId, 'douyu', '正在解析斗鱼真实房间号...');
       return;
+    }
+    if (platform === 'xiaohongshu' && typeof window.livehub?.resolveLiveInput === 'function') {
+      const check = parseLiveInput(pendingRoomId, 'xiaohongshu');
+      if (!check.ok) {
+        setHint(check.reason);
+        return;
+      }
+      if (check.roomId !== 'home') {
+        void resolveAndCommitEnriched(pendingRoomId, 'xiaohongshu', '正在获取小红书主播信息...');
+        return;
+      }
     }
     const res = parseLiveInput(pendingRoomId, platform);
     if (res.ok) {
       commitAdd(res.platform, res.roomId, res.url, res.suggestedName);
+    } else {
+      setHint(res.reason);
     }
   };
 
@@ -418,7 +474,7 @@ export function Sidebar({
               }}
               placeholder={
                 selectedPlatform === 'auto'
-                  ? '粘贴直播间 / 网址 / 抖音口令'
+                  ? '粘贴直播间 / 网址 / 抖音或小红书分享'
                   : selectedPlatform === 'web'
                     ? '输入任意网址，如 douyin.com'
                     : `输入${getChannelPlatformMeta(selectedPlatform).shortName}房间号或链接`
@@ -450,8 +506,9 @@ export function Sidebar({
                   type="button"
                   className={`platform-mode-pill ${selectedPlatform === 'auto' ? 'active' : ''}`}
                   onClick={() => setSelectedPlatform('auto')}
+                  title="自动识别五平台直播间链接、短链或任意网址"
                 >
-                  自动识别
+                  自动
                 </button>
                 {CHANNEL_PLATFORM_LIST.map((p) => (
                   <button
@@ -747,7 +804,7 @@ export function Sidebar({
             const liveState = isWeb ? 'unknown' : (liveInfo?.status ?? 'unknown');
             const isOffline = !isWeb && liveState === 'offline';
             const watchedSeconds = !isWeb
-              ? (watchSecondsLookup[getChannelDedupKey(channel)] ?? 0)
+              ? Math.max(0, lookupChannelWatchSeconds(channel, watchSecondsLookup))
               : 0;
             const watchedTipSuffix =
               watchedSeconds >= 60
@@ -1037,7 +1094,9 @@ export function Sidebar({
                 title={
                   info?.loggedIn
                     ? `${p.name} 已登录（${info.accountHint || 'Cookie 已生效'}），点击可管理或切换账号`
-                    : `${p.name} 未登录 · 点击扫码登录解锁蓝光 / 原画`
+                    : p.id === 'xiaohongshu'
+                      ? `${p.name} 未登录 · 点击扫码登录同步直播广场关注与网页互动`
+                      : `${p.name} 未登录 · 点击扫码登录解锁蓝光 / 原画`
                 }
               >
                 <span className={`auth-dot ${info?.loggedIn ? 'online' : ''}`} />

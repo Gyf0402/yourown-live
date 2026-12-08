@@ -6,6 +6,7 @@ import {
   getChannelPlatformMeta,
   isLivePlatform,
   parseLiveInput,
+  sanitizeXiaohongshuHostId,
 } from './platforms';
 import type {
   Channel,
@@ -32,6 +33,7 @@ export interface ActiveWatchPaneInput {
   slotIndex: number;
   platform: PlatformId;
   roomId: string;
+  hostId?: string;
   channelId?: string | null;
   displayName?: string;
   title?: string;
@@ -79,6 +81,7 @@ export interface StreamerLeaderboardItem {
   key: string;
   platform: PlatformId;
   roomId: string;
+  hostId?: string;
   displayName: string;
   lastTitle?: string;
   category?: string;
@@ -249,7 +252,11 @@ function sanitizeNonNegNumber(val: unknown, fallback = 0): number {
 }
 
 function asLivePlatform(val: unknown): PlatformId | null {
-  return val === 'huya' || val === 'douyu' || val === 'bilibili' || val === 'douyin'
+  return val === 'huya' ||
+    val === 'douyu' ||
+    val === 'bilibili' ||
+    val === 'douyin' ||
+    val === 'xiaohongshu'
     ? val
     : null;
 }
@@ -537,10 +544,14 @@ export function sanitizeWatchStatsStore(raw: unknown, now = Date.now()): WatchSt
             ? 1
             : 0;
 
+      const cleanHostId =
+        rec.platform === 'xiaohongshu' ? sanitizeXiaohongshuHostId(rec.hostId) : undefined;
+
       streamers[key] = {
         key,
         platform: rec.platform,
         roomId,
+        ...(cleanHostId ? { hostId: cleanHostId } : {}),
         displayName,
         ...(typeof rec.lastTitle === 'string' && rec.lastTitle.trim()
           ? { lastTitle: rec.lastTitle.trim() }
@@ -762,6 +773,9 @@ export function validateWatchStatsBackup(
     if (rawKey.trim().toLowerCase() !== canonKey) {
       return { ok: false, error: `主播记录键名 ${rawKey} 与平台房间号 ${canonKey} 不一致` };
     }
+    if (item.hostId !== undefined && typeof item.hostId !== 'string') {
+      return { ok: false, error: `主播记录 ${canonKey} 的 hostId 字段类型无效` };
+    }
     const tSec = item.totalSeconds;
     const uSec = item.unmutedSeconds ?? 0;
     const sSec = item.soloSeconds ?? 0;
@@ -857,7 +871,7 @@ export function validateWatchStatsBackup(
   return {
     ok: true,
     store: sanitized,
-    streamerCount: Object.values(sanitized.streamers).filter((s) => s.totalSeconds > 0).length,
+    streamerCount: countDistinctLogicalStreamers(sanitized.streamers),
     activeDays: streaks.allTimeActiveDays,
   };
 }
@@ -943,6 +957,8 @@ function applyWatchSliceAtTimestamp(
     const key = getStreamerWatchKey(pane.platform, roomId);
     const incomingName = (pane.displayName || '').trim();
     const fallbackName = `${PLATFORMS[pane.platform].shortName} ${roomId}`;
+    const cleanHostId =
+      pane.platform === 'xiaohongshu' ? sanitizeXiaohongshuHostId(pane.hostId) : undefined;
 
     let rec = store.streamers[key];
     if (!rec) {
@@ -950,6 +966,7 @@ function applyWatchSliceAtTimestamp(
         key,
         platform: pane.platform,
         roomId,
+        ...(cleanHostId ? { hostId: cleanHostId } : {}),
         displayName: incomingName || fallbackName,
         url: pane.url?.trim() || buildCanonicalUrl(pane.platform, roomId),
         totalSeconds: 0,
@@ -962,6 +979,9 @@ function applyWatchSliceAtTimestamp(
       };
       store.streamers[key] = rec;
     } else {
+      if (cleanHostId && !rec.hostId) {
+        rec.hostId = cleanHostId;
+      }
       if (
         incomingName &&
         (!isPlaceholderName(pane.platform, roomId, incomingName) ||
@@ -1061,6 +1081,7 @@ export function recordWatchElapsed(
     } else {
       byKey.set(key, {
         ...existing,
+        hostId: existing.hostId || p.hostId,
         unmuted: existing.unmuted || p.unmuted,
         solo: Boolean(existing.solo || p.solo),
         displayName: existing.displayName || p.displayName,
@@ -1101,6 +1122,106 @@ export function recordWatchElapsed(
   return true;
 }
 
+export function resolveStreamerMemberKeys(
+  store: WatchStatsStore,
+  streamerKey: string
+): Set<string> {
+  const normalizedKey = streamerKey.trim().toLowerCase();
+  const out = new Set<string>();
+  let targetHostId: string | undefined;
+
+  if (normalizedKey.startsWith('xiaohongshu:host:')) {
+    targetHostId = sanitizeXiaohongshuHostId(normalizedKey.slice('xiaohongshu:host:'.length));
+  } else {
+    out.add(normalizedKey);
+    const rec = store.streamers[normalizedKey];
+    if (rec?.platform === 'xiaohongshu') {
+      targetHostId = sanitizeXiaohongshuHostId(rec.hostId);
+    }
+  }
+
+  if (targetHostId) {
+    for (const [k, rec] of Object.entries(store.streamers)) {
+      if (rec.platform === 'xiaohongshu' && sanitizeXiaohongshuHostId(rec.hostId) === targetHostId) {
+        out.add(k);
+      }
+    }
+  }
+  return out;
+}
+
+function countDistinctLogicalStreamers(
+  streamers: Record<string, StreamerWatchRecord>,
+  channelHostByRawKey?: ReadonlyMap<string, string>
+): number {
+  const seen = new Set<string>();
+  for (const [k, rec] of Object.entries(streamers)) {
+    if (rec.totalSeconds <= 0) continue;
+    const hostId =
+      rec.platform === 'xiaohongshu'
+        ? sanitizeXiaohongshuHostId(rec.hostId) || channelHostByRawKey?.get(k)
+        : undefined;
+    seen.add(hostId ? `xiaohongshu:host:${hostId}` : k);
+  }
+  return seen.size;
+}
+
+/**
+ * Compute exact co-watch overlap excess (total & audible) for logical groups that merge
+ * multiple raw room keys (e.g. two sessions of the same Xiaohongshu `hostId` open simultaneously).
+ */
+function computeGroupOverlapDeductions(
+  buckets: Iterable<DailyWatchBucket>,
+  rawToGroup: ReadonlyMap<string, string>,
+  multiMemberGroups: ReadonlySet<string>
+): {
+  overlapSecByGroup: Map<string, number>;
+  overlapUnmutedByGroup: Map<string, number>;
+} {
+  const overlapSecByGroup = new Map<string, number>();
+  const overlapUnmutedByGroup = new Map<string, number>();
+  if (multiMemberGroups.size === 0) {
+    return { overlapSecByGroup, overlapUnmutedByGroup };
+  }
+
+  for (const b of buckets) {
+    if (!b.slices) continue;
+    for (const [rawSliceKey, rawSec] of Object.entries(b.slices)) {
+      const sliceSec = sanitizeNonNegNumber(rawSec);
+      if (sliceSec <= 0) continue;
+      const parsed = parseCoWatchSliceKey(rawSliceKey);
+      if (!parsed || parsed.entries.length < 2) continue;
+
+      const groupCounts = new Map<string, { total: number; audible: number }>();
+      for (const entry of parsed.entries) {
+        const gKey = rawToGroup.get(entry.streamerKey);
+        if (!gKey || !multiMemberGroups.has(gKey)) continue;
+        const cur = groupCounts.get(gKey) ?? { total: 0, audible: 0 };
+        cur.total += 1;
+        if (entry.audible) cur.audible += 1;
+        groupCounts.set(gKey, cur);
+      }
+
+      for (const [gKey, cnt] of groupCounts.entries()) {
+        if (cnt.total > 1) {
+          overlapSecByGroup.set(
+            gKey,
+            (overlapSecByGroup.get(gKey) ?? 0) + (cnt.total - 1) * sliceSec
+          );
+        }
+        if (cnt.audible > 1) {
+          overlapUnmutedByGroup.set(
+            gKey,
+            (overlapUnmutedByGroup.get(gKey) ?? 0) + (cnt.audible - 1) * sliceSec
+          );
+        }
+      }
+    }
+  }
+
+  return { overlapSecByGroup, overlapUnmutedByGroup };
+}
+
 /**
  * Remove a single streamer's history cleanly while recomputing exact wall-clock, audible,
  * and hourly overlap totals from co-watch slices.
@@ -1110,13 +1231,27 @@ export function removeStreamerFromWatchStats(
   streamerKey: string,
   nowMs = Date.now()
 ): WatchStatsStore {
-  const normalizedKey = streamerKey.trim().toLowerCase();
-  const target = store.streamers[normalizedKey];
-  const platformFromKey = normalizedKey.split(':')[0];
-  const platform: PlatformId | null = target?.platform ?? asLivePlatform(platformFromKey);
+  const keysToRemove = resolveStreamerMemberKeys(store, streamerKey);
+  if (keysToRemove.size === 0) {
+    return store;
+  }
+
+  const removedRecords: StreamerWatchRecord[] = [];
+  let fallbackPlatform: PlatformId | null = null;
+  for (const k of keysToRemove) {
+    const rec = store.streamers[k];
+    if (rec) {
+      removedRecords.push(rec);
+      if (!fallbackPlatform) fallbackPlatform = rec.platform;
+    } else if (!fallbackPlatform) {
+      fallbackPlatform = asLivePlatform(k.split(':')[0]);
+    }
+  }
 
   const nextStreamers = { ...store.streamers };
-  delete nextStreamers[normalizedKey];
+  for (const k of keysToRemove) {
+    delete nextStreamers[k];
+  }
 
   const remainingStreamersList = Object.values(nextStreamers);
   if (remainingStreamersList.length === 0) {
@@ -1130,15 +1265,22 @@ export function removeStreamerFromWatchStats(
 
   const nextDaily: Record<string, DailyWatchBucket> = {};
   for (const [dateKey, bucket] of Object.entries(store.daily)) {
-    const sec = bucket.byStreamer[normalizedKey] ?? 0;
-    const unmutedSec = bucket.byStreamerUnmuted?.[normalizedKey] ?? 0;
+    let removedSecInBucket = 0;
+    let removedUnmutedInBucket = 0;
+    for (const k of keysToRemove) {
+      removedSecInBucket += bucket.byStreamer[k] ?? 0;
+      removedUnmutedInBucket += bucket.byStreamerUnmuted?.[k] ?? 0;
+    }
     const hasSliceRef =
       bucket.slices &&
-      Object.keys(bucket.slices).some((sk) =>
-        sk.includes(`${normalizedKey}@0`) || sk.includes(`${normalizedKey}@1`)
-      );
+      Object.keys(bucket.slices).some((sk) => {
+        for (const k of keysToRemove) {
+          if (sk.includes(`${k}@0`) || sk.includes(`${k}@1`)) return true;
+        }
+        return false;
+      });
 
-    if (sec <= 0 && unmutedSec <= 0 && !hasSliceRef) {
+    if (removedSecInBucket <= 0 && removedUnmutedInBucket <= 0 && !hasSliceRef) {
       nextDaily[dateKey] = bucket;
       continue;
     }
@@ -1150,7 +1292,7 @@ export function removeStreamerFromWatchStats(
         if (sliceSec <= 0) continue;
         const parsed = parseCoWatchSliceKey(rawSliceKey);
         if (!parsed) continue;
-        const kept = parsed.entries.filter((e) => e.streamerKey !== normalizedKey);
+        const kept = parsed.entries.filter((e) => !keysToRemove.has(e.streamerKey));
         if (kept.length === 0) continue;
         const nextKey = formatCoWatchSliceKey(parsed.hour, kept);
         filteredSlices[nextKey] = round2((filteredSlices[nextKey] ?? 0) + sliceSec);
@@ -1176,9 +1318,11 @@ export function removeStreamerFromWatchStats(
 
     // Legacy bucket fallback (when `slices` was absent)
     const nextByStreamer = { ...bucket.byStreamer };
-    delete nextByStreamer[normalizedKey];
     const nextByStreamerUnmuted = { ...(bucket.byStreamerUnmuted ?? {}) };
-    delete nextByStreamerUnmuted[normalizedKey];
+    for (const k of keysToRemove) {
+      delete nextByStreamer[k];
+      delete nextByStreamerUnmuted[k];
+    }
     const remainingKeys = Object.keys(nextByStreamer);
 
     if (remainingKeys.length === 0) {
@@ -1193,12 +1337,12 @@ export function removeStreamerFromWatchStats(
     }
 
     const nextByPlatform = { ...bucket.byPlatform };
-    if (platform && nextByPlatform[platform]) {
-      const rem = Math.max(0, round2((nextByPlatform[platform] ?? 0) - sec));
-      if (rem > 0) nextByPlatform[platform] = rem;
-      else delete nextByPlatform[platform];
+    if (fallbackPlatform && nextByPlatform[fallbackPlatform]) {
+      const rem = Math.max(0, round2((nextByPlatform[fallbackPlatform] ?? 0) - removedSecInBucket));
+      if (rem > 0) nextByPlatform[fallbackPlatform] = rem;
+      else delete nextByPlatform[fallbackPlatform];
     }
-    const nextStreamSeconds = Math.max(0, round2(bucket.streamSeconds - sec));
+    const nextStreamSeconds = Math.max(0, round2(bucket.streamSeconds - removedSecInBucket));
     const nextWallClock = Math.min(bucket.wallClockSeconds, nextStreamSeconds);
     const remainingAudibleSum = Object.values(nextByStreamerUnmuted).reduce((a, b) => a + b, 0);
     const nextUnmuted = Math.min(bucket.unmutedSeconds, nextWallClock, remainingAudibleSum);
@@ -1218,12 +1362,17 @@ export function removeStreamerFromWatchStats(
     };
   }
 
-  // Account for any archived pre-366d seconds that belonged to the deleted streamer
-  const targetAllTimeSec = target ? target.totalSeconds : deltaStreamSum;
+  const targetAllTimeSec =
+    removedRecords.length > 0
+      ? round2(removedRecords.reduce((acc, r) => acc + r.totalSeconds, 0))
+      : deltaStreamSum;
   const archivedExcessSec = Math.max(0, round2(targetAllTimeSec - deltaStreamSum));
-  const targetArchivedUnmuted = target
-    ? Math.max(0, round2(target.unmutedSeconds - deltaUnmutedSum))
-    : 0;
+  const removedAllTimeUnmuted =
+    removedRecords.length > 0
+      ? round2(removedRecords.reduce((acc, r) => acc + r.unmutedSeconds, 0))
+      : 0;
+  const targetArchivedUnmuted =
+    removedRecords.length > 0 ? Math.max(0, round2(removedAllTimeUnmuted - deltaUnmutedSum)) : 0;
 
   const sumRemainingStreamers = round2(
     remainingStreamersList.reduce((acc, s) => acc + s.totalSeconds, 0)
@@ -1261,7 +1410,9 @@ export function removeStreamerFromWatchStats(
   }
 
   const nextArchivedStreamerDays = { ...(store.totals.archivedStreamerActiveDays ?? {}) };
-  delete nextArchivedStreamerDays[normalizedKey];
+  for (const k of keysToRemove) {
+    delete nextArchivedStreamerDays[k];
+  }
 
   return {
     version: WATCH_STATS_SCHEMA_VERSION,
@@ -1535,6 +1686,7 @@ function buildPastAggregateForCache(
     douyu: 0,
     bilibili: 0,
     douyin: 0,
+    xiaohongshu: 0,
   };
 
   if (period === 'all') {
@@ -1673,9 +1825,19 @@ export function buildWatchStatsReport(
 
   const todayKey = formatLocalDateKey(nowMs);
   const channelByKey = new Map<string, Channel>();
+  const channelByXhsHostId = new Map<string, Channel>();
+  const channelHostByRawKey = new Map<string, string>();
   for (const ch of channels) {
     if (isLivePlatform(ch.platform)) {
-      channelByKey.set(getChannelDedupKey(ch), ch);
+      const dedupKey = getChannelDedupKey(ch);
+      channelByKey.set(dedupKey, ch);
+      if (ch.platform === 'xiaohongshu' && ch.roomId.trim().toLowerCase() !== 'home') {
+        const cleanHost = sanitizeXiaohongshuHostId(ch.hostId);
+        if (cleanHost) {
+          channelByXhsHostId.set(cleanHost, ch);
+          channelHostByRawKey.set(dedupKey, cleanHost);
+        }
+      }
     }
   }
 
@@ -1711,6 +1873,7 @@ export function buildWatchStatsReport(
     douyu: cachedPast.pastPlatformSeconds.douyu,
     bilibili: cachedPast.pastPlatformSeconds.bilibili,
     douyin: cachedPast.pastPlatformSeconds.douyin,
+    xiaohongshu: cachedPast.pastPlatformSeconds.xiaohongshu,
   };
 
   if (period === 'all') {
@@ -1813,14 +1976,81 @@ export function buildWatchStatsReport(
     });
   }
 
+  // Aggregate raw per-room entries by permanent streamer identity (Xiaohongshu `hostId` when available)
+  const rawToGroup = new Map<string, string>();
+  const groupToMembers = new Map<string, string[]>();
+  const groupHostId = new Map<string, string>();
+
+  const registerLogicalMember = (sk: string) => {
+    if (rawToGroup.has(sk)) return;
+    const rec = store.streamers[sk];
+    const ch = channelByKey.get(sk);
+    const platform: PlatformId | null =
+      rec?.platform ??
+      (ch && isLivePlatform(ch.platform) ? ch.platform : null) ??
+      asLivePlatform(sk.split(':')[0]);
+    const xhsHost =
+      platform === 'xiaohongshu'
+        ? sanitizeXiaohongshuHostId(rec?.hostId) || sanitizeXiaohongshuHostId(ch?.hostId)
+        : undefined;
+    const gKey = xhsHost ? `xiaohongshu:host:${xhsHost}` : sk;
+    rawToGroup.set(sk, gKey);
+    if (xhsHost) groupHostId.set(gKey, xhsHost);
+    const list = groupToMembers.get(gKey);
+    if (list) list.push(sk);
+    else groupToMembers.set(gKey, [sk]);
+  };
+
+  for (const [sk, sec] of periodStreamerSeconds.entries()) {
+    if (sec > 0) registerLogicalMember(sk);
+  }
+  for (const [sk, rec] of Object.entries(store.streamers)) {
+    if (rec.totalSeconds > 0) registerLogicalMember(sk);
+  }
+
+  const multiMemberGroups = new Set<string>();
+  for (const [gKey, members] of groupToMembers.entries()) {
+    if (members.length > 1) multiMemberGroups.add(gKey);
+  }
+
+  const periodBuckets: DailyWatchBucket[] = [];
+  if (period === 'all') {
+    for (const b of Object.values(store.daily)) periodBuckets.push(b);
+  } else {
+    for (let i = periodDaysCount - 1; i >= 0; i--) {
+      const dk = i === 0 ? todayKey : shiftLocalDateKey(todayKey, -i);
+      const b = store.daily[dk];
+      if (b) periodBuckets.push(b);
+    }
+  }
+
+  const periodOverlap = computeGroupOverlapDeductions(
+    periodBuckets,
+    rawToGroup,
+    multiMemberGroups
+  );
+  const allTimeOverlap =
+    period === 'all'
+      ? periodOverlap
+      : computeGroupOverlapDeductions(
+          Object.values(store.daily),
+          rawToGroup,
+          multiMemberGroups
+        );
+
   const streamerCountByPlatform: Record<PlatformId, number> = {
     huya: 0,
     douyu: 0,
     bilibili: 0,
     douyin: 0,
+    xiaohongshu: 0,
   };
+  const activePeriodGroups = new Set<string>();
   for (const [sk, sec] of periodStreamerSeconds.entries()) {
     if (sec <= 0) continue;
+    const gKey = rawToGroup.get(sk) ?? sk;
+    if (activePeriodGroups.has(gKey)) continue;
+    activePeriodGroups.add(gKey);
     const rec = store.streamers[sk];
     const plat: PlatformId | null = rec?.platform ?? asLivePlatform(sk.split(':')[0]);
     if (plat) streamerCountByPlatform[plat] += 1;
@@ -1849,66 +2079,160 @@ export function buildWatchStatsReport(
   }).sort((a, b) => b.seconds - a.seconds);
 
   const rawLeaderboard: StreamerLeaderboardItem[] = [];
-  for (const [sk, rawPeriodSec] of periodStreamerSeconds.entries()) {
-    if (rawPeriodSec <= 0) continue;
-    const rec = store.streamers[sk];
-    const ch = channelByKey.get(sk);
-    const platFromKey = sk.split(':')[0];
-    const roomFromKey = sk.includes(':') ? sk.slice(sk.indexOf(':') + 1) : '';
+  for (const gKey of activePeriodGroups) {
+    const members = groupToMembers.get(gKey) ?? [gKey];
+    let rawPeriodSum = 0;
+    let rawPeriodUnmutedSum = 0;
+    let rawAllTimeSum = 0;
+    let rawAllTimeUnmutedSum = 0;
+    let sessionCount = 0;
+    let longestSessionMax = 0;
+    let firstWatchedMin = Number.POSITIVE_INFINITY;
+    let lastWatchedMax = 0;
+    let isCurrentlyWatching = false;
+    let currentSessionSeconds = 0;
+    let latestRec: StreamerWatchRecord | undefined;
+
+    for (const sk of members) {
+      const pSec = periodStreamerSeconds.get(sk) ?? 0;
+      const pUnm = periodStreamerUnmuted.get(sk) ?? 0;
+      rawPeriodSum += pSec;
+      rawPeriodUnmutedSum += pUnm;
+
+      const rec = store.streamers[sk];
+      if (rec) {
+        rawAllTimeSum += rec.totalSeconds;
+        rawAllTimeUnmutedSum += rec.unmutedSeconds;
+        sessionCount +=
+          typeof rec.sessionCount === 'number'
+            ? rec.sessionCount
+            : rec.totalSeconds >= MIN_SESSION_COUNT_SECONDS
+              ? 1
+              : 0;
+        longestSessionMax = Math.max(longestSessionMax, rec.longestSessionSeconds);
+        firstWatchedMin = Math.min(firstWatchedMin, rec.firstWatchedAt);
+        lastWatchedMax = Math.max(lastWatchedMax, rec.lastWatchedAt);
+        if (!latestRec || rec.lastWatchedAt >= latestRec.lastWatchedAt) {
+          latestRec = rec;
+        }
+      } else {
+        rawAllTimeSum += pSec;
+        rawAllTimeUnmutedSum += pUnm;
+        if (pSec >= MIN_SESSION_COUNT_SECONDS) sessionCount += 1;
+      }
+
+      if (activeStreamerKeys.has(sk)) {
+        isCurrentlyWatching = true;
+      }
+      const curSess = Math.round(activeSessionSecondsByKey.get(sk) ?? 0);
+      if (curSess > currentSessionSeconds) {
+        currentSessionSeconds = curSess;
+      }
+    }
+
+    const dedupPeriodSec = Math.max(
+      0,
+      rawPeriodSum - (periodOverlap.overlapSecByGroup.get(gKey) ?? 0)
+    );
+    if (dedupPeriodSec <= 0) continue;
+    const dedupPeriodUnmuted = Math.max(
+      0,
+      Math.min(
+        dedupPeriodSec,
+        rawPeriodUnmutedSum - (periodOverlap.overlapUnmutedByGroup.get(gKey) ?? 0)
+      )
+    );
+    const dedupAllTimeSec = Math.max(
+      dedupPeriodSec,
+      rawAllTimeSum - (allTimeOverlap.overlapSecByGroup.get(gKey) ?? 0)
+    );
+    const dedupAllTimeUnmuted = Math.max(
+      0,
+      Math.min(
+        dedupAllTimeSec,
+        rawAllTimeUnmutedSum - (allTimeOverlap.overlapUnmutedByGroup.get(gKey) ?? 0)
+      )
+    );
+
+    const hostId = groupHostId.get(gKey);
+    const primaryKey = latestRec?.key ?? members[0];
+    const ch =
+      (hostId ? channelByXhsHostId.get(hostId) : undefined) ??
+      members.map((k) => channelByKey.get(k)).find((c): c is Channel => Boolean(c));
+    const platFromKey = primaryKey.split(':')[0];
+    const roomFromKey = primaryKey.includes(':')
+      ? primaryKey.slice(primaryKey.indexOf(':') + 1)
+      : '';
     const platform: PlatformId | null =
-      rec?.platform ??
+      latestRec?.platform ??
       (ch && isLivePlatform(ch.platform) ? ch.platform : null) ??
       asLivePlatform(platFromKey);
     if (!platform) continue;
-    const roomId = rec?.roomId || ch?.roomId || roomFromKey;
-    if (!roomId) continue;
+    const roomId = ch?.roomId || latestRec?.roomId || roomFromKey;
+    if (!roomId || roomId === 'home') continue;
 
-    let displayName = rec?.displayName || `${PLATFORMS[platform].shortName} ${roomId}`;
-    if (ch) {
-      if (!isPlaceholderName(platform, ch.roomId, ch.name) || !rec?.displayName) {
-        displayName = ch.name;
+    // Pick best non-placeholder display name across bookmark & merged session records
+    let displayName =
+      latestRec?.displayName || `${PLATFORMS[platform].shortName} ${roomId}`;
+    if (members.length > 1 && isPlaceholderName(platform, latestRec?.roomId || roomId, displayName)) {
+      for (const sk of members) {
+        const r = store.streamers[sk];
+        if (r && !isPlaceholderName(platform, r.roomId, r.displayName)) {
+          displayName = r.displayName;
+          break;
+        }
       }
+    }
+    if (ch && (!isPlaceholderName(platform, ch.roomId, ch.name) || !latestRec?.displayName)) {
+      displayName = ch.name;
+    }
+
+    let activeDaysCount = 1;
+    if (members.length === 1) {
+      activeDaysCount = Math.max(1, periodStreamerDays.get(members[0]) ?? 1);
+    } else {
+      const distinctDates = new Set<string>();
+      for (const b of periodBuckets) {
+        if (members.some((k) => (b.byStreamer[k] ?? 0) > 0)) {
+          distinctDates.add(b.date);
+        }
+      }
+      let archivedDaysMax = 0;
+      if (period === 'all' && store.totals.archivedStreamerActiveDays) {
+        for (const k of members) {
+          archivedDaysMax = Math.max(
+            archivedDaysMax,
+            store.totals.archivedStreamerActiveDays[k] ?? 0
+          );
+        }
+      }
+      activeDaysCount = Math.max(1, distinctDates.size + archivedDaysMax);
     }
 
     const liveInfo = ch ? liveStatuses[ch.id] : undefined;
     const liveState: LiveStatusState = liveInfo?.status ?? 'unknown';
-    const isCurrentlyWatching = activeStreamerKeys.has(sk);
-    const currentSessionSeconds = Math.round(activeSessionSecondsByKey.get(sk) ?? 0);
-
-    const periodSeconds = Math.round(rawPeriodSec);
-    const periodUnmuted = Math.min(
-      periodSeconds,
-      Math.round(periodStreamerUnmuted.get(sk) ?? 0)
-    );
-    const allTimeSeconds = Math.max(periodSeconds, Math.round(rec?.totalSeconds ?? periodSeconds));
-    const allTimeUnmutedSeconds = Math.min(
-      allTimeSeconds,
-      Math.round(rec?.unmutedSeconds ?? periodUnmuted)
-    );
+    const periodSeconds = Math.round(dedupPeriodSec);
+    const periodUnmuted = Math.min(periodSeconds, Math.round(dedupPeriodUnmuted));
+    const allTimeSeconds = Math.max(periodSeconds, Math.round(dedupAllTimeSec));
+    const allTimeUnmutedSeconds = Math.min(allTimeSeconds, Math.round(dedupAllTimeUnmuted));
     const audioFocusPct =
       periodSeconds > 0 ? Math.min(100, Math.round((periodUnmuted / periodSeconds) * 100)) : 0;
     const sharePct =
-      streamSeconds > 0 ? Math.min(100, Math.round((rawPeriodSec / streamSeconds) * 1000) / 10) : 0;
-    const sessionCount =
-      rec && typeof rec.sessionCount === 'number'
-        ? rec.sessionCount
-        : allTimeSeconds >= MIN_SESSION_COUNT_SECONDS
-          ? 1
-          : 0;
-    const longestSessionSeconds = Math.max(
-      Math.round(rec?.longestSessionSeconds ?? 0),
-      currentSessionSeconds
-    );
+      streamSeconds > 0
+        ? Math.min(100, Math.round((dedupPeriodSec / streamSeconds) * 1000) / 10)
+        : 0;
+    const longestSessionSeconds = Math.max(Math.round(longestSessionMax), currentSessionSeconds);
 
     rawLeaderboard.push({
-      key: sk,
+      key: gKey,
       platform,
       roomId,
+      ...(hostId ? { hostId } : {}),
       displayName,
-      lastTitle: liveInfo?.title || rec?.lastTitle,
-      category: liveInfo?.category || rec?.category,
+      lastTitle: liveInfo?.title || latestRec?.lastTitle,
+      category: liveInfo?.category || latestRec?.category,
       group: ch?.group,
-      url: ch?.url || rec?.url || buildCanonicalUrl(platform, roomId),
+      url: ch?.url || latestRec?.url || buildCanonicalUrl(platform, roomId),
       channelId: ch?.id ?? null,
       isBookmarked: Boolean(ch),
       liveState,
@@ -1923,9 +2247,9 @@ export function buildWatchStatsReport(
       barRatio: 0,
       sessionCount,
       longestSessionSeconds,
-      activeDaysInPeriod: Math.max(1, periodStreamerDays.get(sk) ?? 1),
-      firstWatchedAt: rec?.firstWatchedAt ?? nowMs,
-      lastWatchedAt: rec?.lastWatchedAt ?? nowMs,
+      activeDaysInPeriod: activeDaysCount,
+      firstWatchedAt: Number.isFinite(firstWatchedMin) ? firstWatchedMin : nowMs,
+      lastWatchedAt: lastWatchedMax > 0 ? lastWatchedMax : nowMs,
     });
   }
 
@@ -2003,7 +2327,7 @@ export function buildWatchStatsReport(
     multiScreenBonusSeconds,
     concurrencyMultiplier,
     watchedStreamerCount,
-    allTimeStreamerCount: Object.values(store.streamers).filter((s) => s.totalSeconds > 0).length,
+    allTimeStreamerCount: countDistinctLogicalStreamers(store.streamers, channelHostByRawKey),
     activeDaysInPeriod,
     allTimeActiveDays: streaks.allTimeActiveDays,
     currentStreakDays: streaks.currentStreakDays,
@@ -2025,12 +2349,46 @@ export function buildWatchStatsReport(
  */
 export function buildStreamerSecondsLookup(store: WatchStatsStore): Record<string, number> {
   const map: Record<string, number> = {};
+  const rawToHostGroup = new Map<string, string>();
+  const hostGroupMembers = new Map<string, string[]>();
+  const rawHostSum = new Map<string, number>();
+
   for (const [key, rec] of Object.entries(store.streamers)) {
     const sec = Math.round(rec.totalSeconds);
     if (sec > 0) {
       map[key] = sec;
+      if (rec.platform === 'xiaohongshu') {
+        const cleanHost = sanitizeXiaohongshuHostId(rec.hostId);
+        if (cleanHost) {
+          const gKey = `xiaohongshu:host:${cleanHost}`;
+          rawToHostGroup.set(key, gKey);
+          rawHostSum.set(gKey, (rawHostSum.get(gKey) ?? 0) + rec.totalSeconds);
+          const list = hostGroupMembers.get(gKey);
+          if (list) list.push(key);
+          else hostGroupMembers.set(gKey, [key]);
+        }
+      }
     }
   }
+
+  if (hostGroupMembers.size > 0) {
+    const multiGroups = new Set<string>();
+    for (const [gKey, members] of hostGroupMembers.entries()) {
+      if (members.length > 1) multiGroups.add(gKey);
+    }
+    const { overlapSecByGroup } = computeGroupOverlapDeductions(
+      Object.values(store.daily),
+      rawToHostGroup,
+      multiGroups
+    );
+    for (const [gKey, sumSec] of rawHostSum.entries()) {
+      const dedup = Math.max(0, Math.round(sumSec - (overlapSecByGroup.get(gKey) ?? 0)));
+      if (dedup > 0) {
+        map[gKey] = dedup;
+      }
+    }
+  }
+
   return map;
 }
 
@@ -2066,8 +2424,13 @@ export function mergeWatchStatsStores(
     if (!prev) {
       merged.streamers[sk] = { ...rec };
     } else {
+      const mergedHostId =
+        prev.platform === 'xiaohongshu'
+          ? sanitizeXiaohongshuHostId(rec.hostId) || sanitizeXiaohongshuHostId(prev.hostId)
+          : undefined;
       merged.streamers[sk] = {
         ...prev,
+        ...(mergedHostId ? { hostId: mergedHostId } : {}),
         displayName: !isPlaceholderName(rec.platform, rec.roomId, rec.displayName)
           ? rec.displayName
           : prev.displayName,

@@ -1,4 +1,4 @@
-export type PlatformId = 'huya' | 'douyu' | 'bilibili' | 'douyin';
+export type PlatformId = 'huya' | 'douyu' | 'bilibili' | 'douyin' | 'xiaohongshu';
 
 export type ChannelPlatform = PlatformId | 'web';
 
@@ -50,6 +50,7 @@ export interface Channel {
   id: string;
   platform: ChannelPlatform;
   roomId: string;
+  hostId?: string;
   name: string;
   group: string;
   url: string;
@@ -179,6 +180,7 @@ export interface ResolvedLiveInput {
   ok: boolean;
   platform?: ChannelPlatform;
   roomId?: string;
+  hostId?: string;
   url?: string;
   suggestedName?: string;
   suggestedCategory?: string;
@@ -200,6 +202,7 @@ export interface DirectStreamResult {
   ok: boolean;
   platform: PlatformId;
   roomId: string;
+  hostId?: string;
   status: 'live' | 'offline' | 'error';
   title?: string;
   anchorName?: string;
@@ -241,6 +244,8 @@ export interface LiveStatusCheckItem {
 
 export interface LiveRoomStatus {
   status: LiveStatusState;
+  roomId?: string;
+  hostId?: string;
   title?: string;
   anchorName?: string;
   category?: string;
@@ -300,6 +305,7 @@ export interface StreamerWatchRecord {
   key: string;
   platform: PlatformId;
   roomId: string;
+  hostId?: string;
   displayName: string;
   lastTitle?: string;
   category?: string;
