@@ -69,6 +69,7 @@ import {
   downloadUpdateAsset,
   installDownloadedUpdate,
   openSafeExternalUrl,
+  RELEASES_PAGE_URL,
 } from './updater';
 
 // Enable hardware video decode + Windows HEVC (MediaFoundation) + GPU rasterization + auto-play
@@ -86,6 +87,7 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 
 const LIVEHUB_PARTITION = 'persist:livehub';
+const isMac = process.platform === 'darwin';
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0';
 
@@ -136,16 +138,7 @@ if (!gotSingleInstanceLock) {
   app.exit(0);
 }
 
-app.on('second-instance', () => {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (isBossHidden) {
-    isBossHidden = false;
-    mainWindow.webContents.send('livehub:boss-toggled', false);
-  }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
-});
+app.on('second-instance', showMainWindow);
 
 function getStateFilePath(): string {
   return path.join(app.getPath('userData'), 'livehub-state.json');
@@ -714,7 +707,7 @@ function syncDanmakuVisibility(): void {
 }
 
 function showMainWindow(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
   if (isBossHidden) {
     isBossHidden = false;
     mainWindow.webContents.send('livehub:boss-toggled', false);
@@ -728,7 +721,9 @@ function showMainWindow(): void {
 
 function updateTrayMenu(): void {
   if (!tray) return;
-  const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !isBossHidden);
+  const visible = Boolean(
+    mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized() && !isBossHidden
+  );
   const menu = Menu.buildFromTemplate([
     {
       label: visible ? '隐藏到托盘' : '显示 YourOwn Live 主窗口',
@@ -787,16 +782,23 @@ function updateTrayMenu(): void {
 function createTray(): void {
   if (tray) return;
   try {
-    tray = new Tray(createTrayIconImage());
+    const icon = createTrayIconImage();
+    if (isMac) {
+      const menuBarIcon = icon.resize({ width: 16, height: 16, quality: 'best' });
+      menuBarIcon.addRepresentation({ scaleFactor: 2, buffer: icon.toPNG() });
+      tray = new Tray(menuBarIcon);
+    } else {
+      tray = new Tray(icon);
+      tray.on('click', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (isBossHidden || !mainWindow.isVisible() || mainWindow.isMinimized()) {
+          showMainWindow();
+        } else {
+          mainWindow.focus();
+        }
+      });
+    }
     tray.setToolTip('YourOwn Live — 打造你的纯净无广告直播看播台');
-    tray.on('click', () => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (isBossHidden || !mainWindow.isVisible() || mainWindow.isMinimized()) {
-        showMainWindow();
-      } else {
-        mainWindow.focus();
-      }
-    });
     updateTrayMenu();
   } catch (err) {
     recordDiagnostic(
@@ -965,19 +967,17 @@ async function shutdownAndExit(): Promise<void> {
 }
 
 function toggleBossMode(): boolean {
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return false;
   if (isBossHidden) {
-    isBossHidden = false;
-    mainWindow.show();
-    mainWindow.focus();
-  } else {
-    isBossHidden = true;
-    mainWindow.hide();
+    showMainWindow();
+    return false;
   }
+  isBossHidden = true;
+  mainWindow.hide();
   syncDanmakuVisibility();
-  mainWindow.webContents.send('livehub:boss-toggled', isBossHidden);
+  mainWindow.webContents.send('livehub:boss-toggled', true);
   updateTrayMenu();
-  return isBossHidden;
+  return true;
 }
 
 function registerBossShortcut(shortcut: string): { ok: boolean; error?: string } {
@@ -1011,9 +1011,49 @@ function registerBossShortcut(shortcut: string): { ok: boolean; error?: string }
   }
 }
 
-function createMainWindow(initialState: PersistedState): void {
-  Menu.setApplicationMenu(null);
+function openReleasePage(): Promise<boolean> {
+  return openSafeExternalUrl(RELEASES_PAGE_URL);
+}
 
+function configureApplicationMenu(): void {
+  if (!isMac) {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    {
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { label: '在 GitHub Releases 查看更新', click: () => void openReleasePage() },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    { role: 'editMenu', label: '编辑' },
+    {
+      role: 'windowMenu',
+      label: '窗口',
+      submenu: [
+        { label: '显示主窗口', click: showMainWindow },
+        { type: 'separator' },
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { role: 'togglefullscreen' },
+        { role: 'close' },
+        { type: 'separator' },
+        { role: 'front' },
+      ],
+    },
+  ]));
+}
+
+function createMainWindow(initialState: PersistedState): void {
   const bounds = validateSavedBounds(initialState.settings.windowBounds);
   const startDark = initialState.settings.theme === 'dark';
 
@@ -1028,11 +1068,15 @@ function createMainWindow(initialState: PersistedState): void {
     icon: createTrayIconImage(256),
     backgroundColor: startDark ? '#0c0c0f' : '#f3f3f6',
     titleBarStyle: 'hidden',
-    titleBarOverlay: {
-      color: '#00000000',
-      symbolColor: startDark ? '#ececef' : '#18181b',
-      height: 48,
-    },
+    ...(isMac
+      ? { trafficLightPosition: { x: 14, y: 17 } }
+      : {
+          titleBarOverlay: {
+            color: '#00000000',
+            symbolColor: startDark ? '#ececef' : '#18181b',
+            height: 48,
+          },
+        }),
     show: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -1070,10 +1114,17 @@ function createMainWindow(initialState: PersistedState): void {
     syncDanmakuVisibility();
     updateTrayMenu();
   });
-  mainWindow.on('minimize', syncDanmakuVisibility);
-  mainWindow.on('restore', syncDanmakuVisibility);
+  mainWindow.on('minimize', () => {
+    syncDanmakuVisibility();
+    updateTrayMenu();
+  });
+  mainWindow.on('restore', () => {
+    syncDanmakuVisibility();
+    updateTrayMenu();
+  });
 
   mainWindow.once('ready-to-show', () => {
+    if (isQuitting) return;
     mainWindow?.show();
     mainWindow?.focus();
     captureWindowBounds();
@@ -1158,15 +1209,18 @@ function createMainWindow(initialState: PersistedState): void {
   }
 
   mainWindow.on('close', (event) => {
-    if (!isQuitting) {
-      event.preventDefault();
+    event.preventDefault();
+    if (isQuitting) return;
+    if (isMac) {
+      mainWindow?.hide();
+    } else {
       void shutdownAndExit();
     }
   });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
-    if (!isQuitting) {
+    if (!isMac && !isQuitting) {
       void shutdownAndExit();
     }
   });
@@ -1505,6 +1559,7 @@ app.whenReady().then(async () => {
   configureDirectStreamNetworking();
 
   const initialState = await loadPersistedState();
+  if (isQuitting) return;
   currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
   registerBossShortcut(currentBossShortcut);
 
@@ -1904,11 +1959,13 @@ async function resolveShortLiveInput(
     if (!mainWindow || mainWindow.isDestroyed()) return;
     try {
       mainWindow.setBackgroundColor(isDark ? '#0c0c0f' : '#f3f3f6');
-      mainWindow.setTitleBarOverlay({
-        color: '#00000000',
-        symbolColor: isDark ? '#ececef' : '#18181b',
-        height: 48,
-      });
+      if (!isMac) {
+        mainWindow.setTitleBarOverlay({
+          color: '#00000000',
+          symbolColor: isDark ? '#ececef' : '#18181b',
+          height: 48,
+        });
+      }
     } catch {
       // Ignore on unsupported platforms
     }
@@ -1995,6 +2052,8 @@ async function resolveShortLiveInput(
     return openSafeExternalUrl(url);
   });
 
+  ipcMain.handle('livehub:open-release-page', openReleasePage);
+  configureApplicationMenu();
   createMainWindow(initialState);
   createTray();
   recordDiagnostic(
@@ -2004,16 +2063,18 @@ async function resolveShortLiveInput(
   );
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (isQuitting) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      showMainWindow();
+    } else {
       createMainWindow(lastSavedState ?? initialState);
     }
   });
 });
 
-app.on('before-quit', () => {
-  if (!isQuitting) {
-    void shutdownAndExit();
-  }
+app.on('before-quit', (event) => {
+  event.preventDefault();
+  void shutdownAndExit();
 });
 
 app.on('will-quit', () => {
@@ -2021,7 +2082,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (!isMac) {
     void shutdownAndExit();
   }
 });

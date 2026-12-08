@@ -10,6 +10,12 @@ const nativeOutDir = path.join(rootDir, 'src', 'native');
 const distNativeDir = path.join(rootDir, 'dist-electron', 'native');
 const syncOnly = process.argv.includes('--sync-only');
 const allowFallback = process.argv.includes('--allow-fallback');
+const macArm64Package = process.argv.includes('--mac-arm64');
+
+if (macArm64Package && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
+  console.error('[livehub-core] macOS DMG 需要在 Apple Silicon Mac 上使用 arm64 版 Node.js 构建。');
+  process.exit(1);
+}
 
 function getHostCdylibName(platform) {
   if (platform === 'win32') return 'livehub_core.dll';
@@ -96,8 +102,20 @@ if (!syncOnly) {
       }
       console.warn('[livehub-core] Cargo build failed; keeping prebuilt .node / JS fallback.');
     }
+  } else if (macArm64Package) {
+    console.error('[livehub-core] 构建 macOS DMG 需要 Cargo 和 Rust 原生核心。');
+    process.exit(1);
   } else if (!allowFallback) {
     console.warn('[livehub-core] Cargo toolchain not found in PATH; syncing prebuilt .node if present.');
+  }
+}
+
+if (macArm64Package) {
+  const [addon] = getAddonCandidates();
+  const arch = spawnSync('lipo', ['-archs', addon.built], { encoding: 'utf8' });
+  if (arch.status !== 0 || arch.stdout.trim() !== 'arm64') {
+    console.error(`[livehub-core] 未找到 arm64 原生核心：${addon.built}`);
+    process.exit(1);
   }
 }
 

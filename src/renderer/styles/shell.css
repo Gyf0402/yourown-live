@@ -90,6 +90,10 @@
   -webkit-app-region: drag;
 }
 
+.app-shell[data-platform='darwin'] .topbar {
+  padding: 0 10px 0 86px;
+}
+
 .topbar-left,
 .topbar-right {
   display: flex;

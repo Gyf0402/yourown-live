@@ -89,6 +89,7 @@ const FALLBACK_SETTINGS: AppSettings = {
 };
 
 const THEME_CYCLE: ThemeMode[] = ['light', 'dark', 'system'];
+const isMac = window.livehub?.platform === 'darwin';
 
 function isPlaceholderChannelName(ch: Channel): boolean {
   if (ch.platform === 'web') return false;
@@ -1165,7 +1166,7 @@ export function App() {
 
   // Silent background update check shortly after launch (never blocks startup or pops up abruptly)
   useEffect(() => {
-    if (!hydrated || typeof window.livehub?.checkForUpdates !== 'function') return;
+    if (isMac || !hydrated || typeof window.livehub?.checkForUpdates !== 'function') return;
     const timer = window.setTimeout(() => {
       void handleCheckUpdate();
     }, 5000);
@@ -1173,7 +1174,7 @@ export function App() {
   }, [hydrated, handleCheckUpdate]);
 
   const availableUpdateVersion =
-    updateInfo?.hasUpdate &&
+    !isMac && updateInfo?.hasUpdate &&
     updateInfo.latestVersion &&
     updateInfo.latestVersion !== settings.ignoredUpdateVersion
       ? updateInfo.latestVersion
@@ -1266,6 +1267,7 @@ export function App() {
 
   return (
     <div
+      data-platform={isMac ? 'darwin' : undefined}
       className={`app-shell ${hydrated ? 'is-ready' : ''} ${
         fullscreenSlotIndex !== null ? 'is-player-fullscreen' : ''
       }`}
@@ -1458,7 +1460,7 @@ export function App() {
         />
       )}
 
-      {updateModalOpen && updateInfo && (
+      {!isMac && updateModalOpen && updateInfo && (
         <UpdateModal
           updateInfo={updateInfo}
           checking={checkingUpdate}

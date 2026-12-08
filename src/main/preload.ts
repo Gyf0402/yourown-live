@@ -18,6 +18,7 @@ import type {
 } from '../shared/types';
 
 const api: LiveHubAPI = {
+  platform: process.platform,
   loadState: () => ipcRenderer.invoke('livehub:load-state'),
   saveState: (state: PersistedState) => ipcRenderer.invoke('livehub:save-state', state),
   loadWatchStats: () => ipcRenderer.invoke('livehub:load-watch-stats'),
@@ -69,6 +70,7 @@ const api: LiveHubAPI = {
   installDownloadedUpdate: (filePath: string) =>
     ipcRenderer.invoke('livehub:install-downloaded-update', filePath),
   openExternalUrl: (url: string) => ipcRenderer.invoke('livehub:open-external-url', url),
+  openReleasePage: () => ipcRenderer.invoke('livehub:open-release-page'),
   onBossKeyTriggered: (callback: (hidden: boolean) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, hidden: boolean) => {
       callback(hidden);

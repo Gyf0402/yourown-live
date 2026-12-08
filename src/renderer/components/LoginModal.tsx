@@ -330,41 +330,57 @@ export function LoginModal({
                   <span className="update-settings-badge up-to-date">已是最新版</span>
                 ) : null}
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {updateInfo?.hasUpdate && (
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    style={{ height: 29 }}
-                    onClick={onOpenUpdateModal}
-                  >
-                    <ArrowUpCircle size={13} />
-                    <span>查看更新</span>
-                  </button>
-                )}
+              {window.livehub.platform === 'darwin' ? (
                 <button
                   type="button"
                   className="icon-btn"
                   style={{ height: 29 }}
-                  disabled={checkingUpdate}
-                  onClick={() => {
-                    void onCheckUpdate().then((res) => {
-                      if (!res) return;
-                      if (!res.ok) {
-                        setStatusMsg(`检查更新失败：${res.error || '网络异常'}`);
-                      } else if (res.hasUpdate && res.latestVersion) {
-                        setStatusMsg(`发现新版本 v${res.latestVersion}！`);
-                        onOpenUpdateModal();
-                      } else {
-                        setStatusMsg(`当前 v${res.currentVersion} 已是最新版本。`);
-                      }
-                    });
+                  onClick={async () => {
+                    if (!(await window.livehub.openReleasePage())) {
+                      setStatusMsg('无法打开 GitHub Releases，请检查系统默认浏览器。');
+                    }
                   }}
                 >
-                  <RefreshCw size={12} className={checkingUpdate ? 'spin-icon' : ''} />
-                  <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
+                  <ExternalLink size={13} />
+                  <span>前往 GitHub Releases</span>
                 </button>
-              </div>
+              ) : (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {updateInfo?.hasUpdate && (
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      style={{ height: 29 }}
+                      onClick={onOpenUpdateModal}
+                    >
+                      <ArrowUpCircle size={13} />
+                      <span>查看更新</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ height: 29 }}
+                    disabled={checkingUpdate}
+                    onClick={() => {
+                      void onCheckUpdate().then((res) => {
+                        if (!res) return;
+                        if (!res.ok) {
+                          setStatusMsg(`检查更新失败：${res.error || '网络异常'}`);
+                        } else if (res.hasUpdate && res.latestVersion) {
+                          setStatusMsg(`发现新版本 v${res.latestVersion}！`);
+                          onOpenUpdateModal();
+                        } else {
+                          setStatusMsg(`当前 v${res.currentVersion} 已是最新版本。`);
+                        }
+                      });
+                    }}
+                  >
+                    <RefreshCw size={12} className={checkingUpdate ? 'spin-icon' : ''} />
+                    <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="info-box">

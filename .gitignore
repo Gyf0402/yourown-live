@@ -7,6 +7,7 @@ dist-electron/
 release/
 out/
 crates/livehub-core/target/
+src/native/livehub-core.darwin-*.node
 
 # Environment & local secrets
 .env
