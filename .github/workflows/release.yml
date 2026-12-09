@@ -30,10 +30,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Rust native N-API core (MSVC x64) & Run tests
+      - name: Build Rust native N-API core (MSVC x64), Frontend & Run tests
         shell: pwsh
         run: |
           cargo build --manifest-path crates/livehub-core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+          pnpm build
           pnpm test
 
       - name: Build & Package Windows Release (NSIS + Portable ZIP)

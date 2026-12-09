@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
@@ -1020,6 +1021,19 @@ test('VersionedStateAuthority prevents stale desktop debounces and exit flushes 
 
 test('CastServer E2E: HttpOnly cookie auth, wsTicket, static allowlist, Huya HEVC + Bili HLS-with-AVC-fallback, freeze auto-unsuspend, cross-slot danmaku isolation, and in-flight revoke safety', async () => {
   const distDir = path.resolve(__dirname, '../dist');
+  if (
+    !fs.existsSync(path.join(distDir, 'remote.html')) ||
+    !fs.existsSync(path.join(distDir, 'tv.html'))
+  ) {
+    execFileSync(
+      process.execPath,
+      [path.resolve(__dirname, '../node_modules/vite/bin/vite.js'), 'build'],
+      {
+        cwd: path.resolve(__dirname, '..'),
+        stdio: 'inherit',
+      }
+    );
+  }
   assert.ok(
     fs.existsSync(path.join(distDir, 'remote.html')) &&
       fs.existsSync(path.join(distDir, 'tv.html')),
