@@ -37,6 +37,7 @@
 
 > **小红书直播纯净直连正式接入（五大平台集齐） + 语音连麦房电台舞台 + 跨场次同主播陪伴统计**：支持小红书直播直连与直播广场逛播，语音房不黑屏、每次开播换房号也能自动归并同一主播。
 
+- 🍎 **macOS Apple Silicon 原生支持（PR #9）**：新增 `YourOwn-Live-*-mac-arm64.dmg` 原生安装包（含 Rust `livehub-core` 原生核心），适配 macOS 原生窗口按钮、顶栏应用菜单、Dock 唤回、Retina 菜单栏图标以及 `⌘W` 隐藏 / `⌘Q` 安全保存退出（感谢 [@zhexin233-ui](https://github.com/zhexin233-ui) 贡献与实机验证）。
 - 📕 **小红书直播正式接入（第五大平台）**：支持小红书直播间链接、房间号及 `xhslink.com` 短链（自动解析并透传 `xsec_token`）纯净直连 H.264 FLV / HLS 低延迟播放与网页双模式；内置小红书账号登录、直播广场逛播、进房顶栏一键「切直连 / 收藏」以及内嵌网页一键分享复制链接兜底。
 - 🎙️ **语音连麦房智能「电台音频舞台」**：自动识别小红书语音 / 九麦连麦房的纯暗色占位视频帧，无感切换为毛玻璃高清头像与动态音频频谱卡片，告别语音房直连黑屏，并可一键切网页舞台看连麦麦位与互动评论。
 - 🔗 **跨场次同主播合并 & 陪伴统计升级**：针对小红书每场开播更换 `roomId` 的机制，按主播固定 `hostId` 自动合并更新书签，并在多屏观看时长统计看板中跨场次精准聚合同一主播的陪伴时长与重叠去重。
@@ -153,7 +154,7 @@
 
 ## 📦 下载安装（macOS Apple Silicon）
 
-在 [Build macOS arm64](https://github.com/Gyf0402/yourown-live/actions/workflows/build-macos.yml) 的成功构建中下载 `YourOwn-Live-mac-arm64` 产物。解压后打开 `YourOwn-Live-*-mac-arm64.dmg`，将应用拖入「应用程序」。CI 构建使用临时签名，尚无 Developer ID 签名或公证，首次打开可能会被 Gatekeeper 拦截。请先确认构建来源，再按 macOS「隐私与安全性」中的提示处理。
+前往 [Releases 页面](https://github.com/Gyf0402/yourown-live/releases) 直接下载 **`YourOwn-Live-*-mac-arm64.dmg`**（开发分支最新预览包也可在 [Build macOS arm64](https://github.com/Gyf0402/yourown-live/actions/workflows/build-macos.yml) 的成功构建产物中下载），打开 DMG 后将应用拖入「应用程序」即可。安装包目前使用临时签名，尚无 Developer ID 签名或公证，首次打开若被 Gatekeeper 拦截，请先确认下载来源，再按 macOS「系统设置 → 隐私与安全性」中的提示点击「仍要打开」。
 
 点击红色窗口按钮或按 `⌘W` 会隐藏主窗口。点击 Dock 图标，或从菜单栏中 YourOwn Live 的图标菜单选择「显示 YourOwn Live 主窗口」，即可重新打开。按 `⌘Q` 或从菜单栏图标菜单退出时，应用会先保存数据。设置中心和应用菜单的更新入口会打开 [GitHub Releases](https://github.com/Gyf0402/yourown-live/releases)。
 
@@ -207,10 +208,14 @@ pnpm dist:mac
 
 ---
 
-## 🤝 友情链接与社区支持
+## 🤝 贡献者与社区支持
 
-感谢开源社区与各位开发者的交流与反馈：
+感谢所有为 **YourOwn Live** 提交代码、测试与反馈的贡献者：
 
+[![Contributors](https://contrib.rocks/image?repo=Gyf0402/yourown-live)](https://github.com/Gyf0402/yourown-live/graphs/contributors)
+
+- **[@zhexin233-ui](https://github.com/zhexin233-ui)**（[@zhexin233](https://github.com/zhexin233)）— Apple Silicon Mac 原生运行适配与 DMG 打包工作流（[#9](https://github.com/Gyf0402/yourown-live/pull/9)）
+- **[@XZX317568](https://github.com/XZX317568)** — 虎牙网页版 HEVC 画质对齐、Annex-B FLV 重封装与播放器交互优化（[#4](https://github.com/Gyf0402/yourown-live/pull/4)、[#5](https://github.com/Gyf0402/yourown-live/pull/5)、[#7](https://github.com/Gyf0402/yourown-live/pull/7)）
 - **[LINUX DO](https://linux.do)** — 新的理想型社区（真诚、友善、团结、专业，感谢各位佬友的支持与建议）
 
 ---
