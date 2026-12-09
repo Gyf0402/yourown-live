@@ -14,9 +14,10 @@ import { recordDiagnostic } from './diagnostics';
 
 const GITHUB_OWNER = 'Gyf0402';
 const GITHUB_REPO = 'yourown-live';
-const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
+export const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 const LATEST_RELEASE_HTML_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
+const MAC_UPDATE_MESSAGE = '请前往 GitHub Releases 查看 macOS 更新';
 
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'github.com',
@@ -267,6 +268,15 @@ async function computeFileSha256(filePath: string): Promise<string> {
 
 export async function checkForAppUpdates(overrideCurrentVersion?: string): Promise<AppUpdateCheckResult> {
   const currentVersion = normalizeVersion(overrideCurrentVersion || app.getVersion());
+  if (process.platform === 'darwin') {
+    return {
+      ok: false,
+      currentVersion,
+      hasUpdate: false,
+      releaseUrl: RELEASES_PAGE_URL,
+      error: MAC_UPDATE_MESSAGE,
+    };
+  }
   const portable = isPortableInstall();
   const ua = `YourOwn-Live/${currentVersion}`;
 
@@ -1021,6 +1031,9 @@ export async function downloadUpdateAsset(
   verifiedSha256?: boolean;
   error?: string;
 }> {
+  if (process.platform === 'darwin') {
+    return { ok: false, error: MAC_UPDATE_MESSAGE };
+  }
   if (!isAllowedUpdateUrl(url)) {
     return { ok: false, error: '非法更新下载地址，仅允许从官方 GitHub Releases 下载' };
   }
@@ -1254,6 +1267,9 @@ export async function installDownloadedUpdate(
   filePath: string,
   onQuitForInstaller: () => void
 ): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform === 'darwin') {
+    return { ok: false, error: MAC_UPDATE_MESSAGE };
+  }
   try {
     const resolvedTarget = path.resolve(filePath);
     const allowedDir = path.resolve(getUpdateTempDir()) + path.sep;

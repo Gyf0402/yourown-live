@@ -5,6 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/Gyf0402/yourown-live?style=flat-square&color=ff6a3d&label=Release)](https://github.com/Gyf0402/yourown-live/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Gyf0402/yourown-live/total?style=flat-square&color=2ea44f&label=Downloads)](https://github.com/Gyf0402/yourown-live/releases)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square)
+![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-555?style=flat-square)
 ![Electron](https://img.shields.io/badge/Electron-45-47848F?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-N--API-DEA584?style=flat-square)
 ![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square)
@@ -134,7 +135,8 @@
 | `F` / 双击画面 | 播放器全屏 / 退出全屏 |
 | 鼠标滚轮 / `↑` `↓` | 微调当前直连分屏音量（5% 步进） |
 | `Esc` | 退出全屏 / 还原临时放大分屏 / 关闭弹窗 |
-| `Alt+X` | 全局老板键（一键静音并隐藏窗口，可在设置中修改） |
+| `Alt+X` / macOS `⌥X` | 全局老板键（一键静音并隐藏窗口，可在设置中修改） |
+| macOS `⌘W` / `⌘Q` | 隐藏主窗口 / 保存数据并退出应用 |
 
 ---
 
@@ -149,12 +151,21 @@
 
 ---
 
+## 📦 下载安装（macOS Apple Silicon）
+
+在 [Build macOS arm64](https://github.com/Gyf0402/yourown-live/actions/workflows/build-macos.yml) 的成功构建中下载 `YourOwn-Live-mac-arm64` 产物。解压后打开 `YourOwn-Live-*-mac-arm64.dmg`，将应用拖入「应用程序」。CI 构建使用临时签名，尚无 Developer ID 签名或公证，首次打开可能会被 Gatekeeper 拦截。请先确认构建来源，再按 macOS「隐私与安全性」中的提示处理。
+
+点击红色窗口按钮或按 `⌘W` 会隐藏主窗口。点击 Dock 图标，或从菜单栏中 YourOwn Live 的图标菜单选择「显示 YourOwn Live 主窗口」，即可重新打开。按 `⌘Q` 或从菜单栏图标菜单退出时，应用会先保存数据。设置中心和应用菜单的更新入口会打开 [GitHub Releases](https://github.com/Gyf0402/yourown-live/releases)。
+
+---
+
 ## 🛠️ 从源码运行与打包
 
 ### 环境要求
 - Node.js >= 20
 - pnpm >= 9
-- Windows 10 / 11
+- Windows 10 / 11，或 Apple Silicon Mac
+- macOS 打包使用 arm64 版 Node.js 22.13+、pnpm 11、Rust / Cargo 和 Xcode 命令行工具（`xcode-select --install`）
 
 ### 安装与运行
 
@@ -174,7 +185,16 @@ pnpm build
 pnpm start
 ```
 
-构建完成后，也可以直接双击项目根目录的 `启动YourOwnLive.bat` 快速启动。
+Windows 上也可以双击项目根目录的 `启动YourOwnLive.bat` 快速启动。
+
+### 本地打包（macOS）
+
+```bash
+pnpm install --frozen-lockfile
+pnpm dist:mac
+```
+
+`dist:mac` 会重新构建 Rust 原生核心，并在 `release/` 下生成 Apple Silicon DMG。如果只需要从源码运行，先执行 `pnpm build:rust`，再运行 `pnpm dev` 或 `pnpm start`。
 
 ---
 

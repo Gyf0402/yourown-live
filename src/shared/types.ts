@@ -382,6 +382,7 @@ export interface WatchStatsStore {
 export type TrayAction = 'toggle-mute' | 'open-settings' | 'open-watch-stats';
 
 export interface LiveHubAPI {
+  platform: NodeJS.Platform;
   loadState: () => Promise<PersistedState>;
   saveState: (state: PersistedState) => Promise<void>;
   loadWatchStats: () => Promise<WatchStatsLoadResult>;
@@ -444,6 +445,7 @@ export interface LiveHubAPI {
   cancelUpdateDownload: () => Promise<void>;
   installDownloadedUpdate: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   openExternalUrl: (url: string) => Promise<boolean>;
+  openReleasePage: () => Promise<boolean>;
   onBossKeyTriggered: (callback: (hidden: boolean) => void) => () => void;
   onWindowVisibilityChanged: (
     callback: (payload: { hidden: boolean; bossHidden: boolean }) => void
