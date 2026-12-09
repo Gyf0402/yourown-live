@@ -27,6 +27,7 @@ import {
   supportsDirectDanmakuSend,
 } from '../../shared/platforms';
 import type {
+  CastStreamLoaderType,
   DanmakuArea,
   DanmakuMode,
   DanmakuStatusEvent,
@@ -34,7 +35,7 @@ import type {
   SendDanmakuResult,
   VideoFitMode,
 } from '../../shared/types';
-import { DanmakuOverlay } from './DanmakuOverlay';
+import { DanmakuOverlay, type DanmakuBatchSubscriber } from './DanmakuOverlay';
 import { DanmakuSettingsPopover } from './DanmakuSettingsPopover';
 
 interface VideoLoudnessNodes {
@@ -150,6 +151,8 @@ interface DirectPlayerProps {
   flvUrl?: string;
   flvFallbackUrl?: string;
   hlsUrl?: string;
+  loaderType?: 'auto' | CastStreamLoaderType;
+  tvMode?: boolean;
   muted: boolean;
   volume?: number;
   volumeNormalize?: boolean;
@@ -163,10 +166,12 @@ interface DirectPlayerProps {
   danmakuArea?: DanmakuArea;
   danmakuOpacity?: number;
   danmakuFontSize?: number;
+  danmakuFontScale?: number;
   danmakuSpeed?: number;
   danmakuMode?: DanmakuMode;
   danmakuBlockKeywords?: string[];
   danmakuStatus?: DanmakuStatusEvent | null;
+  danmakuSubscribeBatch?: DanmakuBatchSubscriber;
   onLoginPlatform?: (platform: PlatformId) => void;
   onSwitchToWebMode?: () => void;
   onReconnectDanmaku?: () => void;
@@ -187,6 +192,16 @@ interface DirectPlayerProps {
   onFlvFallback?: () => void;
   onPlaying?: () => void;
   onStats?: (stats: { protocol: 'FLV' | 'HLS'; latencySec: number | null; resolution?: string }) => void;
+  onPlaybackSample?: (sample: {
+    currentTime: number;
+    paused: boolean;
+    muted: boolean;
+    readyState: number;
+    videoWidth: number;
+    videoHeight: number;
+    protocol: 'FLV' | 'HLS';
+    latencySec: number | null;
+  }) => void;
   onError?: (reason: string) => void;
 }
 
@@ -203,6 +218,8 @@ export function DirectPlayer({
   flvUrl,
   flvFallbackUrl,
   hlsUrl,
+  loaderType = 'auto',
+  tvMode = false,
   muted,
   volume: controlledVolume = 1,
   volumeNormalize = false,
@@ -216,10 +233,12 @@ export function DirectPlayer({
   danmakuArea = 'half',
   danmakuOpacity = 0.85,
   danmakuFontSize = 18,
+  danmakuFontScale = 1,
   danmakuSpeed = 1,
   danmakuMode = 'scroll',
   danmakuBlockKeywords = [],
   danmakuStatus = null,
+  danmakuSubscribeBatch,
   onLoginPlatform,
   onSwitchToWebMode,
   onReconnectDanmaku,
@@ -240,6 +259,7 @@ export function DirectPlayer({
   onFlvFallback,
   onPlaying,
   onStats,
+  onPlaybackSample,
   onError,
 }: DirectPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -265,6 +285,8 @@ export function DirectPlayer({
   const [liveBadge, setLiveBadge] = useState<string>('FLV');
   const [videoReady, setVideoReady] = useState(false);
   const [isAudioOnlyStage, setIsAudioOnlyStage] = useState(false);
+  const isAudioOnlyStageRef = useRef(false);
+  isAudioOnlyStageRef.current = isAudioOnlyStage;
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
   const blankProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -278,6 +300,8 @@ export function DirectPlayer({
   const [composerSending, setComposerSending] = useState(false);
   const [composerCooldown, setComposerCooldown] = useState(false);
   const [hudToast, setHudToast] = useState<string | null>(null);
+  const [autoplayAudioBlocked, setAutoplayAudioBlocked] = useState(false);
+  const tvUnmuteBtnRef = useRef<HTMLButtonElement | null>(null);
   const dmPanelRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
@@ -297,6 +321,7 @@ export function DirectPlayer({
   const userPausedRef = useRef(false);
   const onPlayingRef = useRef(onPlaying);
   const onStatsRef = useRef(onStats);
+  const onPlaybackSampleRef = useRef(onPlaybackSample);
   const onErrorRef = useRef(onError);
   const onAutoReconnectRef = useRef(onAutoReconnect);
   const onFlvFallbackRef = useRef(onFlvFallback);
@@ -307,6 +332,7 @@ export function DirectPlayer({
   composerOpenRef.current = composerOpen;
   onPlayingRef.current = onPlaying;
   onStatsRef.current = onStats;
+  onPlaybackSampleRef.current = onPlaybackSample;
   onErrorRef.current = onError;
   onAutoReconnectRef.current = onAutoReconnect;
   onFlvFallbackRef.current = onFlvFallback;
@@ -487,6 +513,14 @@ export function DirectPlayer({
   }, [streamKey]);
 
   useEffect(() => {
+    if (!tvMode || !autoplayAudioBlocked) return;
+    const timer = window.setTimeout(() => {
+      tvUnmuteBtnRef.current?.focus();
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [tvMode, autoplayAudioBlocked]);
+
+  useEffect(() => {
     if (!composerOpen) return;
     window.setTimeout(() => composerInputRef.current?.focus(), 0);
     const onDown = (e: MouseEvent) => {
@@ -665,6 +699,9 @@ export function DirectPlayer({
   useEffect(() => {
     const video = videoRef.current;
     if (video) {
+      if (muted) {
+        setAutoplayAudioBlocked(false);
+      }
       video.muted = muted;
       video.volume = volume;
       if (!muted && sharedLoudnessCtx && sharedLoudnessCtx.state === 'suspended') {
@@ -672,6 +709,21 @@ export function DirectPlayer({
       }
     }
   }, [muted, volume]);
+
+  const unlockAutoplayAudio = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    setAutoplayAudioBlocked(false);
+    video.muted = false;
+    video.volume = Math.max(0.1, volumeRef.current);
+    if (mutedRef.current) {
+      onToggleMute();
+    }
+    if (sharedLoudnessCtx && sharedLoudnessCtx.state === 'suspended') {
+      void sharedLoudnessCtx.resume().catch(() => {});
+    }
+    void video.play().catch(() => {});
+  }, [onToggleMute]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -826,12 +878,19 @@ export function DirectPlayer({
     const shouldUseFlv = Boolean(activeFlvUrl) && !useHlsFallback && mpegts.isSupported();
     const canFallbackToHls = Boolean(flvUrl && hlsUrl && !useHlsFallback);
     const activeProtocol: 'FLV' | 'HLS' = shouldUseFlv ? 'FLV' : 'HLS';
-    const targetUrl = shouldUseFlv ? activeFlvUrl : hlsUrl;
+    const rawTargetUrl = shouldUseFlv ? activeFlvUrl : hlsUrl;
 
-    if (!targetUrl) {
+    if (!rawTargetUrl) {
       onErrorRef.current?.('当前清晰度暂无可用直连流地址');
       return;
     }
+
+    // Resolve root-relative paths (`/cast/media/...`) to absolute same-origin URLs so
+    // `mpegts.js` and `hls.js` Blob Workers (`blob:http://...`) can `self.fetch()` them reliably.
+    const targetUrl =
+      rawTargetUrl.startsWith('/') && typeof window !== 'undefined' && window.location?.origin
+        ? `${window.location.origin}${rawTargetUrl}`
+        : rawTargetUrl;
 
     let disposed = false;
     let flvPlayer: mpegts.Player | null = null;
@@ -882,9 +941,20 @@ export function DirectPlayer({
     };
 
     const handleMediaError = () => {
-      if (video.error?.code === MediaError.MEDIA_ERR_DECODE ||
-          video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
-        tryFlvFallback();
+      const code = video.error?.code;
+      if (
+        code === MediaError.MEDIA_ERR_DECODE ||
+        code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+      ) {
+        if (tryFlvFallback()) return;
+        if (tvMode && loaderType === 'huya-annexb-hevc') {
+          triggerSeamlessReconnect('hevc-decode-error');
+          return;
+        }
+      }
+      // Native HLS (<video src="...m3u8"> without hls.js) reports network/expired errors via MediaError
+      if (!hlsPlayer && !flvPlayer && code) {
+        triggerSeamlessReconnect('hls-error');
       }
     };
 
@@ -985,9 +1055,12 @@ export function DirectPlayer({
     document.addEventListener('visibilitychange', handleVisibility);
 
     if (shouldUseFlv) {
-      const useHuyaHevcLoader = Boolean(
-        platform === 'huya' && flvUrl && flvFallbackUrl && !useFlvFallback
-      );
+      const useHuyaHevcLoader =
+        loaderType === 'huya-annexb-hevc'
+          ? !useFlvFallback
+          : loaderType === 'standard'
+            ? false
+            : Boolean(platform === 'huya' && flvUrl && flvFallbackUrl && !useFlvFallback);
       // mpegts.js Worker clones config over postMessage; keep customLoader inline on main thread
       const wantWorker =
         typeof Worker !== 'undefined' && !disableFlvWorker && !useHuyaHevcLoader;
@@ -1023,6 +1096,9 @@ export function DirectPlayer({
             // Only fall back to muted autoplay on genuine NotAllowedError; never mute on AbortError
             const name = err instanceof Error ? err.name : '';
             if (!disposed && videoRef.current && name === 'NotAllowedError') {
+              if (!mutedRef.current) {
+                setAutoplayAudioBlocked(true);
+              }
               videoRef.current.muted = true;
               void videoRef.current.play().catch(() => {});
             }
@@ -1103,7 +1179,16 @@ export function DirectPlayer({
         if (disposed) return;
         video.muted = mutedRef.current;
         video.volume = volumeRef.current;
-        void video.play().catch(() => {});
+        void video.play().catch((err: unknown) => {
+          const name = err instanceof Error ? err.name : '';
+          if (!disposed && videoRef.current && name === 'NotAllowedError') {
+            if (!mutedRef.current) {
+              setAutoplayAudioBlocked(true);
+            }
+            videoRef.current.muted = true;
+            void videoRef.current.play().catch(() => {});
+          }
+        });
       });
       hlsPlayer.on(Hls.Events.ERROR, (_event, data) => {
         if (disposed || !data.fatal) return;
@@ -1140,7 +1225,16 @@ export function DirectPlayer({
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = targetUrl;
-      void video.play().catch(() => {});
+      void video.play().catch((err: unknown) => {
+        const name = err instanceof Error ? err.name : '';
+        if (!disposed && videoRef.current && name === 'NotAllowedError') {
+          if (!mutedRef.current) {
+            setAutoplayAudioBlocked(true);
+          }
+          videoRef.current.muted = true;
+          void videoRef.current.play().catch(() => {});
+        }
+      });
     } else {
       onErrorRef.current?.('当前环境不支持直连 MSE 解码');
     }
@@ -1195,7 +1289,19 @@ export function DirectPlayer({
           void v.play().catch(() => {});
         }
 
-        if (v.readyState >= 2 && v.videoWidth > 0) {
+        const hasAudioOnlyProgress =
+          v.readyState >= 2 &&
+          v.videoWidth === 0 &&
+          ((!v.paused &&
+            v.currentTime > 0.25 &&
+            (lastObservedTime < 0 || v.currentTime - lastObservedTime >= 0.08)) ||
+            isAudioOnlyStageRef.current);
+
+        if (hasAudioOnlyProgress && !isAudioOnlyStageRef.current) {
+          setIsAudioOnlyStage(true);
+        }
+
+        if (v.readyState >= 2 && (v.videoWidth > 0 || hasAudioOnlyProgress)) {
           startupTicks = 0;
           if (lastObservedTime >= 0 && Math.abs(v.currentTime - lastObservedTime) < 0.05) {
             stalledTicks += 1;
@@ -1222,7 +1328,7 @@ export function DirectPlayer({
           }
           lastObservedTime = v.currentTime;
         } else {
-          // Stream has not decoded its first frame yet: guard against blackhole CDN nodes that accept TCP but send 0 frames
+          // Stream has not decoded its first frame or audio progress yet: guard against blackhole CDN nodes
           startupTicks += 1;
           if (startupTicks >= 5) {
             startupTicks = 0;
@@ -1243,8 +1349,10 @@ export function DirectPlayer({
         }
       }
 
-      if (v.readyState >= 2 && v.videoWidth > 0) {
-        setVideoReady(true);
+      if (v.readyState >= 2 && (v.videoWidth > 0 || isAudioOnlyStageRef.current || v.currentTime > 0.25)) {
+        if (v.videoWidth > 0) {
+          setVideoReady(true);
+        }
         if (stalledTicks === 0 && !v.paused) {
           onPlayingRef.current?.();
         }
@@ -1269,6 +1377,16 @@ export function DirectPlayer({
         setLiveBadge((prev) => (prev === nextBadge ? prev : nextBadge));
       }
       onStatsRef.current?.({ protocol: activeProtocol, latencySec: roundedLatency, resolution });
+      onPlaybackSampleRef.current?.({
+        currentTime: v.currentTime,
+        paused: v.paused || userPausedRef.current,
+        muted: v.muted,
+        readyState: v.readyState,
+        videoWidth: v.videoWidth,
+        videoHeight: v.videoHeight,
+        protocol: activeProtocol,
+        latencySec: roundedLatency,
+      });
     }, 1500);
 
     return () => {
@@ -1312,6 +1430,8 @@ export function DirectPlayer({
     flvUrl,
     flvFallbackUrl,
     hlsUrl,
+    loaderType,
+    tvMode,
     useFlvFallback,
     useHlsFallback,
     disableFlvWorker,
@@ -1422,6 +1542,16 @@ export function DirectPlayer({
         ) {
           return;
         }
+        if (e.key === 'Enter' && tvMode) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (autoplayAudioBlocked) {
+            unlockAutoplayAudio();
+          } else {
+            wakeControls();
+          }
+          return;
+        }
         if (e.key === 'Enter' && platform) {
           e.preventDefault();
           e.stopPropagation();
@@ -1460,15 +1590,35 @@ export function DirectPlayer({
       <video
         ref={videoRef}
         className={`direct-video ${videoReady ? 'is-ready' : ''} ${fitMode === 'cover' ? 'fit-cover' : ''}`}
-        crossOrigin="anonymous"
+        crossOrigin={tvMode ? undefined : 'anonymous'}
         autoPlay
         playsInline
         muted={muted}
+        onClick={() => {
+          if (tvMode && autoplayAudioBlocked) {
+            unlockAutoplayAudio();
+          }
+        }}
         onDoubleClick={(e) => {
           e.stopPropagation();
           toggleFullscreen();
         }}
       />
+
+      {tvMode && autoplayAudioBlocked && (
+        <button
+          ref={tvUnmuteBtnRef}
+          type="button"
+          className="tv-unmute-banner"
+          onClick={(e) => {
+            e.stopPropagation();
+            unlockAutoplayAudio();
+          }}
+        >
+          <Volume2 size={20} />
+          <span>浏览器已静音自动起播 · 按遥控器【确定 / OK】键或点此开启声音</span>
+        </button>
+      )}
 
       {isAudioOnlyStage && platform === 'xiaohongshu' && (
         <div
@@ -1559,12 +1709,14 @@ export function DirectPlayer({
         area={danmakuArea}
         opacity={danmakuOpacity}
         fontSize={danmakuFontSize}
+        fontScale={danmakuFontScale}
         speed={danmakuSpeed}
         mode={danmakuMode}
         blockKeywords={danmakuBlockKeywords}
-        onSendDanmaku={handleSendDanmaku}
-        onLoginPlatform={onLoginPlatform}
-        onSwitchToWebMode={onSwitchToWebMode}
+        subscribeBatch={danmakuSubscribeBatch}
+        onSendDanmaku={tvMode ? undefined : handleSendDanmaku}
+        onLoginPlatform={tvMode ? undefined : onLoginPlatform}
+        onSwitchToWebMode={tvMode ? undefined : onSwitchToWebMode}
       />
 
       {composerOpen && platform && (
@@ -1821,15 +1973,17 @@ export function DirectPlayer({
             </button>
           )}
 
-          <button
-            className="direct-ctrl-btn"
-            onClick={() => void handleScreenshot()}
-            title="一键截图并复制到剪贴板"
-          >
-            <Camera size={13} />
-          </button>
+          {!tvMode && (
+            <button
+              className="direct-ctrl-btn"
+              onClick={() => void handleScreenshot()}
+              title="一键截图并复制到剪贴板"
+            >
+              <Camera size={13} />
+            </button>
+          )}
 
-          {platform && (
+          {!tvMode && platform && (
             <button
               type="button"
               data-dm-composer-toggle="1"

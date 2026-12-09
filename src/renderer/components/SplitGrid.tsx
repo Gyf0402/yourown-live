@@ -81,6 +81,13 @@ interface SplitGridProps {
   onChangeDanmakuSpeed: (speed: number) => void;
   onChangeDanmakuMode: (mode: DanmakuMode) => void;
   onChangeDanmakuBlockKeywords: (keywords: string[]) => void;
+  castTargetSlotIndex?: number | null;
+  castSuspendedSlotIndex?: number | null;
+  castTvDeviceLabel?: string;
+  castTvMetricsText?: string;
+  onOpenCastModal?: () => void;
+  onResumeLocalFromCast?: () => void;
+  onStopAllCasting?: () => void;
 }
 
 function getLayoutClassName(layout: AppSettings['layout']): string {
@@ -123,6 +130,13 @@ export function SplitGrid({
   onChangeDanmakuSpeed,
   onChangeDanmakuMode,
   onChangeDanmakuBlockKeywords,
+  castTargetSlotIndex = null,
+  castSuspendedSlotIndex = null,
+  castTvDeviceLabel,
+  castTvMetricsText,
+  onOpenCastModal,
+  onResumeLocalFromCast,
+  onStopAllCasting,
 }: SplitGridProps) {
   const gridRef = useRef<HTMLDivElement | null>(null);
   const colDividerRef = useRef<HTMLDivElement | null>(null);
@@ -327,6 +341,17 @@ export function SplitGrid({
               onClearPane={onClearPane}
               onSwapPanes={onSwapPanes}
               onLoginPlatform={onLoginPlatform}
+              isCastTarget={castTargetSlotIndex === pane.slotIndex}
+              isCastSuspended={castSuspendedSlotIndex === pane.slotIndex}
+              castDeviceLabel={
+                castSuspendedSlotIndex === pane.slotIndex ? castTvDeviceLabel : undefined
+              }
+              castMetricsText={
+                castSuspendedSlotIndex === pane.slotIndex ? castTvMetricsText : undefined
+              }
+              onOpenCastModal={onOpenCastModal}
+              onResumeLocalFromCast={onResumeLocalFromCast}
+              onStopAllCasting={onStopAllCasting}
             />
           );
         })}

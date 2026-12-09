@@ -42,7 +42,7 @@ export interface DiagnosticLogEntry {
   id: string;
   ts: number;
   level: 'info' | 'warn' | 'error';
-  source: 'stream' | 'danmaku' | 'window' | 'auth' | 'system';
+  source: 'stream' | 'danmaku' | 'window' | 'auth' | 'cast' | 'system';
   message: string;
 }
 
@@ -109,12 +109,19 @@ export interface AppSettings {
   splitRatios?: SplitRatios;
   windowBounds?: WindowBounds;
   bossKeyShortcut: string;
+  castBindAddress?: string;
+  castPort?: number;
+  castTargetSlotIndex?: number;
+  castLocalSuspend?: boolean;
+  castDanmakuScale?: number;
+  castBossNoticeAcked?: boolean;
   panes: PaneSlot[];
 }
 
 export interface PersistedState {
   channels: Channel[];
   settings: AppSettings;
+  revision?: number;
 }
 
 export interface WebviewPurifyConfig {
@@ -199,6 +206,12 @@ export interface DirectStreamRequest {
   autoHighestQuality?: boolean;
   supportsHevc?: boolean;
   supportedCodecs?: ClientCodecCapabilities;
+  /**
+   * When true, any upstream CDN speed/fallback probes must pass hop-by-hop
+   * public-unicast DNS validation and pinned IP connection before touching sockets.
+   */
+  enforcePublicStreamProbe?: boolean;
+  allowLoopbackProbeForTest?: boolean;
 }
 
 export interface DirectStreamResult {
@@ -379,17 +392,181 @@ export interface WatchStatsStore {
   daily: Record<string, DailyWatchBucket>;
 }
 
-export type TrayAction = 'toggle-mute' | 'open-settings' | 'open-watch-stats';
+export type TrayAction = 'toggle-mute' | 'open-settings' | 'open-watch-stats' | 'open-cast';
+
+export interface ActiveWatchPanePayload {
+  slotIndex: number;
+  platform: PlatformId;
+  roomId: string;
+  hostId?: string;
+  channelId?: string | null;
+  displayName?: string;
+  title?: string;
+  category?: string;
+  url?: string;
+  unmuted: boolean;
+  solo?: boolean;
+}
+
+export interface WatchStatsSyncSnapshot {
+  store: WatchStatsStore;
+  readError: string | null;
+  historyRevision: number;
+  lookup: Record<string, number>;
+  activeStreamerKeys: string[];
+  activeSessionSecondsByKey: Record<string, number>;
+  activePanes: ActiveWatchPanePayload[];
+}
+
+export interface CastNetworkInterfaceInfo {
+  id: string;
+  name: string;
+  address: string;
+}
+
+export type CastDeviceRole = 'tv' | 'remote';
+
+export interface CastPairingRequest {
+  requestId: string;
+  role: CastDeviceRole;
+  code: string;
+  deviceHint: string;
+  ip: string;
+  requestedAt: number;
+  expiresAt: number;
+}
+
+export interface CastPairedDevice {
+  deviceId: string;
+  role: CastDeviceRole;
+  deviceHint: string;
+  ip: string;
+  connected: boolean;
+  pairedAt: number;
+  lastSeenAt: number;
+  playing?: boolean;
+  protocol?: 'FLV' | 'HLS';
+  resolution?: string;
+  latencySec?: number | null;
+}
+
+export interface CastConfigPatch {
+  enabled?: boolean;
+  bindAddress?: string;
+  port?: number;
+  targetSlotIndex?: number;
+  localSuspendOnPlaying?: boolean;
+  tvDanmakuScale?: number;
+}
+
+export type CastStreamLoaderType = 'standard' | 'huya-annexb-hevc';
+
+export interface CastStreamDescriptor {
+  epoch: number;
+  slotIndex: number;
+  platform: PlatformId | null;
+  roomId: string | null;
+  hostId?: string;
+  title?: string;
+  anchorName?: string;
+  avatarUrl?: string;
+  coverUrl?: string;
+  category?: string;
+  status: 'idle' | 'resolving' | 'live' | 'offline' | 'error';
+  error?: string;
+  container?: 'flv' | 'hls';
+  codec?: 'avc' | 'hevc' | 'av1';
+  loaderType: CastStreamLoaderType;
+  flvProxyUrl?: string;
+  flvFallbackProxyUrl?: string;
+  flvFallbackQualityId?: string;
+  hlsProxyUrl?: string;
+  qualities: StreamOptionItem[];
+  lines: StreamOptionItem[];
+  danmakuSupported: boolean;
+}
+
+export interface CastTvSettingsSnapshot {
+  muted: boolean;
+  volume: number;
+  fitMode: VideoFitMode;
+  danmakuEnabled: boolean;
+  danmakuArea: DanmakuArea;
+  danmakuOpacity: number;
+  danmakuFontSize: number;
+  danmakuScale: number;
+  danmakuSpeed: number;
+  danmakuMode: DanmakuMode;
+  danmakuBlockKeywords: string[];
+}
+
+export interface CastRemoteControlCommand {
+  type:
+    | 'select-channel'
+    | 'select-slot'
+    | 'select-quality'
+    | 'select-line'
+    | 'reload-stream'
+    | 'toggle-mute'
+    | 'set-volume'
+    | 'toggle-danmaku'
+    | 'update-danmaku-prefs';
+  channelId?: string;
+  slotIndex?: number;
+  qualityId?: string;
+  lineId?: string;
+  volume?: number;
+  danmakuArea?: DanmakuArea;
+  danmakuOpacity?: number;
+  danmakuFontSize?: number;
+  danmakuScale?: number;
+  danmakuSpeed?: number;
+  danmakuMode?: DanmakuMode;
+}
+
+export interface CastServerStatus {
+  enabled: boolean;
+  listening: boolean;
+  bindAddress: string;
+  port: number;
+  actualPort: number | null;
+  tvUrl: string | null;
+  remotePairingUrl: string | null;
+  remoteBootstrapExpiresAt: number | null;
+  interfaces: CastNetworkInterfaceInfo[];
+  targetSlotIndex: number;
+  localSuspendOnPlaying: boolean;
+  localSuspendActive: boolean;
+  tvDanmakuScale: number;
+  activeTvDevice: CastPairedDevice | null;
+  pairedDevices: CastPairedDevice[];
+  pendingPairings: CastPairingRequest[];
+  currentStream: CastStreamDescriptor | null;
+  error?: string;
+}
 
 export interface LiveHubAPI {
   platform: NodeJS.Platform;
   loadState: () => Promise<PersistedState>;
-  saveState: (state: PersistedState) => Promise<void>;
+  saveState: (state: PersistedState) => Promise<number | void>;
   loadWatchStats: () => Promise<WatchStatsLoadResult>;
   saveWatchStats: (
     stats: WatchStatsStore,
     options?: WatchStatsSaveOptions
   ) => Promise<WatchStatsSaveResult>;
+  getWatchStatsSnapshot: () => Promise<WatchStatsSyncSnapshot>;
+  reportDesktopWatchSlot: (
+    slotIndex: number,
+    pane: ActiveWatchPanePayload | null
+  ) => Promise<void>;
+  clearDesktopWatchSlotsFrom: (visibleSlotCount: number) => Promise<void>;
+  removeWatchStreamer: (
+    streamerKey: string,
+    memberKeys?: string[]
+  ) => Promise<WatchStatsSyncSnapshot>;
+  clearAllWatchStats: () => Promise<WatchStatsSyncSnapshot>;
+  importWatchStatsStore: (store: WatchStatsStore) => Promise<WatchStatsSyncSnapshot>;
+  flushWatchStats: () => Promise<boolean>;
   ackBeforeClose: () => Promise<void>;
   setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
   setWindowFullScreen: (flag: boolean) => Promise<boolean>;
@@ -446,6 +623,12 @@ export interface LiveHubAPI {
   installDownloadedUpdate: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   openExternalUrl: (url: string) => Promise<boolean>;
   openReleasePage: () => Promise<boolean>;
+  getCastStatus: () => Promise<CastServerStatus>;
+  updateCastConfig: (patch: CastConfigPatch) => Promise<CastServerStatus>;
+  refreshRemotePairingQr: () => Promise<CastServerStatus>;
+  respondCastPairing: (requestId: string, approve: boolean) => Promise<CastServerStatus>;
+  revokeCastDevice: (deviceId: string) => Promise<CastServerStatus>;
+  stopAllCasting: () => Promise<CastServerStatus>;
   onBossKeyTriggered: (callback: (hidden: boolean) => void) => () => void;
   onWindowVisibilityChanged: (
     callback: (payload: { hidden: boolean; bossHidden: boolean }) => void
@@ -460,4 +643,9 @@ export interface LiveHubAPI {
   onBeforeWindowClose: (callback: () => void) => () => void;
   onWindowFullScreenChanged: (callback: (isFullScreen: boolean) => void) => () => void;
   onUpdateDownloadProgress: (callback: (progress: UpdateDownloadProgress) => void) => () => void;
+  onWatchStatsUpdated: (callback: (snapshot: WatchStatsSyncSnapshot) => void) => () => void;
+  onCastStatusChanged: (callback: (status: CastServerStatus) => void) => () => void;
+  onCastRemoteCommand: (
+    callback: (cmd: CastRemoteControlCommand, authoritativeState?: PersistedState) => void
+  ) => () => void;
 }

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ShieldCheck, Tv } from 'lucide-react';
+import { applyCastRemoteCommandToSettings } from '../shared/cast-command';
 import {
   DEFAULT_GROUPS,
   LAYOUT_CONFIGS,
@@ -18,6 +20,8 @@ import type {
   AppSettings,
   AppUpdateCheckResult,
   AuthStatusMap,
+  CastConfigPatch,
+  CastServerStatus,
   Channel,
   ChannelPlatform,
   ChannelQuickOption,
@@ -35,6 +39,7 @@ import type {
   SplitRatios,
   ThemeMode,
 } from '../shared/types';
+import { CastModal } from './components/CastModal';
 import { LoginModal } from './components/LoginModal';
 import { Sidebar } from './components/Sidebar';
 import { SplitGrid } from './components/SplitGrid';
@@ -120,6 +125,8 @@ export function App() {
   const [webviewPreloadPath, setWebviewPreloadPath] = useState('');
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [watchStatsModalOpen, setWatchStatsModalOpen] = useState(false);
+  const [castModalOpen, setCastModalOpen] = useState(false);
+  const [castStatus, setCastStatus] = useState<CastServerStatus | null>(null);
   const [watchSecondsLookup, setWatchSecondsLookup] = useState<Record<string, number>>({});
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
@@ -140,6 +147,8 @@ export function App() {
   channelsRef.current = channels;
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
+  const stateRevisionRef = useRef<number>(1);
+  const skipNextAutoSaveRef = useRef(false);
   const hydratedRef = useRef(false);
   hydratedRef.current = hydrated;
   const activeSlotRef = useRef(activeSlotIndex);
@@ -248,6 +257,9 @@ export function App() {
       window.livehub.getAuthStatus(),
     ]).then(([state, preloadPath, initialAuth]) => {
       if (!mounted) return;
+      if (typeof state.revision === 'number' && state.revision >= 1) {
+        stateRevisionRef.current = state.revision;
+      }
       setChannels(state.channels);
       setSettings(state.settings);
       setWebviewPreloadPath(preloadPath);
@@ -285,6 +297,40 @@ export function App() {
       applyAuthStatusUpdate(status, changedPlatform);
     });
 
+    if (typeof window.livehub.getCastStatus === 'function') {
+      void window.livehub
+        .getCastStatus()
+        .then((st) => {
+          if (mounted) setCastStatus(st);
+        })
+        .catch(() => {});
+    }
+
+    const unlistenCastStatus =
+      typeof window.livehub.onCastStatusChanged === 'function'
+        ? window.livehub.onCastStatusChanged((st) => {
+            if (mounted) setCastStatus(st);
+          })
+        : () => {};
+
+    const unlistenCastRemoteCmd =
+      typeof window.livehub.onCastRemoteCommand === 'function'
+        ? window.livehub.onCastRemoteCommand((cmd, authoritativeState) => {
+            if (
+              authoritativeState &&
+              typeof authoritativeState.revision === 'number' &&
+              authoritativeState.revision > stateRevisionRef.current
+            ) {
+              stateRevisionRef.current = authoritativeState.revision;
+            }
+            skipNextAutoSaveRef.current = true;
+            setSettings((prev) =>
+              authoritativeState?.settings ??
+              applyCastRemoteCommandToSettings(prev, channelsRef.current, cmd)
+            );
+          })
+        : () => {};
+
     const unlistenTray =
       typeof window.livehub.onTrayAction === 'function'
         ? window.livehub.onTrayAction((action) => {
@@ -292,10 +338,17 @@ export function App() {
               setSettings((prev) => ({ ...prev, globalMuted: !prev.globalMuted }));
             } else if (action === 'open-settings') {
               setWatchStatsModalOpen(false);
+              setCastModalOpen(false);
               setLoginModalOpen(true);
             } else if (action === 'open-watch-stats') {
               setLoginModalOpen(false);
+              setCastModalOpen(false);
               setWatchStatsModalOpen(true);
+            } else if (action === 'open-cast') {
+              setLoginModalOpen(false);
+              setWatchStatsModalOpen(false);
+              setUpdateModalOpen(false);
+              setCastModalOpen(true);
             }
           })
         : () => {};
@@ -306,10 +359,17 @@ export function App() {
             const flushTasks: Array<Promise<unknown>> = [watchStatsTracker.flushAsync()];
             if (hydratedRef.current) {
               flushTasks.push(
-                window.livehub.saveState({
-                  channels: channelsRef.current,
-                  settings: settingsRef.current,
-                })
+                window.livehub
+                  .saveState({
+                    channels: channelsRef.current,
+                    settings: settingsRef.current,
+                    revision: stateRevisionRef.current,
+                  })
+                  .then((rev) => {
+                    if (typeof rev === 'number' && rev > stateRevisionRef.current) {
+                      stateRevisionRef.current = rev;
+                    }
+                  })
               );
             }
             void Promise.allSettled(flushTasks).finally(() => {
@@ -333,6 +393,8 @@ export function App() {
       unlistenBoss();
       unlistenWindowVisibility();
       unlistenAuth();
+      unlistenCastStatus();
+      unlistenCastRemoteCmd();
       unlistenTray();
       unlistenClose();
       unlistenFullscreen();
@@ -347,6 +409,7 @@ export function App() {
       void window.livehub.saveState({
         channels: channelsRef.current,
         settings: settingsRef.current,
+        revision: stateRevisionRef.current,
       });
     };
     window.addEventListener('beforeunload', flushNow);
@@ -357,14 +420,24 @@ export function App() {
 
   useEffect(() => {
     if (!hydrated) return;
-    const payload: PersistedState = { channels, settings };
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
+    const snapshotRev = stateRevisionRef.current;
+    const payload: PersistedState = { channels, settings, revision: snapshotRev };
+    const delayMs = castStatus?.listening ? 90 : 420;
     const timer = window.setTimeout(() => {
-      void window.livehub.saveState(payload);
-    }, 420);
+      void window.livehub.saveState(payload).then((rev) => {
+        if (typeof rev === 'number' && rev > stateRevisionRef.current) {
+          stateRevisionRef.current = rev;
+        }
+      });
+    }, delayMs);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [channels, settings, hydrated]);
+  }, [channels, settings, hydrated, castStatus?.listening]);
 
   const refreshLiveStatuses = useCallback(async (targetList?: Channel[]) => {
     const rawList = targetList ?? channelsRef.current;
@@ -1404,6 +1477,70 @@ export function App() {
     setSettings((prev) => ({ ...prev, ignoredUpdateVersion: version }));
   }, []);
 
+  const handleOpenCastModal = useCallback(() => {
+    setLoginModalOpen(false);
+    setWatchStatsModalOpen(false);
+    setUpdateModalOpen(false);
+    setCastModalOpen(true);
+  }, []);
+
+  const handleUpdateCastConfig = useCallback(async (patch: CastConfigPatch) => {
+    if (typeof window.livehub?.updateCastConfig !== 'function') return;
+    const next = await window.livehub.updateCastConfig(patch);
+    setCastStatus(next);
+    setSettings((prev) => ({
+      ...prev,
+      ...(next.bindAddress ? { castBindAddress: next.bindAddress } : {}),
+      castPort: next.port,
+      castTargetSlotIndex: next.targetSlotIndex,
+      castLocalSuspend: next.localSuspendOnPlaying,
+      castDanmakuScale: next.tvDanmakuScale,
+    }));
+  }, []);
+
+  const handleRefreshRemoteQr = useCallback(async () => {
+    if (typeof window.livehub?.refreshRemotePairingQr !== 'function') return;
+    const next = await window.livehub.refreshRemotePairingQr();
+    setCastStatus(next);
+  }, []);
+
+  const handleRespondCastPairing = useCallback(async (requestId: string, approve: boolean) => {
+    if (typeof window.livehub?.respondCastPairing !== 'function') return;
+    const next = await window.livehub.respondCastPairing(requestId, approve);
+    setCastStatus(next);
+  }, []);
+
+  const handleRevokeCastDevice = useCallback(async (deviceId: string) => {
+    if (typeof window.livehub?.revokeCastDevice !== 'function') return;
+    const next = await window.livehub.revokeCastDevice(deviceId);
+    setCastStatus(next);
+  }, []);
+
+  const handleStopAllCasting = useCallback(async () => {
+    if (typeof window.livehub?.stopAllCasting !== 'function') return;
+    const next = await window.livehub.stopAllCasting();
+    setCastStatus(next);
+  }, []);
+
+  const handleResumeLocalFromCast = useCallback(() => {
+    void handleUpdateCastConfig({ localSuspendOnPlaying: false });
+  }, [handleUpdateCastConfig]);
+
+  const castTvMetricsText = useMemo(() => {
+    const tv = castStatus?.activeTvDevice;
+    if (!tv) return undefined;
+    const parts = [
+      tv.protocol,
+      tv.resolution,
+      typeof tv.latencySec === 'number' ? `延迟 ${tv.latencySec}s` : undefined,
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(' · ') : undefined;
+  }, [
+    castStatus?.activeTvDevice?.protocol,
+    castStatus?.activeTvDevice?.resolution,
+    castStatus?.activeTvDevice?.latencySec,
+  ]);
+
   // Silent background update check shortly after launch (never blocks startup or pops up abruptly)
   useEffect(() => {
     if (isMac || !hydrated || typeof window.livehub?.checkForUpdates !== 'function') return;
@@ -1439,6 +1576,10 @@ export function App() {
           setWatchStatsModalOpen(false);
           return;
         }
+        if (castModalOpen) {
+          setCastModalOpen(false);
+          return;
+        }
         if (loginModalOpen) {
           setLoginModalOpen(false);
           return;
@@ -1461,7 +1602,7 @@ export function App() {
         return;
       }
 
-      if (loginModalOpen || updateModalOpen || watchStatsModalOpen) return;
+      if (loginModalOpen || updateModalOpen || watchStatsModalOpen || castModalOpen) return;
 
       const visibleCount = LAYOUT_CONFIGS[settingsRef.current.layout].count;
       if (e.key >= '1' && e.key <= '4') {
@@ -1499,6 +1640,7 @@ export function App() {
     loginModalOpen,
     updateModalOpen,
     watchStatsModalOpen,
+    castModalOpen,
     fullscreenSlotIndex,
     maximizedSlotIndex,
     handleToggleSolo,
@@ -1578,15 +1720,28 @@ export function App() {
         onOpenWatchStats={() => {
           setLoginModalOpen(false);
           setUpdateModalOpen(false);
+          setCastModalOpen(false);
           setWatchStatsModalOpen((v) => !v);
+        }}
+        castOpen={castModalOpen}
+        castListening={Boolean(castStatus?.listening)}
+        castTvPlaying={Boolean(castStatus?.activeTvDevice?.playing)}
+        castPendingCount={castStatus?.pendingPairings.length ?? 0}
+        onOpenCastModal={() => {
+          setLoginModalOpen(false);
+          setWatchStatsModalOpen(false);
+          setUpdateModalOpen(false);
+          setCastModalOpen((v) => !v);
         }}
         onOpenLoginModal={() => {
           setWatchStatsModalOpen(false);
+          setCastModalOpen(false);
           setLoginModalOpen(true);
         }}
         availableUpdateVersion={availableUpdateVersion}
         onOpenUpdateModal={() => {
           setLoginModalOpen(false);
+          setCastModalOpen(false);
           setUpdateModalOpen(true);
         }}
       />
@@ -1619,10 +1774,12 @@ export function App() {
             onOpenWatchStats={() => {
               setLoginModalOpen(false);
               setUpdateModalOpen(false);
+              setCastModalOpen(false);
               setWatchStatsModalOpen(true);
             }}
             onOpenLoginModal={() => {
               setWatchStatsModalOpen(false);
+              setCastModalOpen(false);
               setLoginModalOpen(true);
             }}
           />
@@ -1663,6 +1820,15 @@ export function App() {
           onChangeDanmakuSpeed={handleChangeDanmakuSpeed}
           onChangeDanmakuMode={handleChangeDanmakuMode}
           onChangeDanmakuBlockKeywords={handleChangeDanmakuBlockKeywords}
+          castTargetSlotIndex={castStatus?.listening ? castStatus.targetSlotIndex : null}
+          castSuspendedSlotIndex={
+            castStatus?.localSuspendActive ? castStatus.targetSlotIndex : null
+          }
+          castTvDeviceLabel={castStatus?.activeTvDevice?.deviceHint}
+          castTvMetricsText={castTvMetricsText}
+          onOpenCastModal={handleOpenCastModal}
+          onResumeLocalFromCast={handleResumeLocalFromCast}
+          onStopAllCasting={() => void handleStopAllCasting()}
         />
       </div>
 
@@ -1698,6 +1864,48 @@ export function App() {
           onOpenChannel={openChannelSmart}
           onOpenUnbookmarkedStreamer={openUnbookmarkedStreamerSmart}
           onBookmarkStreamer={(ch) => handleAddChannel(ch, false)}
+        />
+      )}
+
+      {!castModalOpen && (castStatus?.pendingPairings.length ?? 0) > 0 && (
+        <div className="cast-floating-pairing-banner" role="status">
+          <Tv size={18} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
+          <div className="cast-floating-pairing-text">
+            <strong>
+              {castStatus!.pendingPairings[0].role === 'tv' ? '电视大屏' : '手机遥控器'}请求接入 ·
+              配对码 {castStatus!.pendingPairings[0].code}
+            </strong>
+            <span>
+              {castStatus!.pendingPairings[0].deviceHint} ({castStatus!.pendingPairings[0].ip})
+            </span>
+          </div>
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() =>
+              void handleRespondCastPairing(castStatus!.pendingPairings[0].requestId, true)
+            }
+          >
+            <ShieldCheck size={13} />
+            <span>允许</span>
+          </button>
+          <button type="button" className="icon-btn" onClick={handleOpenCastModal}>
+            <span>查看</span>
+          </button>
+        </div>
+      )}
+
+      {castModalOpen && (
+        <CastModal
+          status={castStatus}
+          panes={settings.panes}
+          bossKeyShortcut={settings.bossKeyShortcut}
+          onClose={() => setCastModalOpen(false)}
+          onUpdateConfig={handleUpdateCastConfig}
+          onRefreshRemoteQr={handleRefreshRemoteQr}
+          onRespondPairing={handleRespondCastPairing}
+          onRevokeDevice={handleRevokeCastDevice}
+          onStopAll={handleStopAllCasting}
         />
       )}
 

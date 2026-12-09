@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { VersionedStateAuthority } from '../shared/cast-command';
 import {
   buildCanonicalUrl,
   buildWebRoomId,
@@ -33,10 +34,13 @@ import {
   suggestWebSiteName,
 } from '../shared/platforms';
 import type {
+  ActiveWatchPanePayload,
   AppSettings,
   AuthStatusMap,
+  CastConfigPatch,
   ChannelPlatform,
   DirectStreamRequest,
+  LiveRoomStatus,
   LiveStatusCheckItem,
   PaneSlot,
   PersistedState,
@@ -47,6 +51,8 @@ import type {
   WatchStatsStore,
   WindowBounds,
 } from '../shared/types';
+import { WatchStatsTracker } from '../shared/watch-stats-tracker';
+import { CastServer } from './cast-server';
 import { WatchStatsDiskPersistence } from './watch-stats-persistence';
 import {
   checkLiveStatuses,
@@ -102,12 +108,20 @@ let isQuitting = false;
 let currentBossShortcut = DEFAULT_BOSS_KEY_SHORTCUT;
 let latestWindowBounds: WindowBounds | undefined;
 let lastSavedState: PersistedState | null = null;
+let stateAuthority: VersionedStateAuthority | null = null;
 let saveQueue: Promise<void> = Promise.resolve();
 let beforeCloseAckResolver: (() => void) | null = null;
 const watchStatsPersistence = new WatchStatsDiskPersistence({
   getFilePath: () => getWatchStatsFilePath(),
   onDiagnostic: (level, message) => recordDiagnostic(level, 'system', message),
 });
+const mainWatchStatsTracker = new WatchStatsTracker({
+  loadStats: () => watchStatsPersistence.load(),
+  saveStats: (store, opts) => watchStatsPersistence.save(store, opts),
+  isDocumentHiddenFn: () => false,
+});
+let castServer: CastServer | null = null;
+let cachedLiveStatuses: Record<string, LiveRoomStatus> = {};
 let boundsSaveTimer: NodeJS.Timeout | null = null;
 const loginWindows = new Map<PlatformId, BrowserWindow>();
 const extraWindows = new Set<BrowserWindow>();
@@ -135,6 +149,24 @@ subscribeDiagnostics((entry) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('livehub:diagnostic-log', entry);
   }
+});
+
+function emitWatchStatsSnapshotToRenderer(force = false): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const windowHidden = !mainWindow.isVisible() || mainWindow.isMinimized();
+  if (!force && (isBossHidden || windowHidden)) return;
+  try {
+    mainWindow.webContents.send(
+      'livehub:watch-stats-updated',
+      mainWatchStatsTracker.getSyncSnapshot()
+    );
+  } catch {
+    // Ignore if webContents is not ready
+  }
+}
+
+mainWatchStatsTracker.subscribeRealtime(() => {
+  emitWatchStatsSnapshotToRenderer(false);
 });
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -222,24 +254,37 @@ async function loadPersistedState(): Promise<PersistedState> {
       },
     };
     latestWindowBounds = loaded.settings.windowBounds;
-    lastSavedState = loaded;
-    return loaded;
+    const versioned = stateAuthority
+      ? stateAuthority.resetFromLoaded(loaded)
+      : (() => {
+          stateAuthority = new VersionedStateAuthority(loaded);
+          return stateAuthority.getState();
+        })();
+    lastSavedState = versioned;
+    return versioned;
   } catch {
     const fallback = createDefaultState();
-    lastSavedState = fallback;
-    return fallback;
+    const versioned = stateAuthority
+      ? stateAuthority.resetFromLoaded(fallback)
+      : (() => {
+          stateAuthority = new VersionedStateAuthority(fallback);
+          return stateAuthority.getState();
+        })();
+    lastSavedState = versioned;
+    return versioned;
   }
 }
 
-function savePersistedState(state: PersistedState): Promise<void> {
+function writeAuthoritativeStateToDisk(authoritative: PersistedState): Promise<void> {
   const merged: PersistedState = {
-    ...state,
+    ...authoritative,
     settings: {
-      ...state.settings,
+      ...authoritative.settings,
       ...(latestWindowBounds ? { windowBounds: latestWindowBounds } : {}),
     },
   };
   lastSavedState = merged;
+  castServer?.notifyDesktopStateChanged(merged);
   const serialized = JSON.stringify(merged, null, 2);
 
   saveQueue = saveQueue
@@ -252,6 +297,15 @@ function savePersistedState(state: PersistedState): Promise<void> {
       await fs.rename(tmpPath, filePath);
     });
   return saveQueue;
+}
+
+async function savePersistedStateFromDesktop(incoming: PersistedState): Promise<number> {
+  if (!stateAuthority) {
+    stateAuthority = new VersionedStateAuthority(incoming);
+  }
+  const { state, revision } = stateAuthority.acceptDesktopSnapshot(incoming);
+  await writeAuthoritativeStateToDisk(state);
+  return revision;
 }
 
 function cookieDomainMatches(cookieDomain: string | undefined, domainKeyword: string): boolean {
@@ -806,6 +860,13 @@ function syncDanmakuVisibility(): void {
     mainWindow.isMinimized();
   const effectiveHidden = isBossHidden || windowHidden;
   danmakuManager.setRendererHidden(effectiveHidden);
+  mainWatchStatsTracker.setWindowVisibility({
+    hidden: windowHidden,
+    bossHidden: isBossHidden,
+  });
+  if (!effectiveHidden) {
+    emitWatchStatsSnapshotToRenderer(true);
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
       mainWindow.webContents.send('livehub:window-visibility', {
@@ -859,6 +920,15 @@ function updateTrayMenu(): void {
       click: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('livehub:tray-action', 'toggle-mute');
+        }
+      },
+    },
+    {
+      label: '大屏投屏与手机遥控',
+      click: () => {
+        showMainWindow();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('livehub:tray-action', 'open-cast');
         }
       },
     },
@@ -939,8 +1009,9 @@ function scheduleBoundsPersist(): void {
   if (boundsSaveTimer) clearTimeout(boundsSaveTimer);
   boundsSaveTimer = setTimeout(() => {
     boundsSaveTimer = null;
-    if (lastSavedState && !isQuitting) {
-      void savePersistedState(lastSavedState);
+    const auth = stateAuthority?.getState() ?? lastSavedState;
+    if (auth && !isQuitting) {
+      void writeAuthoritativeStateToDisk(auth);
     }
   }, 600);
 }
@@ -1010,9 +1081,16 @@ async function shutdownAndExit(): Promise<void> {
     }
   }
 
+  if (castServer) {
+    await castServer.shutdown().catch(() => {});
+  }
+  await mainWatchStatsTracker.flushAsync().catch(() => {});
+  mainWatchStatsTracker.dispose();
+
   const finalPersistTasks: Array<Promise<unknown>> = [watchStatsPersistence.waitForIdle()];
-  if (lastSavedState) {
-    finalPersistTasks.push(savePersistedState(lastSavedState));
+  const finalAuthState = stateAuthority?.getState() ?? lastSavedState;
+  if (finalAuthState) {
+    finalPersistTasks.push(writeAuthoritativeStateToDisk(finalAuthState));
   } else {
     finalPersistTasks.push(saveQueue.catch(() => {}));
   }
@@ -1320,6 +1398,21 @@ function createMainWindow(initialState: PersistedState): void {
       });
   }
 
+  mainWindow.webContents.on(
+    'did-start-navigation',
+    (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        mainWatchStatsTracker.clearInactiveSlotsFrom(0);
+        danmakuManager.releaseDesktopLeases();
+      }
+    }
+  );
+
+  mainWindow.webContents.on('render-process-gone', () => {
+    mainWatchStatsTracker.clearInactiveSlotsFrom(0);
+    danmakuManager.releaseDesktopLeases();
+  });
+
   mainWindow.on('close', (event) => {
     event.preventDefault();
     if (isQuitting) return;
@@ -1331,6 +1424,8 @@ function createMainWindow(initialState: PersistedState): void {
   });
 
   mainWindow.on('closed', () => {
+    mainWatchStatsTracker.clearInactiveSlotsFrom(0);
+    danmakuManager.releaseDesktopLeases();
     mainWindow = null;
     if (!isMac && !isQuitting) {
       void shutdownAndExit();
@@ -1671,20 +1766,82 @@ app.whenReady().then(async () => {
   configureDirectStreamNetworking();
 
   const initialState = await loadPersistedState();
+  await mainWatchStatsTracker.hydrate();
   if (isQuitting) return;
   currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
   registerBossShortcut(currentBossShortcut);
 
-  ipcMain.handle('livehub:load-state', async () => loadPersistedState());
-  ipcMain.handle('livehub:save-state', async (_event, state: PersistedState) => {
-    await savePersistedState(state);
+  castServer = new CastServer({
+    distDir: path.join(__dirname, '../../dist'),
+    getDevServerUrl: () => (app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL),
+    getPersistedState: () => stateAuthority?.getState() ?? lastSavedState ?? initialState,
+    getLiveStatuses: () => cachedLiveStatuses,
+    resolveStream: async (req) => {
+      const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+      return resolveDirectStream({ ...req, enforcePublicStreamProbe: true }, liveSession);
+    },
+    danmakuManager,
+    watchStatsTracker: mainWatchStatsTracker,
+    onStatusChanged: (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('livehub:cast-status', status);
+      }
+    },
+    onRemoteCommand: (cmd) => {
+      if (!stateAuthority) {
+        stateAuthority = new VersionedStateAuthority(lastSavedState ?? initialState);
+      }
+      const { changed, state } = stateAuthority.applyRemoteCommand(cmd);
+      if (changed) {
+        void writeAuthoritativeStateToDisk(state);
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('livehub:cast-remote-cmd', cmd, state);
+      }
+    },
   });
+
+  ipcMain.handle('livehub:load-state', async () => loadPersistedState());
+  ipcMain.handle('livehub:save-state', async (_event, state: PersistedState) =>
+    savePersistedStateFromDesktop(state)
+  );
   ipcMain.handle('livehub:load-watch-stats', async () => watchStatsPersistence.load());
   ipcMain.handle(
     'livehub:save-watch-stats',
     async (_event, stats: WatchStatsStore, options?: WatchStatsSaveOptions) =>
       watchStatsPersistence.save(stats, options)
   );
+  ipcMain.handle('livehub:watch-stats-snapshot', async () => {
+    await mainWatchStatsTracker.hydrate();
+    return mainWatchStatsTracker.getSyncSnapshot();
+  });
+  ipcMain.handle(
+    'livehub:watch-stats-report-slot',
+    (_event, slotIndex: number, pane: ActiveWatchPanePayload | null) => {
+      if (typeof slotIndex !== 'number' || slotIndex < 0 || slotIndex > 3) return;
+      mainWatchStatsTracker.updateSlot(slotIndex, pane);
+    }
+  );
+  ipcMain.handle('livehub:watch-stats-clear-from', (_event, visibleSlotCount: number) => {
+    if (typeof visibleSlotCount !== 'number') return;
+    mainWatchStatsTracker.clearInactiveSlotsFrom(visibleSlotCount);
+  });
+  ipcMain.handle(
+    'livehub:watch-stats-remove-streamer',
+    async (_event, streamerKey: string, memberKeys?: string[]) => {
+      await mainWatchStatsTracker.removeStreamerAsync(streamerKey, memberKeys);
+      return mainWatchStatsTracker.getSyncSnapshot();
+    }
+  );
+  ipcMain.handle('livehub:watch-stats-clear-all', async () => {
+    await mainWatchStatsTracker.clearAllAsync();
+    return mainWatchStatsTracker.getSyncSnapshot();
+  });
+  ipcMain.handle('livehub:watch-stats-import', async (_event, store: WatchStatsStore) => {
+    await mainWatchStatsTracker.importValidatedStoreAsync(store);
+    return mainWatchStatsTracker.getSyncSnapshot();
+  });
+  ipcMain.handle('livehub:watch-stats-flush', async () => mainWatchStatsTracker.flushAsync());
   ipcMain.handle('livehub:ack-before-close', () => {
     beforeCloseAckResolver?.();
     beforeCloseAckResolver = null;
@@ -2177,7 +2334,10 @@ async function resolveShortLiveInput(
 
   ipcMain.handle('livehub:resolve-stream', async (_event, req: DirectStreamRequest) => {
     const liveSession = session.fromPartition(LIVEHUB_PARTITION);
-    const result = await resolveDirectStream(req, liveSession);
+    const result = await resolveDirectStream(
+      { ...req, enforcePublicStreamProbe: true },
+      liveSession
+    );
     if (result.ok) {
       registerStreamHost(result.flvUrl, result.referer);
       registerStreamHost(result.flvFallbackUrl, result.referer);
@@ -2188,8 +2348,53 @@ async function resolveShortLiveInput(
 
   ipcMain.handle(
     'livehub:check-live-statuses',
-    async (_event, items: LiveStatusCheckItem[]) => checkLiveStatuses(items)
+    async (_event, items: LiveStatusCheckItem[]) => {
+      const res = await checkLiveStatuses(items);
+      cachedLiveStatuses = { ...cachedLiveStatuses, ...res };
+      castServer?.notifyLiveStatusesUpdated(res);
+      return res;
+    }
   );
+
+  ipcMain.handle('livehub:cast-get-status', () => {
+    if (!castServer) {
+      throw new Error('Cast server not initialized');
+    }
+    return castServer.getStatus();
+  });
+  ipcMain.handle('livehub:cast-update-config', async (_event, patch: CastConfigPatch) => {
+    if (!castServer) {
+      throw new Error('Cast server not initialized');
+    }
+    return castServer.updateConfig(patch || {});
+  });
+  ipcMain.handle('livehub:cast-refresh-remote-qr', () => {
+    if (!castServer) {
+      throw new Error('Cast server not initialized');
+    }
+    return castServer.refreshRemotePairingQr();
+  });
+  ipcMain.handle(
+    'livehub:cast-respond-pairing',
+    (_event, requestId: string, approve: boolean) => {
+      if (!castServer) {
+        throw new Error('Cast server not initialized');
+      }
+      return castServer.respondPairing(String(requestId || ''), Boolean(approve));
+    }
+  );
+  ipcMain.handle('livehub:cast-revoke-device', (_event, deviceId: string) => {
+    if (!castServer) {
+      throw new Error('Cast server not initialized');
+    }
+    return castServer.revokeDevice(String(deviceId || ''));
+  });
+  ipcMain.handle('livehub:cast-stop-all', async () => {
+    if (!castServer) {
+      throw new Error('Cast server not initialized');
+    }
+    return castServer.stopAllCasting();
+  });
 
   ipcMain.handle(
     'livehub:start-danmaku',

@@ -54,6 +54,11 @@ interface TopBarProps {
   onBossHide: () => void;
   watchStatsOpen?: boolean;
   onOpenWatchStats: () => void;
+  castOpen?: boolean;
+  castListening?: boolean;
+  castTvPlaying?: boolean;
+  castPendingCount?: number;
+  onOpenCastModal: () => void;
   onOpenLoginModal: () => void;
   availableUpdateVersion?: string | null;
   onOpenUpdateModal: () => void;
@@ -146,6 +151,11 @@ export function TopBar({
   onBossHide,
   watchStatsOpen = false,
   onOpenWatchStats,
+  castOpen = false,
+  castListening = false,
+  castTvPlaying = false,
+  castPendingCount = 0,
+  onOpenCastModal,
   onOpenLoginModal,
   availableUpdateVersion,
   onOpenUpdateModal,
@@ -335,6 +345,30 @@ export function TopBar({
             </div>
           )}
         </div>
+
+        <button
+          className={`tb-btn ${castOpen ? 'active' : ''}`}
+          onClick={onOpenCastModal}
+          data-tip={
+            castPendingCount > 0
+              ? `大屏投屏 · ${castPendingCount} 台设备请求配对`
+              : castTvPlaying
+                ? '大屏投屏 · 电视播放中'
+                : castListening
+                  ? '大屏投屏 · 局域网已开启'
+                  : '电视大屏投屏与手机遥控'
+          }
+          aria-label="电视大屏投屏与手机扫码遥控"
+        >
+          <Tv size={17} />
+          {castPendingCount > 0 ? (
+            <span className="tb-badge is-warning" />
+          ) : castTvPlaying ? (
+            <span className="tb-badge is-success" />
+          ) : castListening && !castOpen ? (
+            <span className="tb-badge" />
+          ) : null}
+        </button>
 
         <button
           className={`tb-btn ${watchStatsOpen ? 'active' : ''}`}

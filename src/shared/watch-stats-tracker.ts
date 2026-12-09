@@ -14,11 +14,13 @@ import type {
   ActiveWatchSessionState,
 } from './watch-stats';
 import type {
+  ActiveWatchPanePayload,
   LiveHubAPI,
   WatchStatsLoadResult,
   WatchStatsSaveOptions,
   WatchStatsSaveResult,
   WatchStatsStore,
+  WatchStatsSyncSnapshot,
 } from './types';
 
 export type WatchRealtimeListener = () => void;
@@ -95,6 +97,11 @@ export class WatchStatsTracker {
   private bossHidden = false;
   private windowHidden = false;
   private activeSlots = new Map<number, ActiveWatchPaneInput>();
+  private externalLeases = new Map<
+    string,
+    { pane: ActiveWatchPaneInput; expiresAt: number }
+  >();
+  private leaseExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private sessionMap = new Map<string, ActiveWatchSessionState>();
 
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -259,6 +266,36 @@ export class WatchStatsTracker {
     };
   }
 
+  getSyncSnapshot(): WatchStatsSyncSnapshot {
+    const active = this.getActiveSnapshot();
+    const sessionObj: Record<string, number> = {};
+    for (const [k, sec] of active.activeSessionSecondsByKey.entries()) {
+      sessionObj[k] = sec;
+    }
+    const activePanes: ActiveWatchPanePayload[] = active.activePanes.map((p) => ({
+      slotIndex: p.slotIndex,
+      platform: p.platform,
+      roomId: p.roomId,
+      ...(p.hostId ? { hostId: p.hostId } : {}),
+      channelId: p.channelId ?? null,
+      displayName: p.displayName,
+      title: p.title,
+      category: p.category,
+      url: p.url,
+      unmuted: p.unmuted,
+      solo: p.solo,
+    }));
+    return {
+      store: this.store,
+      readError: this.readError,
+      historyRevision: this.historyRevision,
+      lookup: this.cachedLookup,
+      activeStreamerKeys: Array.from(active.activeStreamerKeys),
+      activeSessionSecondsByKey: sessionObj,
+      activePanes,
+    };
+  }
+
   setBossHidden(hidden: boolean): void {
     this.setWindowVisibility({ hidden: this.windowHidden, bossHidden: hidden });
   }
@@ -356,7 +393,159 @@ export class WatchStatsTracker {
         this.activeSlots.delete(slot);
       }
     }
+      if (changed) {
+      this.syncTicker(now);
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+    }
+  }
+
+  /**
+   * Register or refresh an external playback lease (e.g. a paired TV receiver reporting real
+   * media-time progress). External leases are NOT suppressed by desktop minimize or boss-key hide,
+   * and expire automatically if heartbeats stop arriving within `ttlMs`.
+   */
+  updateExternalLease(
+    leaseId: string,
+    next: ActiveWatchPaneInput | null,
+    ttlMs = 7_500
+  ): void {
+    const cleanId = leaseId.trim();
+    if (!cleanId) return;
+    const now = this.nowFn();
+    this.pruneExpiredExternalLeases(now);
+
+    const prevEntry = this.externalLeases.get(cleanId) ?? null;
+    const prev = prevEntry?.pane ?? null;
+    const prevKey = prev ? getStreamerWatchKey(prev.platform, prev.roomId) : null;
+    const nextKey = next ? getStreamerWatchKey(next.platform, next.roomId) : null;
+
+    if (
+      prevKey !== nextKey ||
+      (prev && next && (prev.unmuted !== next.unmuted || prev.solo !== next.solo))
+    ) {
+      this.settleCurrentTick(now);
+    }
+
+    const oldTimer = this.leaseExpiryTimers.get(cleanId);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      this.leaseExpiryTimers.delete(cleanId);
+    }
+
+    if (!next) {
+      if (!prevEntry) return;
+      this.externalLeases.delete(cleanId);
+      this.syncTicker(now);
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+      return;
+    }
+
+    const safeTtl = Math.max(1_000, ttlMs);
+    const expiresAt = now + safeTtl;
+    this.externalLeases.set(cleanId, { pane: next, expiresAt });
+
+    if (this.hydrated && nextKey && next.platform === 'xiaohongshu') {
+      const cleanHost = sanitizeXiaohongshuHostId(next.hostId);
+      const existingRec = this.store.streamers[nextKey];
+      if (cleanHost && existingRec && !existingRec.hostId) {
+        existingRec.hostId = cleanHost;
+        this.historyRevision += 1;
+        this.mutationSeq += 1;
+      }
+    }
+
+    const expTimer = setTimeout(() => {
+      this.leaseExpiryTimers.delete(cleanId);
+      this.pruneExpiredExternalLeases(this.nowFn());
+    }, safeTtl + 60);
+    if (typeof (expTimer as unknown as { unref?: () => void }).unref === 'function') {
+      (expTimer as unknown as { unref: () => void }).unref();
+    }
+    this.leaseExpiryTimers.set(cleanId, expTimer);
+
+    this.syncTicker(now);
+    if (prevKey !== nextKey) {
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (prevKey && this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+    } else if (
+      prev &&
+      (prev.displayName !== next.displayName ||
+        prev.unmuted !== next.unmuted ||
+        prev.title !== next.title ||
+        prev.category !== next.category)
+    ) {
+      this.notifyRealtime();
+    }
+  }
+
+  clearExternalLeases(prefix?: string): void {
+    const now = this.nowFn();
+    let changed = false;
+    for (const key of Array.from(this.externalLeases.keys())) {
+      if (!prefix || key.startsWith(prefix)) {
+        if (!changed) {
+          this.settleCurrentTick(now);
+          changed = true;
+        }
+        this.externalLeases.delete(key);
+        const timer = this.leaseExpiryTimers.get(key);
+        if (timer) {
+          clearTimeout(timer);
+          this.leaseExpiryTimers.delete(key);
+        }
+      }
+    }
     if (changed) {
+      this.syncTicker(now);
+      this.refreshLookupAndNotifySummary(now);
+      this.notifyRealtime();
+      if (this.hasUnsavedChanges()) {
+        void this.flushAsync();
+      }
+    }
+  }
+
+  private pruneExpiredExternalLeases(now: number): void {
+    if (this.externalLeases.size === 0) return;
+    let earliestExpired: number | null = null;
+    for (const entry of this.externalLeases.values()) {
+      if (entry.expiresAt <= now) {
+        if (earliestExpired === null || entry.expiresAt < earliestExpired) {
+          earliestExpired = entry.expiresAt;
+        }
+      }
+    }
+    if (earliestExpired === null) return;
+
+    // Settle active slice strictly up to lease expiry timestamp before dropping expired leases
+    if (this.lastTickAt !== null && earliestExpired > this.lastTickAt) {
+      this.settleCurrentTick(earliestExpired);
+    }
+
+    let removed = false;
+    for (const [id, entry] of Array.from(this.externalLeases.entries())) {
+      if (entry.expiresAt <= now) {
+        this.externalLeases.delete(id);
+        const timer = this.leaseExpiryTimers.get(id);
+        if (timer) {
+          clearTimeout(timer);
+          this.leaseExpiryTimers.delete(id);
+        }
+        removed = true;
+      }
+    }
+    if (removed) {
       this.syncTicker(now);
       this.refreshLookupAndNotifySummary(now);
       this.notifyRealtime();
@@ -552,6 +741,10 @@ export class WatchStatsTracker {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    for (const timer of this.leaseExpiryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.leaseExpiryTimers.clear();
     this.clearRetrySaveTimer();
     this.lastTickAt = null;
   }
@@ -571,19 +764,27 @@ export class WatchStatsTracker {
     };
   }
 
-  private getEligiblePanes(): ActiveWatchPaneInput[] {
-    if (this.bossHidden || this.activeSlots.size === 0) return [];
-    const isHidden = this.windowHidden || this.isDocHiddenFn();
+  private getEligiblePanes(now = this.nowFn()): ActiveWatchPaneInput[] {
     const list: ActiveWatchPaneInput[] = [];
-    for (const pane of this.activeSlots.values()) {
-      if (isHidden && !pane.unmuted) continue;
-      list.push(pane);
+    if (!this.bossHidden && this.activeSlots.size > 0) {
+      const isHidden = this.windowHidden || this.isDocHiddenFn();
+      for (const pane of this.activeSlots.values()) {
+        if (isHidden && !pane.unmuted) continue;
+        list.push(pane);
+      }
+    }
+    if (this.externalLeases.size > 0) {
+      for (const entry of this.externalLeases.values()) {
+        if (entry.expiresAt > now) {
+          list.push(entry.pane);
+        }
+      }
     }
     return list;
   }
 
   private syncTicker(now = this.nowFn()): void {
-    const shouldRun = this.getEligiblePanes().length > 0;
+    const shouldRun = this.getEligiblePanes(now).length > 0;
     if (shouldRun && this.tickTimer === null) {
       this.lastTickAt = now;
       this.tickTimer = setInterval(() => {
@@ -639,18 +840,19 @@ export class WatchStatsTracker {
     const rawElapsed = (now - this.lastTickAt) / 1000;
     this.lastTickAt = now;
     if (rawElapsed < 0.25) return;
-    const eligible = this.getEligiblePanes();
+    const eligible = this.getEligiblePanes(now - 1);
     if (eligible.length === 0) return;
     this.recordEligibleSlice(eligible, rawElapsed, now);
   }
 
   private onTick(now = this.nowFn()): void {
+    this.pruneExpiredExternalLeases(now);
     const prev = this.lastTickAt ?? now - 1000;
     this.lastTickAt = now;
     const rawElapsed = (now - prev) / 1000;
     if (rawElapsed <= 0) return;
 
-    const eligible = this.getEligiblePanes();
+    const eligible = this.getEligiblePanes(now);
     if (eligible.length === 0) {
       this.syncTicker(now);
       return;

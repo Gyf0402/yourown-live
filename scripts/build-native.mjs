@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -66,6 +66,19 @@ function getAddonCandidates() {
   ];
 }
 
+function syncAddonFile(src, dest) {
+  if (existsSync(dest)) {
+    try {
+      if (readFileSync(src).equals(readFileSync(dest))) {
+        return;
+      }
+    } catch {
+      // Proceed to copyFileSync
+    }
+  }
+  copyFileSync(src, dest);
+}
+
 function copyBuiltAddons() {
   mkdirSync(nativeOutDir, { recursive: true });
   mkdirSync(distNativeDir, { recursive: true });
@@ -73,7 +86,7 @@ function copyBuiltAddons() {
   const candidates = getAddonCandidates();
   for (const c of candidates) {
     if (existsSync(c.built)) {
-      copyFileSync(c.built, path.join(nativeOutDir, c.nodeName));
+      syncAddonFile(c.built, path.join(nativeOutDir, c.nodeName));
     }
   }
 
@@ -81,7 +94,7 @@ function copyBuiltAddons() {
   for (const name of syncNames) {
     const srcNode = path.join(nativeOutDir, name);
     if (existsSync(srcNode)) {
-      copyFileSync(srcNode, path.join(distNativeDir, name));
+      syncAddonFile(srcNode, path.join(distNativeDir, name));
     }
   }
 }

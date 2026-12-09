@@ -538,8 +538,15 @@ function wbiSignQuery(
 }
 
 // ==================== Manager State ====================
-interface ActiveSlotDanmaku {
+export interface DanmakuLeaseDescriptor {
+  leaseId: string;
+  kind: 'desktop' | 'cast';
   slotIndex: number;
+  receiverId?: string;
+}
+
+interface ActiveRoomDanmaku {
+  roomKey: string;
   platform: PlatformId;
   roomId: string;
   token: number;
@@ -548,30 +555,71 @@ interface ActiveSlotDanmaku {
   reconnectTimer: NodeJS.Timeout | null;
   retries: number;
   stopped: boolean;
+  lastState: DanmakuStatusEvent['state'];
+  lastMessage?: string;
+  leases: Map<string, DanmakuLeaseDescriptor>;
+}
+
+function buildDanmakuRoomKey(platform: PlatformId, roomId: string): string {
+  return `${platform}:${roomId.trim().toLowerCase()}`;
 }
 
 export class DanmakuManager {
-  private slots = new Map<number, ActiveSlotDanmaku>();
+  private rooms = new Map<string, ActiveRoomDanmaku>();
+  private leaseToRoomKey = new Map<string, string>();
   private biliRealRidCache = new Map<string, number>();
   private seq = 0;
   private msgSeq = 0;
-  private pendingBySlot = new Map<number, DanmakuMessage[]>();
+  private pendingByLease = new Map<
+    string,
+    { lease: DanmakuLeaseDescriptor; roomKey: string; messages: DanmakuMessage[] }
+  >();
   private flushTimer: NodeJS.Timeout | null = null;
   private rendererHidden = false;
   private emitBatch: (batch: DanmakuMessage[]) => void;
   private emitStatus?: (ev: DanmakuStatusEvent) => void;
+  private emitCastBatch?: (receiverId: string, roomKey: string, batch: DanmakuMessage[]) => void;
+  private emitCastStatus?: (receiverId: string, ev: DanmakuStatusEvent) => void;
   private getSession?: () => Session;
 
   constructor(
-    emitBatch: (batch: DanmakuMessage[]) => void,
+    emitBatchOrOpts:
+      | ((batch: DanmakuMessage[]) => void)
+      | {
+          emitBatch: (batch: DanmakuMessage[]) => void;
+          emitStatus?: (ev: DanmakuStatusEvent) => void;
+          emitCastBatch?: (receiverId: string, roomKey: string, batch: DanmakuMessage[]) => void;
+          emitCastStatus?: (receiverId: string, ev: DanmakuStatusEvent) => void;
+          getSession?: () => Session;
+        },
     options?: {
       emitStatus?: (ev: DanmakuStatusEvent) => void;
+      emitCastBatch?: (receiverId: string, roomKey: string, batch: DanmakuMessage[]) => void;
+      emitCastStatus?: (receiverId: string, ev: DanmakuStatusEvent) => void;
       getSession?: () => Session;
     }
   ) {
-    this.emitBatch = emitBatch;
-    this.emitStatus = options?.emitStatus;
-    this.getSession = options?.getSession;
+    if (typeof emitBatchOrOpts === 'function') {
+      this.emitBatch = emitBatchOrOpts;
+      this.emitStatus = options?.emitStatus;
+      this.emitCastBatch = options?.emitCastBatch;
+      this.emitCastStatus = options?.emitCastStatus;
+      this.getSession = options?.getSession;
+    } else {
+      this.emitBatch = emitBatchOrOpts.emitBatch;
+      this.emitStatus = emitBatchOrOpts.emitStatus;
+      this.emitCastBatch = emitBatchOrOpts.emitCastBatch;
+      this.emitCastStatus = emitBatchOrOpts.emitCastStatus;
+      this.getSession = emitBatchOrOpts.getSession;
+    }
+  }
+
+  public setCastCallbacks(callbacks: {
+    emitCastBatch?: (receiverId: string, roomKey: string, batch: DanmakuMessage[]) => void;
+    emitCastStatus?: (receiverId: string, ev: DanmakuStatusEvent) => void;
+  }): void {
+    this.emitCastBatch = callbacks.emitCastBatch;
+    this.emitCastStatus = callbacks.emitCastStatus;
   }
 
   public setRendererHidden(hidden: boolean): void {
@@ -579,67 +627,141 @@ export class DanmakuManager {
     if (this.rendererHidden === next) return;
     this.rendererHidden = next;
     if (next) {
-      if (this.flushTimer) {
+      for (const [leaseId, bucket] of Array.from(this.pendingByLease.entries())) {
+        if (bucket.lease.kind === 'desktop') {
+          this.pendingByLease.delete(leaseId);
+        }
+      }
+      if (this.pendingByLease.size === 0 && this.flushTimer) {
         clearTimeout(this.flushTimer);
         this.flushTimer = null;
       }
-      this.pendingBySlot.clear();
     }
   }
 
-  private notifyStatus(
-    slotIndex: number,
+  private isRoomActive(entry: ActiveRoomDanmaku, ws?: WebSocket): boolean {
+    return (
+      !entry.stopped &&
+      (!ws || entry.ws === ws) &&
+      this.rooms.get(entry.roomKey)?.token === entry.token
+    );
+  }
+
+  private shouldDecodeRoom(entry: ActiveRoomDanmaku): boolean {
+    for (const lease of entry.leases.values()) {
+      if (lease.kind === 'cast') return true;
+      if (lease.kind === 'desktop' && !this.rendererHidden) return true;
+    }
+    return false;
+  }
+
+  private notifyLeaseStatus(
+    lease: DanmakuLeaseDescriptor,
     state: DanmakuStatusEvent['state'],
     platform?: PlatformId,
     message?: string
   ): void {
-    this.emitStatus?.({ slotIndex, state, platform, message });
+    const ev: DanmakuStatusEvent = {
+      slotIndex: lease.slotIndex,
+      state,
+      platform,
+      message,
+    };
+    if (lease.kind === 'desktop') {
+      this.emitStatus?.(ev);
+    } else if (lease.receiverId) {
+      this.emitCastStatus?.(lease.receiverId, ev);
+    }
   }
 
-  private enqueue(
-    slotIndex: number,
-    platform: PlatformId,
+  private notifyRoomStatus(
+    entry: ActiveRoomDanmaku,
+    state: DanmakuStatusEvent['state'],
+    message?: string
+  ): void {
+    entry.lastState = state;
+    entry.lastMessage = message;
+    for (const lease of entry.leases.values()) {
+      this.notifyLeaseStatus(lease, state, entry.platform, message);
+    }
+  }
+
+  private enqueueRoom(
+    entry: ActiveRoomDanmaku,
     user: string,
     text: string,
     color?: string
   ): void {
-    if (this.rendererHidden) return;
+    if (!this.shouldDecodeRoom(entry)) return;
     const clean = text.replace(/\s+/g, ' ').trim();
     if (!clean) return;
+    const cleanUser = user.trim();
+    const cleanText = clean.slice(0, 80);
+    const ts = Date.now();
     this.msgSeq += 1;
-    let slotQueue = this.pendingBySlot.get(slotIndex);
-    if (!slotQueue) {
-      slotQueue = [];
-      this.pendingBySlot.set(slotIndex, slotQueue);
+    const seqId = this.msgSeq;
+    let queuedAny = false;
+
+    for (const lease of entry.leases.values()) {
+      if (lease.kind === 'desktop' && this.rendererHidden) continue;
+      let bucket = this.pendingByLease.get(lease.leaseId);
+      if (!bucket) {
+        bucket = { lease, roomKey: entry.roomKey, messages: [] };
+        this.pendingByLease.set(lease.leaseId, bucket);
+      }
+      if (bucket.messages.length >= MAX_PER_SLOT_BATCH) {
+        bucket.messages.splice(0, bucket.messages.length - MAX_PER_SLOT_BATCH + 1);
+      }
+      bucket.messages.push({
+        id: `dm-${lease.slotIndex}-${seqId}`,
+        slotIndex: lease.slotIndex,
+        platform: entry.platform,
+        user: cleanUser,
+        text: cleanText,
+        color,
+        ts,
+      });
+      queuedAny = true;
     }
-    if (slotQueue.length >= MAX_PER_SLOT_BATCH) {
-      slotQueue.splice(0, slotQueue.length - MAX_PER_SLOT_BATCH + 1);
-    }
-    slotQueue.push({
-      id: `dm-${slotIndex}-${this.msgSeq}`,
-      slotIndex,
-      platform,
-      user: user.trim(),
-      text: clean.slice(0, 80),
-      color,
-      ts: Date.now(),
-    });
-    if (!this.flushTimer) {
+
+    if (queuedAny && !this.flushTimer) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
-        if (this.rendererHidden || this.pendingBySlot.size === 0) {
-          this.pendingBySlot.clear();
-          return;
-        }
-        const batch: DanmakuMessage[] = [];
-        for (const queue of this.pendingBySlot.values()) {
-          if (queue.length > 0) {
-            batch.push(...queue);
+        if (this.pendingByLease.size === 0) return;
+
+        const desktopBatch: DanmakuMessage[] = [];
+        const castByReceiverRoom = new Map<
+          string,
+          { receiverId: string; roomKey: string; messages: DanmakuMessage[] }
+        >();
+
+        for (const { lease, roomKey, messages } of this.pendingByLease.values()) {
+          if (messages.length === 0) continue;
+          if (lease.kind === 'desktop') {
+            if (!this.rendererHidden) {
+              desktopBatch.push(...messages);
+            }
+          } else if (lease.receiverId) {
+            const key = `${lease.receiverId}|${roomKey}`;
+            let group = castByReceiverRoom.get(key);
+            if (!group) {
+              group = { receiverId: lease.receiverId, roomKey, messages: [] };
+              castByReceiverRoom.set(key, group);
+            }
+            group.messages.push(...messages);
           }
         }
-        this.pendingBySlot.clear();
-        if (batch.length > 0) {
-          this.emitBatch(batch);
+        this.pendingByLease.clear();
+
+        if (desktopBatch.length > 0) {
+          this.emitBatch(desktopBatch);
+        }
+        if (this.emitCastBatch) {
+          for (const { receiverId, roomKey, messages } of castByReceiverRoom.values()) {
+            if (messages.length > 0) {
+              this.emitCastBatch(receiverId, roomKey, messages);
+            }
+          }
         }
       }, 120);
     }
@@ -666,39 +788,163 @@ export class DanmakuManager {
     }
   }
 
-  public stopSlot(slotIndex: number): void {
-    const existing = this.slots.get(slotIndex);
-    if (!existing) return;
-    existing.stopped = true;
-    if (existing.heartbeatTimer) {
-      clearInterval(existing.heartbeatTimer);
-      existing.heartbeatTimer = null;
+  private destroyRoomEntry(entry: ActiveRoomDanmaku): void {
+    entry.stopped = true;
+    if (entry.heartbeatTimer) {
+      clearInterval(entry.heartbeatTimer);
+      entry.heartbeatTimer = null;
     }
-    if (existing.reconnectTimer) {
-      clearTimeout(existing.reconnectTimer);
-      existing.reconnectTimer = null;
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
     }
-    this.safeTerminateWs(existing.ws);
-    existing.ws = null;
-    this.slots.delete(slotIndex);
-    this.pendingBySlot.delete(slotIndex);
-    this.notifyStatus(slotIndex, 'disconnected', existing.platform);
-    // Reclaim Douyin signer window quickly if no Douyin slots remain
-    const hasDouyin = Array.from(this.slots.values()).some((s) => s.platform === 'douyin');
+    this.safeTerminateWs(entry.ws);
+    entry.ws = null;
+    if (this.rooms.get(entry.roomKey) === entry) {
+      this.rooms.delete(entry.roomKey);
+    }
+    const hasDouyin = Array.from(this.rooms.values()).some((r) => r.platform === 'douyin');
     if (!hasDouyin && signerWin && !signerWin.isDestroyed()) {
       touchDouyinSignerIdle(3_000);
     }
   }
 
-  public stopAll(): void {
-    for (const slotIndex of Array.from(this.slots.keys())) {
-      this.stopSlot(slotIndex);
+  public releaseLease(leaseId: string): void {
+    const cleanId = leaseId.trim();
+    const roomKey = this.leaseToRoomKey.get(cleanId);
+    this.leaseToRoomKey.delete(cleanId);
+    this.pendingByLease.delete(cleanId);
+    if (!roomKey) return;
+
+    const room = this.rooms.get(roomKey);
+    if (!room) return;
+    const lease = room.leases.get(cleanId);
+    room.leases.delete(cleanId);
+    if (lease) {
+      this.notifyLeaseStatus(lease, 'disconnected', room.platform);
     }
+    if (room.leases.size === 0) {
+      this.destroyRoomEntry(room);
+    }
+  }
+
+  public releaseReceiverLeases(receiverId: string): void {
+    for (const room of Array.from(this.rooms.values())) {
+      for (const lease of Array.from(room.leases.values())) {
+        if (lease.kind === 'cast' && lease.receiverId === receiverId) {
+          this.releaseLease(lease.leaseId);
+        }
+      }
+    }
+  }
+
+  public releaseDesktopLeases(): void {
+    for (const room of Array.from(this.rooms.values())) {
+      for (const lease of Array.from(room.leases.values())) {
+        if (lease.kind === 'desktop') {
+          this.releaseLease(lease.leaseId);
+        }
+      }
+    }
+  }
+
+  public async acquireLease(
+    lease: DanmakuLeaseDescriptor,
+    platform: PlatformId,
+    roomId: string,
+    forceReconnect = false
+  ): Promise<{ ok: boolean; error?: string }> {
+    const targetRoomKey = buildDanmakuRoomKey(platform, roomId);
+    const prevRoomKey = this.leaseToRoomKey.get(lease.leaseId);
+
+    if (prevRoomKey && prevRoomKey !== targetRoomKey) {
+      this.releaseLease(lease.leaseId);
+    }
+
+    if (!supportsDirectDanmaku(platform)) {
+      this.releaseLease(lease.leaseId);
+      this.notifyLeaseStatus(
+        lease,
+        'disconnected',
+        platform,
+        '小红书暂不支持直连弹幕，切网页模式可看/发评论'
+      );
+      return { ok: true };
+    }
+
+    const existingRoom = this.rooms.get(targetRoomKey);
+    if (existingRoom && !existingRoom.stopped && !forceReconnect) {
+      existingRoom.leases.set(lease.leaseId, lease);
+      this.leaseToRoomKey.set(lease.leaseId, targetRoomKey);
+      this.notifyLeaseStatus(
+        lease,
+        existingRoom.lastState,
+        existingRoom.platform,
+        existingRoom.lastMessage
+      );
+      return { ok: true };
+    }
+
+    const carriedLeases = new Map<string, DanmakuLeaseDescriptor>();
+    if (existingRoom) {
+      for (const [id, l] of existingRoom.leases.entries()) {
+        carriedLeases.set(id, l);
+      }
+      this.destroyRoomEntry(existingRoom);
+    }
+    carriedLeases.set(lease.leaseId, lease);
+
+    const token = ++this.seq;
+    const entry: ActiveRoomDanmaku = {
+      roomKey: targetRoomKey,
+      platform,
+      roomId,
+      token,
+      ws: null,
+      heartbeatTimer: null,
+      reconnectTimer: null,
+      retries: 0,
+      stopped: false,
+      lastState: 'connecting',
+      lastMessage: '正在连接弹幕...',
+      leases: carriedLeases,
+    };
+    this.rooms.set(targetRoomKey, entry);
+    for (const id of carriedLeases.keys()) {
+      this.leaseToRoomKey.set(id, targetRoomKey);
+    }
+    this.notifyRoomStatus(entry, 'connecting', '正在连接弹幕...');
+
+    try {
+      await this.connectEntry(entry);
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '弹幕连接失败';
+      recordDiagnostic('warn', 'danmaku', `[${platform}#${roomId}] ${msg}`);
+      this.notifyRoomStatus(entry, 'error', msg);
+      this.scheduleReconnect(entry);
+      return { ok: false, error: msg };
+    }
+  }
+
+  public stopSlot(slotIndex: number): void {
+    this.releaseLease(`desktop:slot-${slotIndex}`);
+  }
+
+  public stopAll(): void {
+    for (const entry of Array.from(this.rooms.values())) {
+      for (const lease of entry.leases.values()) {
+        this.notifyLeaseStatus(lease, 'disconnected', entry.platform);
+      }
+      this.destroyRoomEntry(entry);
+    }
+    this.rooms.clear();
+    this.leaseToRoomKey.clear();
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    this.pendingBySlot.clear();
+    this.pendingByLease.clear();
     destroyDouyinSigner();
   }
 
@@ -708,57 +954,20 @@ export class DanmakuManager {
     roomId: string,
     forceReconnect = false
   ): Promise<{ ok: boolean; error?: string }> {
-    const cur = this.slots.get(slotIndex);
-    if (
-      !forceReconnect &&
-      cur &&
-      !cur.stopped &&
-      cur.platform === platform &&
-      cur.roomId === roomId
-    ) {
-      return { ok: true };
-    }
-    this.stopSlot(slotIndex);
-
-    if (!supportsDirectDanmaku(platform)) {
-      this.notifyStatus(
+    return this.acquireLease(
+      {
+        leaseId: `desktop:slot-${slotIndex}`,
+        kind: 'desktop',
         slotIndex,
-        'disconnected',
-        platform,
-        '小红书暂不支持直连弹幕，切网页模式可看/发评论'
-      );
-      return { ok: true };
-    }
-
-    const token = ++this.seq;
-    const entry: ActiveSlotDanmaku = {
-      slotIndex,
+      },
       platform,
       roomId,
-      token,
-      ws: null,
-      heartbeatTimer: null,
-      reconnectTimer: null,
-      retries: 0,
-      stopped: false,
-    };
-    this.slots.set(slotIndex, entry);
-    this.notifyStatus(slotIndex, 'connecting', platform, '正在连接弹幕...');
-
-    try {
-      await this.connectEntry(entry);
-      return { ok: true };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '弹幕连接失败';
-      recordDiagnostic('warn', 'danmaku', `[槽位${slotIndex + 1} ${platform}#${roomId}] ${msg}`);
-      this.notifyStatus(slotIndex, 'error', platform, msg);
-      this.scheduleReconnect(entry);
-      return { ok: false, error: msg };
-    }
+      forceReconnect
+    );
   }
 
-  private scheduleReconnect(entry: ActiveSlotDanmaku): void {
-    if (entry.stopped || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+  private scheduleReconnect(entry: ActiveRoomDanmaku): void {
+    if (!this.isRoomActive(entry) || entry.leases.size === 0) return;
     if (entry.reconnectTimer) {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
@@ -767,39 +976,29 @@ export class DanmakuManager {
       recordDiagnostic(
         'error',
         'danmaku',
-        `[槽位${entry.slotIndex + 1} ${entry.platform}#${entry.roomId}] 弹幕重连达上限，已停止`
+        `[${entry.platform}#${entry.roomId}] 弹幕重连达上限，已停止`
       );
-      this.notifyStatus(
-        entry.slotIndex,
-        'error',
-        entry.platform,
-        '弹幕多次重连失败，点击重试'
-      );
+      this.notifyRoomStatus(entry, 'error', '弹幕多次重连失败，点击重试');
       return;
     }
     entry.retries += 1;
     const delay = Math.min(30_000, Math.round(3000 * Math.pow(1.6, Math.min(entry.retries - 1, 5))));
-    this.notifyStatus(
-      entry.slotIndex,
-      'reconnecting',
-      entry.platform,
-      `弹幕重连中 (${entry.retries})...`
-    );
+    this.notifyRoomStatus(entry, 'reconnecting', `弹幕重连中 (${entry.retries})...`);
     entry.reconnectTimer = setTimeout(() => {
-      if (entry.stopped || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (!this.isRoomActive(entry) || entry.leases.size === 0) return;
       void this.connectEntry(entry).catch((err) => {
         const msg = err instanceof Error ? err.message : '重连异常';
         recordDiagnostic(
           'warn',
           'danmaku',
-          `[槽位${entry.slotIndex + 1} ${entry.platform}#${entry.roomId}] 弹幕重连失败：${msg}`
+          `[${entry.platform}#${entry.roomId}] 弹幕重连失败：${msg}`
         );
         this.scheduleReconnect(entry);
       });
     }, delay);
   }
 
-  private async connectEntry(entry: ActiveSlotDanmaku): Promise<void> {
+  private async connectEntry(entry: ActiveRoomDanmaku): Promise<void> {
     if (entry.heartbeatTimer) {
       clearInterval(entry.heartbeatTimer);
       entry.heartbeatTimer = null;
@@ -826,7 +1025,7 @@ export class DanmakuManager {
   }
 
   // ---------------- 1. Douyu STT ----------------
-  private async connectDouyu(entry: ActiveSlotDanmaku): Promise<void> {
+  private async connectDouyu(entry: ActiveRoomDanmaku): Promise<void> {
     const resolved = await resolveDouyuRealRid(entry.roomId);
     const rid = resolved.rid || entry.roomId;
     if (entry.stopped) return;
@@ -846,13 +1045,13 @@ export class DanmakuManager {
     entry.ws = ws;
 
     ws.on('open', () => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (!this.isRoomActive(entry, ws)) return;
       entry.retries = 0;
-      this.notifyStatus(entry.slotIndex, 'connected', 'douyu');
+      this.notifyRoomStatus(entry, 'connected');
       recordDiagnostic(
         'info',
         'danmaku',
-        `[槽位${entry.slotIndex + 1} douyu#${rid}] 弹幕已连接${native ? ' · Rust Core' : ''}`
+        `[douyu#${rid}] 弹幕已连接${native ? ' · Rust Core' : ''}`
       );
       this.safeSendWs(ws, pack(`type@=loginreq/roomid@=${rid}/`));
       this.safeSendWs(ws, pack(`type@=joingroup/rid@=${rid}/gid@=-9999/`));
@@ -863,12 +1062,7 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (
-        this.rendererHidden ||
-        entry.stopped ||
-        entry.ws !== ws ||
-        this.slots.get(entry.slotIndex)?.token !== entry.token
-      ) {
+      if (!this.isRoomActive(entry, ws) || !this.shouldDecodeRoom(entry)) {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
@@ -876,7 +1070,7 @@ export class DanmakuManager {
         const items = native.decodeDouyuFrame(buf);
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
-          this.enqueue(entry.slotIndex, 'douyu', it.user, it.text, it.color);
+          this.enqueueRoom(entry, it.user, it.text, it.color);
         }
         return;
       }
@@ -902,9 +1096,8 @@ export class DanmakuManager {
             .replace(/@A/g, '@');
           const colCode = txt.match(/\/col@=([^/]*)/)?.[1] || '';
           if (content) {
-            this.enqueue(
-              entry.slotIndex,
-              'douyu',
+            this.enqueueRoom(
+              entry,
               nick,
               isSc ? `[SC] ${content}` : content,
               isSc ? '#fbbf24' : DOUYU_COLORS[colCode]
@@ -919,7 +1112,7 @@ export class DanmakuManager {
   }
 
   // ---------------- 2. Bilibili WBI + Brotli/Zlib ----------------
-  private async connectBilibili(entry: ActiveSlotDanmaku): Promise<void> {
+  private async connectBilibili(entry: ActiveRoomDanmaku): Promise<void> {
     let authCookieHeader = '';
     let authUid = 0;
     let authBuvid3 = '';
@@ -1036,8 +1229,7 @@ export class DanmakuManager {
       return Buffer.concat([head, body]);
     };
 
-    const isEntryActive = () =>
-      !entry.stopped && entry.ws === ws && this.slots.get(entry.slotIndex)?.token === entry.token;
+    const isEntryActive = () => this.isRoomActive(entry, ws);
 
     const unpack = async (buf: Buffer): Promise<void> => {
       let off = 0;
@@ -1090,13 +1282,12 @@ export class DanmakuManager {
                   decColor && decColor !== 16777215
                     ? `#${decColor.toString(16).padStart(6, '0')}`
                     : undefined;
-                this.enqueue(entry.slotIndex, 'bilibili', nick, text, hexColor);
+                this.enqueueRoom(entry, nick, text, hexColor);
               } else if (cmd.startsWith('SUPER_CHAT_MESSAGE') && j.data?.message) {
                 const nick = String(j.data.user_info?.uname || '');
                 const priceTag = j.data.price ? `¥${j.data.price} ` : '';
-                this.enqueue(
-                  entry.slotIndex,
-                  'bilibili',
+                this.enqueueRoom(
+                  entry,
                   nick,
                   `[SC ${priceTag}] ${j.data.message}`,
                   '#fbbf24'
@@ -1118,11 +1309,11 @@ export class DanmakuManager {
     ws.on('open', () => {
       if (!isEntryActive()) return;
       entry.retries = 0;
-      this.notifyStatus(entry.slotIndex, 'connected', 'bilibili');
+      this.notifyRoomStatus(entry, 'connected');
       recordDiagnostic(
         'info',
         'danmaku',
-        `[槽位${entry.slotIndex + 1} bilibili#${realRid}] 弹幕已连接（${authUid ? `UID ${authUid}` : '游客模式'}${native ? ' · Rust Core' : ''}）`
+        `[bilibili#${realRid}] 弹幕已连接（${authUid ? `UID ${authUid}` : '游客模式'}${native ? ' · Rust Core' : ''}）`
       );
       const auth = Buffer.from(
         JSON.stringify({
@@ -1144,13 +1335,13 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (!isEntryActive() || this.rendererHidden) return;
+      if (!isEntryActive() || !this.shouldDecodeRoom(entry)) return;
       const rawBuf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       if (native) {
         const items = native.decodeBilibiliPacket(rawBuf);
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
-          this.enqueue(entry.slotIndex, 'bilibili', it.user, it.text, it.color);
+          this.enqueueRoom(entry, it.user, it.text, it.color);
         }
         return;
       }
@@ -1161,7 +1352,7 @@ export class DanmakuManager {
   }
 
   // ---------------- 3. Huya Tars WS ----------------
-  private async connectHuya(entry: ActiveSlotDanmaku): Promise<void> {
+  private async connectHuya(entry: ActiveRoomDanmaku): Promise<void> {
     let numericRid = entry.roomId;
     if (!/^\d+$/.test(numericRid)) {
       const html = await fetchWithTimeout(
@@ -1189,13 +1380,13 @@ export class DanmakuManager {
     entry.ws = ws;
 
     ws.on('open', () => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (!this.isRoomActive(entry, ws)) return;
       entry.retries = 0;
-      this.notifyStatus(entry.slotIndex, 'connected', 'huya');
+      this.notifyRoomStatus(entry, 'connected');
       recordDiagnostic(
         'info',
         'danmaku',
-        `[槽位${entry.slotIndex + 1} huya#${numericRid}] 弹幕已连接${native ? ' · Rust Core' : ''}`
+        `[huya#${numericRid}] 弹幕已连接${native ? ' · Rust Core' : ''}`
       );
       if (native) {
         this.safeSendWs(ws, native.encodeHuyaJoin(String(ayyuid)));
@@ -1218,12 +1409,7 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (
-        this.rendererHidden ||
-        entry.stopped ||
-        entry.ws !== ws ||
-        this.slots.get(entry.slotIndex)?.token !== entry.token
-      ) {
+      if (!this.isRoomActive(entry, ws) || !this.shouldDecodeRoom(entry)) {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
@@ -1231,7 +1417,7 @@ export class DanmakuManager {
         const items = native.decodeHuyaFrame(buf);
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
-          this.enqueue(entry.slotIndex, 'huya', it.user, it.text, it.color);
+          this.enqueueRoom(entry, it.user, it.text, it.color);
         }
         return;
       }
@@ -1252,7 +1438,7 @@ export class DanmakuManager {
                 } catch {
                   // Ignore
                 }
-                if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) {
+                if (!this.isRoomActive(entry, ws)) {
                   return;
                 }
               }
@@ -1280,7 +1466,7 @@ export class DanmakuManager {
                 }
               }
               if (typeof content === 'string' && content && nick !== '系统消息') {
-                this.enqueue(entry.slotIndex, 'huya', nick, content, color);
+                this.enqueueRoom(entry, nick, content, color);
               }
             }
           }
@@ -1295,7 +1481,7 @@ export class DanmakuManager {
   }
 
   // ---------------- 4. Douyin Signed Protobuf WS ----------------
-  private async connectDouyin(entry: ActiveSlotDanmaku): Promise<void> {
+  private async connectDouyin(entry: ActiveRoomDanmaku): Promise<void> {
     const { ttwid } = await ensureDouyinSdkInfo();
     const ck = ttwid
       ? `${ttwid}; __ac_nonce=0123407cc00a9e438deb4`
@@ -1354,13 +1540,13 @@ export class DanmakuManager {
     entry.ws = ws;
 
     ws.on('open', () => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) return;
+      if (!this.isRoomActive(entry, ws)) return;
       entry.retries = 0;
-      this.notifyStatus(entry.slotIndex, 'connected', 'douyin');
+      this.notifyRoomStatus(entry, 'connected');
       recordDiagnostic(
         'info',
         'danmaku',
-        `[槽位${entry.slotIndex + 1} douyin#${entry.roomId}] 弹幕已连接${native ? ' · Rust Core' : ''}`
+        `[douyin#${entry.roomId}] 弹幕已连接${native ? ' · Rust Core' : ''}`
       );
       const hbFrame = native ? native.encodeDouyinHb() : encodeProtoBytes(7, Buffer.from('hb'));
       if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer);
@@ -1376,19 +1562,20 @@ export class DanmakuManager {
     });
 
     ws.on('message', (data) => {
-      if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) {
+      if (!this.isRoomActive(entry, ws)) {
         return;
       }
+      const decodeMsgs = this.shouldDecodeRoom(entry);
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       if (native) {
-        const res = native.decodeDouyinFrame(buf, !this.rendererHidden);
+        const res = native.decodeDouyinFrame(buf, decodeMsgs);
         if (res.ackFrame && ws.readyState === WebSocket.OPEN) {
           this.safeSendWs(ws, res.ackFrame);
         }
-        if (!this.rendererHidden) {
+        if (decodeMsgs) {
           for (let i = 0; i < res.messages.length; i++) {
             const it = res.messages[i];
-            this.enqueue(entry.slotIndex, 'douyin', it.user, it.text, it.color);
+            this.enqueueRoom(entry, it.user, it.text, it.color);
           }
         }
         return;
@@ -1408,7 +1595,7 @@ export class DanmakuManager {
             } catch {
               // Payload may be uncompressed
             }
-            if (entry.stopped || entry.ws !== ws || this.slots.get(entry.slotIndex)?.token !== entry.token) {
+            if (!this.isRoomActive(entry, ws)) {
               return;
             }
           }
@@ -1429,7 +1616,7 @@ export class DanmakuManager {
             }
           }
 
-          if (this.rendererHidden) return;
+          if (!this.shouldDecodeRoom(entry)) return;
 
           for (const f of respFields) {
             if (f.fieldNum === 1 && f.buf && f.buf.includes(DOUYIN_CHAT_SIG)) {
@@ -1447,7 +1634,7 @@ export class DanmakuManager {
                     '';
                 }
                 if (content) {
-                  this.enqueue(entry.slotIndex, 'douyin', nick, content);
+                  this.enqueueRoom(entry, nick, content);
                 }
               }
             }

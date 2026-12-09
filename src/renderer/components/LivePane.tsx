@@ -13,9 +13,11 @@ import {
   Monitor,
   MonitorPlay,
   Plus,
+  PowerOff,
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
+  Tv,
   Volume2,
   VolumeX,
   X,
@@ -376,6 +378,13 @@ interface LivePaneProps {
   onClearPane: (slotIndex: number) => void;
   onSwapPanes: (fromSlot: number, toSlot: number) => void;
   onLoginPlatform: (platform: PlatformId) => void;
+  isCastTarget?: boolean;
+  isCastSuspended?: boolean;
+  castDeviceLabel?: string;
+  castMetricsText?: string;
+  onOpenCastModal?: () => void;
+  onResumeLocalFromCast?: () => void;
+  onStopAllCasting?: () => void;
 }
 
 export const LivePane = memo(function LivePane({
@@ -429,6 +438,13 @@ export const LivePane = memo(function LivePane({
   onClearPane,
   onSwapPanes,
   onLoginPlatform,
+  isCastTarget = false,
+  isCastSuspended = false,
+  castDeviceLabel,
+  castMetricsText,
+  onOpenCastModal,
+  onResumeLocalFromCast,
+  onStopAllCasting,
 }: LivePaneProps) {
   const paneWrapperRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<WebviewElement | null>(null);
@@ -623,6 +639,7 @@ export const LivePane = memo(function LivePane({
       !isWebPane &&
       !bossHidden &&
       !hiddenSuspended &&
+      !isCastSuspended &&
       !isMutedWhileObscured &&
       trackedTarget !== null &&
       (!useDirectStream || Boolean(directStream?.ok && !directPlayError));
@@ -695,6 +712,7 @@ export const LivePane = memo(function LivePane({
     isObscured,
     bossHidden,
     hiddenSuspended,
+    isCastSuspended,
     useDirectStream,
     parsedTarget?.platform,
     parsedTarget?.roomId,
@@ -884,6 +902,23 @@ export const LivePane = memo(function LivePane({
     return () => window.clearTimeout(timer);
   }, [shouldSuspendHidden]);
 
+  const wasCastSuspendedRef = useRef(false);
+  useEffect(() => {
+    if (isCastSuspended) {
+      wasCastSuspendedRef.current = true;
+      stopMediaWatchTracking();
+      return;
+    }
+    if (wasCastSuspendedRef.current) {
+      wasCastSuspendedRef.current = false;
+      if (useDirectStream && !hiddenSuspendedRef.current) {
+        silentReconnectRef.current = true;
+        setDirectPlayError(null);
+        setDirectReloadTick((n) => n + 1);
+      }
+    }
+  }, [isCastSuspended, useDirectStream, stopMediaWatchTracking]);
+
   // Shallow-compare stats updates so LivePane does not re-render when badge text is unchanged
   const handleDirectStats = useCallback(
     (next: { protocol: 'FLV' | 'HLS'; latencySec: number | null; resolution?: string }) => {
@@ -916,6 +951,7 @@ export const LivePane = memo(function LivePane({
       !directStream?.ok ||
       !parsedTarget ||
       hiddenSuspended ||
+      isCastSuspended ||
       typeof window.livehub?.startDanmaku !== 'function'
     ) {
       setDanmakuStatus(null);
@@ -954,6 +990,7 @@ export const LivePane = memo(function LivePane({
     localDanmakuOn,
     directStream?.ok,
     hiddenSuspended,
+    isCastSuspended,
     parsedTarget?.platform,
     parsedTarget?.roomId,
     pane.slotIndex,
@@ -982,7 +1019,7 @@ export const LivePane = memo(function LivePane({
 
   // Direct low-latency FLV/HLS stream extraction when in Pure (Direct) mode
   useEffect(() => {
-    if (!useDirectStream || !parsedTarget || hiddenSuspendedRef.current) return;
+    if (!useDirectStream || !parsedTarget || hiddenSuspendedRef.current || isCastSuspended) return;
     let cancelled = false;
     const isSilent = silentReconnectRef.current;
     silentReconnectRef.current = false;
@@ -1131,6 +1168,7 @@ export const LivePane = memo(function LivePane({
     supportsHevc,
     platformReloadEpoch,
     pane.slotIndex,
+    isCastSuspended,
   ]);
 
   // Attach Electron webview lifecycle & IPC listeners (both live Web mode and Free-Web mode)
@@ -2424,6 +2462,20 @@ export const LivePane = memo(function LivePane({
               <span className="pane-title">
                 {pane.url ? pane.title : `画面 ${pane.slotIndex + 1}（空闲）`}
               </span>
+              {isCastTarget && (
+                <button
+                  type="button"
+                  className="pane-cast-pill"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenCastModal?.();
+                  }}
+                  title="该画面已绑定电视大屏投屏，点击管理"
+                >
+                  <Tv size={11} />
+                  <span>{isCastSuspended ? '大屏省流' : 'TV 投屏'}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -2691,7 +2743,7 @@ export const LivePane = memo(function LivePane({
               fitMode={paneFitMode}
               isObscured={isObscured}
               isPriorityPane={isActive || isMaximized || isPlayerFullscreen || !canMaximize}
-              suspended={hiddenSuspended}
+              suspended={Boolean(hiddenSuspended || isCastSuspended)}
               reloadToken={directStreamSeq}
               fallbackResetToken={fallbackResetSeq}
               danmakuEnabled={localDanmakuOn}
@@ -2890,7 +2942,8 @@ export const LivePane = memo(function LivePane({
               }}
             />
           ) : (
-            !isLoading && (
+            !isLoading &&
+            !isCastSuspended && (
               <div className="direct-status-wrap">
                 <div className="direct-status-card">
                   <div className="pane-empty-title">
@@ -2918,7 +2971,51 @@ export const LivePane = memo(function LivePane({
               </div>
             )
           )}
-          {isLoading && (
+          {isCastSuspended && (
+            <div className="cast-suspend-overlay">
+              <div className="cast-suspend-card">
+                <div className="cast-suspend-icon" aria-hidden="true">
+                  <Tv size={22} />
+                </div>
+                <div className="cast-suspend-title">
+                  正在 {castDeviceLabel || '电视大屏'} 纯净播放
+                </div>
+                {castMetricsText && (
+                  <div className="cast-suspend-metrics">{castMetricsText}</div>
+                )}
+                <div className="cast-suspend-desc">
+                  已确认电视首帧出画，电脑本机已自动省流挂起（大屏弹幕同屏与观看时长持续运行中；电视断开后自动恢复）
+                </div>
+                <div className="cast-suspend-actions">
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={onResumeLocalFromCast}
+                  >
+                    <MonitorPlay size={12} />
+                    <span>恢复本机同看</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={onOpenCastModal}
+                  >
+                    <Tv size={12} />
+                    <span>投屏管理</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={onStopAllCasting}
+                  >
+                    <PowerOff size={12} />
+                    <span>停止投屏</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {isLoading && !isCastSuspended && (
             <div className="pane-loading-overlay">
               <div
                 className="stream-loader-card"
@@ -3002,29 +3099,76 @@ export const LivePane = memo(function LivePane({
           )}
         </div>
       ) : pane.url && webviewPreloadPath ? (
-        <>
-          {mountReady && (
-            <webview
-              key={`${pane.slotIndex}-${pane.url}`}
-              ref={(node) => {
-                webviewRef.current = node as WebviewElement | null;
-              }}
-              className="pane-webview"
-              src={pane.url}
-              partition="persist:livehub"
-              preload={webviewPreloadPath}
-              {...WEBVIEW_ALLOW_POPUPS}
-            />
-          )}
-          {(isLoading || !mountReady) && (
-            <div className="pane-loading-overlay">
-              <div className="pane-loading-pill">
-                <span className="pane-spinner" />
-                <span>正在加载 {platformMeta?.shortName || ''} 直播间...</span>
+        isCastSuspended ? (
+          <div className="direct-stage">
+            <div className="cast-suspend-overlay">
+              <div className="cast-suspend-card">
+                <div className="cast-suspend-icon" aria-hidden="true">
+                  <Tv size={22} />
+                </div>
+                <div className="cast-suspend-title">
+                  正在 {castDeviceLabel || '电视大屏'} 纯净播放
+                </div>
+                {castMetricsText && (
+                  <div className="cast-suspend-metrics">{castMetricsText}</div>
+                )}
+                <div className="cast-suspend-desc">
+                  已确认电视首帧出画，电脑本机已自动省流挂起（大屏弹幕同屏与观看时长持续运行中）
+                </div>
+                <div className="cast-suspend-actions">
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={onResumeLocalFromCast}
+                  >
+                    <MonitorPlay size={12} />
+                    <span>恢复本机同看</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={onOpenCastModal}
+                  >
+                    <Tv size={12} />
+                    <span>投屏管理</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={onStopAllCasting}
+                  >
+                    <PowerOff size={12} />
+                    <span>停止投屏</span>
+                  </button>
+                </div>
               </div>
             </div>
-          )}
-        </>
+          </div>
+        ) : (
+          <>
+            {mountReady && (
+              <webview
+                key={`${pane.slotIndex}-${pane.url}`}
+                ref={(node) => {
+                  webviewRef.current = node as WebviewElement | null;
+                }}
+                className="pane-webview"
+                src={pane.url}
+                partition="persist:livehub"
+                preload={webviewPreloadPath}
+                {...WEBVIEW_ALLOW_POPUPS}
+              />
+            )}
+            {(isLoading || !mountReady) && (
+              <div className="pane-loading-overlay">
+                <div className="pane-loading-pill">
+                  <span className="pane-spinner" />
+                  <span>正在加载 {platformMeta?.shortName || ''} 直播间...</span>
+                </div>
+              </div>
+            )}
+          </>
+        )
       ) : (
         <div className="pane-empty">
           <div className="pane-empty-card">

@@ -35,6 +35,11 @@ interface CanvasBullet {
   sprite: CachedSprite | null;
 }
 
+export type DanmakuBatchSubscriber = (
+  slotIndex: number,
+  listener: (msgs: DanmakuMessage[]) => void
+) => () => void;
+
 interface DanmakuOverlayProps {
   slotIndex: number;
   platform?: PlatformId;
@@ -47,9 +52,11 @@ interface DanmakuOverlayProps {
   area?: DanmakuArea;
   opacity?: number;
   fontSize?: number;
+  fontScale?: number;
   speed?: number;
   mode?: DanmakuMode;
   blockKeywords?: string[];
+  subscribeBatch?: DanmakuBatchSubscriber;
   onSendDanmaku?: (text: string) => Promise<SendDanmakuResult>;
   onLoginPlatform?: (platform: PlatformId) => void;
   onSwitchToWebMode?: () => void;
@@ -188,9 +195,11 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   area = 'half',
   opacity = 0.85,
   fontSize = 18,
+  fontScale = 1,
   speed = 1,
   mode = 'scroll',
   blockKeywords = [],
+  subscribeBatch,
   onSendDanmaku,
   onLoginPlatform,
   onSwitchToWebMode,
@@ -212,7 +221,9 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const chatInputRef = useRef<HTMLInputElement | null>(null);
 
   const safeOpacity = Math.max(0.15, Math.min(1, Number.isFinite(opacity) ? opacity : 0.85));
-  const safeFontSize = Math.max(12, Math.min(28, Number.isFinite(fontSize) ? fontSize : 18));
+  const safeScale = Math.max(0.75, Math.min(2.6, Number.isFinite(fontScale) ? fontScale : 1));
+  const baseFont = Math.max(12, Math.min(28, Number.isFinite(fontSize) ? fontSize : 18));
+  const safeFontSize = Math.max(12, Math.min(64, Math.round(baseFont * safeScale)));
   const safeSpeed = Math.max(0.6, Math.min(1.6, Number.isFinite(speed) ? speed : 1));
   const areaRatio = AREA_RATIO[area] ?? AREA_RATIO.half;
 
@@ -556,11 +567,12 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     };
   }, [enabled, mode, paused, isObscured, safeOpacity, safeFontSize, safeSpeed, area]);
 
-  // Subscribe via singleton O(1) slot dispatcher so incoming bursts never iterate across unrelated panes
+  // Subscribe via singleton O(1) slot dispatcher (or custom WebSocket subscriber on TV receiver)
   useEffect(() => {
     if (!enabled) return;
 
-    const unsub = subscribeSlotDanmaku(slotIndex, (slotBatch) => {
+    const subscribeFn = subscribeBatch ?? subscribeSlotDanmaku;
+    const unsub = subscribeFn(slotIndex, (slotBatch) => {
       const cfg = styleRef.current;
       if (!cfg.enabled || cfg.paused) return;
 
@@ -676,7 +688,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     return () => {
       unsub();
     };
-  }, [enabled, slotIndex]);
+  }, [enabled, slotIndex, subscribeBatch]);
 
   // Auto-scroll mini chat stream unless hovered
   useEffect(() => {

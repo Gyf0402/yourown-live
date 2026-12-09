@@ -15,6 +15,7 @@ import {
   sanitizeXiaohongshuLiveRoomUrl,
 } from '../shared/platforms';
 import { recordDiagnostic } from './diagnostics';
+import { probeVerifiedPublicUrl } from './cast-stream-proxy';
 import {
   DOUYIN_WEB_BROWSER_VERSION,
   DOUYIN_WEB_UA,
@@ -687,13 +688,14 @@ let cachedFastBiliHost: { host: string; expiresAt: number } | null = null;
 
 async function raceFastestBilibiliUrl(
   urls: string[],
-  headers: Record<string, string>
+  headers: Record<string, string>,
+  probeSafety?: { enforcePublic?: boolean; allowLoopbackForTest?: boolean }
 ): Promise<{ index: number; finalUrl: string; ms: number } | null> {
   if (urls.length <= 1) return null;
 
   // Reuse recently-verified fast CDN host (5 min TTL) to avoid redundant 4-way GET首包 bandwidth
   const now = Date.now();
-  if (cachedFastBiliHost && now < cachedFastBiliHost.expiresAt) {
+  if (cachedFastBiliHost && now < cachedFastBiliHost.expiresAt && !probeSafety?.enforcePublic) {
     const cachedIdx = urls.findIndex((u) => {
       try {
         return new URL(u).hostname.toLowerCase() === cachedFastBiliHost!.host;
@@ -722,6 +724,21 @@ async function raceFastestBilibiliUrl(
   const probes = urls.slice(0, maxProbe).map((url, idx) => {
     const ac = new AbortController();
     controllers.push(ac);
+    if (probeSafety?.enforcePublic) {
+      return probeVerifiedPublicUrl(url, {
+        referer: headers.Referer || headers.referer || '',
+        userAgent: headers['User-Agent'] || headers['user-agent'],
+        readFirstBytes: 0,
+        timeoutMs: 1500,
+        signal: ac.signal,
+        allowLoopbackForTest: probeSafety.allowLoopbackForTest,
+      }).then((resp) => {
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        return { index: idx, finalUrl: resp.finalUrl || url, ms: Date.now() - startedAt };
+      });
+    }
     return fetch(url, { headers, redirect: 'follow', signal: ac.signal }).then((resp) => {
       void resp.body?.cancel().catch(() => {});
       if (!resp.ok) {
@@ -1296,10 +1313,17 @@ async function extractBilibili(
   const [anchorName, raced] = await Promise.all([
     getBilibiliAnchorName(uid),
     shouldRace
-      ? raceFastestBilibiliUrl(activeCodec.urls, {
-          'User-Agent': DESKTOP_UA,
-          Referer: referer,
-        })
+      ? raceFastestBilibiliUrl(
+          activeCodec.urls,
+          {
+            'User-Agent': DESKTOP_UA,
+            Referer: referer,
+          },
+          {
+            enforcePublic: req.enforcePublicStreamProbe,
+            allowLoopbackForTest: req.allowLoopbackProbeForTest,
+          }
+        )
       : Promise.resolve(null),
   ]);
 
@@ -2711,7 +2735,28 @@ export async function enrichXiaohongshuRoomMeta(
   };
 }
 
-async function probeXiaohongshuDirectFlv(flvUrl: string): Promise<boolean> {
+async function probeXiaohongshuDirectFlv(
+  flvUrl: string,
+  probeSafety?: { enforcePublic?: boolean; allowLoopbackForTest?: boolean }
+): Promise<boolean> {
+  if (probeSafety?.enforcePublic) {
+    try {
+      const res = await probeVerifiedPublicUrl(flvUrl, {
+        referer: 'https://www.xiaohongshu.com/',
+        userAgent: DESKTOP_UA,
+        readFirstBytes: 3,
+        timeoutMs: 3500,
+        allowLoopbackForTest: probeSafety.allowLoopbackForTest,
+      });
+      if (!res.ok || res.status !== 200) return false;
+      if (res.headBytes.byteLength >= 3) {
+        return res.headBytes[0] === 0x46 && res.headBytes[1] === 0x4c && res.headBytes[2] === 0x56;
+      }
+      return res.contentType.includes('flv') || res.contentType.includes('octet-stream');
+    } catch {
+      return false;
+    }
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3500);
   try {
@@ -2869,7 +2914,12 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       });
 
     for (const candidate of new Set(fallbackCandidates)) {
-      if (await probeXiaohongshuDirectFlv(candidate)) {
+      if (
+        await probeXiaohongshuDirectFlv(candidate, {
+          enforcePublic: req.enforcePublicStreamProbe,
+          allowLoopbackForTest: req.allowLoopbackProbeForTest,
+        })
+      ) {
         const bucket = ensureBucket('HD', '原画');
         const lineMeta = classifyXhsLineFromUrl(candidate);
         bucket.flvByLine.set(lineMeta.id, { ...lineMeta, url: candidate });

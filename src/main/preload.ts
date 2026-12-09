@@ -1,6 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  ActiveWatchPanePayload,
   AuthStatusMap,
+  CastConfigPatch,
+  CastRemoteControlCommand,
+  CastServerStatus,
   ChannelPlatform,
   DanmakuMessage,
   DanmakuStatusEvent,
@@ -15,6 +19,7 @@ import type {
   UpdateDownloadProgress,
   WatchStatsSaveOptions,
   WatchStatsStore,
+  WatchStatsSyncSnapshot,
 } from '../shared/types';
 
 const api: LiveHubAPI = {
@@ -24,6 +29,17 @@ const api: LiveHubAPI = {
   loadWatchStats: () => ipcRenderer.invoke('livehub:load-watch-stats'),
   saveWatchStats: (stats: WatchStatsStore, options?: WatchStatsSaveOptions) =>
     ipcRenderer.invoke('livehub:save-watch-stats', stats, options),
+  getWatchStatsSnapshot: () => ipcRenderer.invoke('livehub:watch-stats-snapshot'),
+  reportDesktopWatchSlot: (slotIndex: number, pane: ActiveWatchPanePayload | null) =>
+    ipcRenderer.invoke('livehub:watch-stats-report-slot', slotIndex, pane),
+  clearDesktopWatchSlotsFrom: (visibleSlotCount: number) =>
+    ipcRenderer.invoke('livehub:watch-stats-clear-from', visibleSlotCount),
+  removeWatchStreamer: (streamerKey: string, memberKeys?: string[]) =>
+    ipcRenderer.invoke('livehub:watch-stats-remove-streamer', streamerKey, memberKeys),
+  clearAllWatchStats: () => ipcRenderer.invoke('livehub:watch-stats-clear-all'),
+  importWatchStatsStore: (store: WatchStatsStore) =>
+    ipcRenderer.invoke('livehub:watch-stats-import', store),
+  flushWatchStats: () => ipcRenderer.invoke('livehub:watch-stats-flush'),
   ackBeforeClose: () => ipcRenderer.invoke('livehub:ack-before-close'),
   setAlwaysOnTop: (flag: boolean) => ipcRenderer.invoke('livehub:set-always-on-top', flag),
   setWindowFullScreen: (flag: boolean) =>
@@ -71,6 +87,15 @@ const api: LiveHubAPI = {
     ipcRenderer.invoke('livehub:install-downloaded-update', filePath),
   openExternalUrl: (url: string) => ipcRenderer.invoke('livehub:open-external-url', url),
   openReleasePage: () => ipcRenderer.invoke('livehub:open-release-page'),
+  getCastStatus: () => ipcRenderer.invoke('livehub:cast-get-status'),
+  updateCastConfig: (patch: CastConfigPatch) =>
+    ipcRenderer.invoke('livehub:cast-update-config', patch),
+  refreshRemotePairingQr: () => ipcRenderer.invoke('livehub:cast-refresh-remote-qr'),
+  respondCastPairing: (requestId: string, approve: boolean) =>
+    ipcRenderer.invoke('livehub:cast-respond-pairing', requestId, approve),
+  revokeCastDevice: (deviceId: string) =>
+    ipcRenderer.invoke('livehub:cast-revoke-device', deviceId),
+  stopAllCasting: () => ipcRenderer.invoke('livehub:cast-stop-all'),
   onBossKeyTriggered: (callback: (hidden: boolean) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, hidden: boolean) => {
       callback(hidden);
@@ -136,10 +161,7 @@ const api: LiveHubAPI = {
     };
   },
   onTrayAction: (callback: (action: TrayAction) => void) => {
-    const listener = (
-      _event: Electron.IpcRendererEvent,
-      action: TrayAction
-    ) => {
+    const listener = (_event: Electron.IpcRendererEvent, action: TrayAction) => {
       callback(action);
     };
     ipcRenderer.on('livehub:tray-action', listener);
@@ -172,6 +194,39 @@ const api: LiveHubAPI = {
     ipcRenderer.on('livehub:update-download-progress', listener);
     return () => {
       ipcRenderer.removeListener('livehub:update-download-progress', listener);
+    };
+  },
+  onWatchStatsUpdated: (callback: (snapshot: WatchStatsSyncSnapshot) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, snapshot: WatchStatsSyncSnapshot) => {
+      callback(snapshot);
+    };
+    ipcRenderer.on('livehub:watch-stats-updated', listener);
+    return () => {
+      ipcRenderer.removeListener('livehub:watch-stats-updated', listener);
+    };
+  },
+  onCastStatusChanged: (callback: (status: CastServerStatus) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, status: CastServerStatus) => {
+      callback(status);
+    };
+    ipcRenderer.on('livehub:cast-status', listener);
+    return () => {
+      ipcRenderer.removeListener('livehub:cast-status', listener);
+    };
+  },
+  onCastRemoteCommand: (
+    callback: (cmd: CastRemoteControlCommand, authoritativeState?: PersistedState) => void
+  ) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      cmd: CastRemoteControlCommand,
+      authoritativeState?: PersistedState
+    ) => {
+      callback(cmd, authoritativeState);
+    };
+    ipcRenderer.on('livehub:cast-remote-cmd', listener);
+    return () => {
+      ipcRenderer.removeListener('livehub:cast-remote-cmd', listener);
     };
   },
 };
