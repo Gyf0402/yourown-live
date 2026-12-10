@@ -23,6 +23,7 @@ import {
   buildWebRoomId,
   DEFAULT_BOSS_KEY_SHORTCUT,
   detectPlatformFromUrl,
+  formatBossKeyShortcut,
   isAuthenticatedXiaohongshuWebSession,
   isLivePlatform,
   isValidXiaohongshuRoomId,
@@ -894,6 +895,7 @@ function showMainWindow(): void {
 
 function updateTrayMenu(): void {
   if (!tray) return;
+  const bossShortcutLabel = formatBossKeyShortcut(currentBossShortcut, process.platform) || '无';
   const visible = Boolean(
     mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized() && !isBossHidden
   );
@@ -910,7 +912,7 @@ function updateTrayMenu(): void {
       },
     },
     {
-      label: isBossHidden ? `退出老板键恢复 (${currentBossShortcut || '无'})` : `老板键一键静音隐藏 (${currentBossShortcut || '无'})`,
+      label: isBossHidden ? `退出老板键恢复 (${bossShortcutLabel})` : `老板键一键静音隐藏 (${bossShortcutLabel})`,
       click: () => {
         toggleBossMode();
       },
@@ -1188,7 +1190,8 @@ function registerBossShortcut(shortcut: string): { ok: boolean; error?: string }
           toggleBossMode();
         });
       }
-      return { ok: false, error: `快捷键 ${trimmed} 注册失败，可能被其他软件占用` };
+      const label = formatBossKeyShortcut(trimmed, process.platform);
+      return { ok: false, error: `快捷键 ${label} 注册失败，可能被其他软件占用` };
     }
     currentBossShortcut = trimmed;
     updateTrayMenu();
