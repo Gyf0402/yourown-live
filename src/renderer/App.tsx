@@ -1394,7 +1394,7 @@ export function App() {
   }, []);
 
   const handleChangeDanmakuSpeed = useCallback((speed: number) => {
-    const clamped = Math.max(0.6, Math.min(1.6, Math.round(speed * 10) / 10));
+    const clamped = Math.max(0.4, Math.min(1.6, Math.round(speed * 10) / 10));
     setSettings((prev) => ({ ...prev, danmakuSpeed: clamped }));
   }, []);
 
