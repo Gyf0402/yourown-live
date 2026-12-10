@@ -563,17 +563,19 @@ export function Sidebar({
           {pendingRoomId && (
             <div className="platform-picker">
               <span className="platform-picker-label">选择平台</span>
-              {PLATFORM_LIST.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className="platform-chip"
-                  style={{ color: p.color, background: p.bgTint }}
-                  onClick={() => handlePickPlatform(p.id)}
-                >
-                  {p.shortName}
-                </button>
-              ))}
+              <div className="platform-picker-chips">
+                {PLATFORM_LIST.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="platform-chip"
+                    style={{ color: p.color, background: p.bgTint }}
+                    onClick={() => handlePickPlatform(p.id)}
+                  >
+                    {p.shortName}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 

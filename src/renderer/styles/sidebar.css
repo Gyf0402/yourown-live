@@ -187,11 +187,28 @@ html[data-theme='dark'] .platform-mode-pill.active {
   box-shadow: none;
 }
 
+.sidebar .platform-picker {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
 .platform-picker-label {
   font-size: 11px;
   font-weight: 600;
   color: var(--accent-text);
-  margin-right: 2px;
+}
+
+.platform-picker-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.sidebar .platform-chip {
+  padding: 0 8px;
 }
 
 /* ---------------------------------------------------------------------------
@@ -891,16 +908,19 @@ html[data-theme='dark'] .group-tab.active {
 
 .sidebar-auth-grid {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
 
 .sidebar-auth-pills {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 auto;
+  max-width: 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  row-gap: 2px;
 }
 
 .sidebar-auth-pill {
@@ -936,6 +956,7 @@ html[data-theme='dark'] .group-tab.active {
 
 .sidebar-auth-actions {
   flex-shrink: 0;
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 2px;
