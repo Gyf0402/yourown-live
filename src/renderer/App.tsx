@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldCheck, Tv } from 'lucide-react';
 import { applyCastRemoteCommandToSettings } from '../shared/cast-command';
 import {
+  DEFAULT_BOSS_KEY_SHORTCUT,
   DEFAULT_GROUPS,
   LAYOUT_CONFIGS,
   PLATFORM_LIST,
@@ -85,7 +86,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   customGroups: [],
   hiddenDefaultGroups: [],
   splitRatios: { col: 50, row: 50 },
-  bossKeyShortcut: 'Alt+X',
+  bossKeyShortcut: DEFAULT_BOSS_KEY_SHORTCUT,
   panes: [0, 1, 2, 3].map((slotIndex) => ({
     slotIndex,
     channelId: null,
