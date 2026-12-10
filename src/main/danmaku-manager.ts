@@ -36,6 +36,8 @@ import {
   decodeBilibiliPacketWithSc,
   decodeDouyuFrameWithSc,
   decodeHuyaFrameWithSc,
+  decodeHuyaMessageBoardWupResponse,
+  encodeHuyaMessageBoardWupRequest,
   parseBilibiliSuperChatListResponse,
   type DecodedFrameBatch,
   type DecodedSuperChatUpsert,
@@ -405,6 +407,8 @@ interface ActiveRoomDanmaku {
   lastMessage?: string;
   leases: Map<string, DanmakuLeaseDescriptor>;
   refreshSuperChats?: () => void;
+  onHuyaBoardRefreshHint?: () => void;
+  scRetryTimer?: NodeJS.Timeout | null;
 }
 
 interface StoredSuperChatRecord {
@@ -1088,11 +1092,15 @@ export class DanmakuManager {
       });
     }
     if (batch.huyaBoardRefreshHint) {
-      recordDiagnostic(
-        'info',
-        'danmaku',
-        `[huya#${entry.realRoomId || entry.roomId}] 收到虎牙留言板刷新通知 (uri=2001314)`
-      );
+      if (entry.onHuyaBoardRefreshHint) {
+        entry.onHuyaBoardRefreshHint();
+      } else {
+        recordDiagnostic(
+          'info',
+          'danmaku',
+          `[huya#${entry.realRoomId || entry.roomId}] 收到虎牙留言板刷新通知 (uri=2001314)`
+        );
+      }
     }
   }
 
@@ -1152,6 +1160,10 @@ export class DanmakuManager {
     if (entry.reconnectTimer) {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
+    }
+    if (entry.scRetryTimer) {
+      clearTimeout(entry.scRetryTimer);
+      entry.scRetryTimer = null;
     }
     this.safeTerminateWs(entry.ws);
     entry.ws = null;
@@ -1350,6 +1362,10 @@ export class DanmakuManager {
     if (entry.reconnectTimer) {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
+    }
+    if (entry.scRetryTimer) {
+      clearTimeout(entry.scRetryTimer);
+      entry.scRetryTimer = null;
     }
     if (entry.retries >= 20) {
       recordDiagnostic(
@@ -1705,6 +1721,73 @@ export class DanmakuManager {
     const ws = new WebSocket('wss://cdnws.api.huya.com/');
     entry.ws = ws;
 
+    let huyaBoardInFlight = false;
+    let huyaBoardQueued = false;
+    let huyaBoardQueuedLive = false;
+    const fetchHuyaBoardOnce = async (projectLive: boolean): Promise<number> => {
+      if (!this.isRoomActive(entry, ws)) return 0;
+      const reqFrame = encodeHuyaMessageBoardWupRequest(String(ayyuid));
+      const resp = await fetchWithTimeout(
+        'https://wup.huya.com',
+        {
+          method: 'POST',
+          headers: {
+            'User-Agent': DESKTOP_UA,
+            'Content-Type': 'application/octet-stream',
+            Origin: 'https://www.huya.com',
+            Referer: 'https://www.huya.com/',
+          },
+          body: new Uint8Array(reqFrame),
+        },
+        3500
+      );
+      if (!resp.ok || !this.isRoomActive(entry, ws)) return 0;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (!this.isRoomActive(entry, ws)) return 0;
+      const items = decodeHuyaMessageBoardWupResponse(buf);
+      if (items.length === 0) return 0;
+      const storeBefore = this.roomSuperChats.get(entry.canonicalRoomKey);
+      const prevRev = storeBefore?.revision ?? 0;
+      this.applyDecodedSuperChats(entry, items, [], { projectToDanmaku: projectLive });
+      const storeAfter = this.roomSuperChats.get(entry.canonicalRoomKey);
+      return (storeAfter?.revision ?? 0) > prevRev ? items.length : 0;
+    };
+
+    const scheduleHuyaSuperChatRefresh = (projectLive: boolean, retryOnEmpty = false): void => {
+      if (!this.isRoomActive(entry, ws)) return;
+      if (huyaBoardInFlight) {
+        huyaBoardQueued = true;
+        if (projectLive) huyaBoardQueuedLive = true;
+        return;
+      }
+      huyaBoardInFlight = true;
+      void fetchHuyaBoardOnce(projectLive)
+        .then((addedOrUpdated) => {
+          if (retryOnEmpty && addedOrUpdated === 0 && this.isRoomActive(entry, ws)) {
+            if (entry.scRetryTimer) clearTimeout(entry.scRetryTimer);
+            entry.scRetryTimer = setTimeout(() => {
+              entry.scRetryTimer = null;
+              scheduleHuyaSuperChatRefresh(projectLive, false);
+            }, 1200);
+          }
+        })
+        .catch(() => {
+          // Non-fatal: Huya WUP message board fetch is best-effort
+        })
+        .finally(() => {
+          huyaBoardInFlight = false;
+          if (huyaBoardQueued && this.isRoomActive(entry, ws)) {
+            const nextLive = huyaBoardQueuedLive;
+            huyaBoardQueued = false;
+            huyaBoardQueuedLive = false;
+            scheduleHuyaSuperChatRefresh(nextLive, false);
+          }
+        });
+    };
+
+    entry.refreshSuperChats = () => scheduleHuyaSuperChatRefresh(false, false);
+    entry.onHuyaBoardRefreshHint = () => scheduleHuyaSuperChatRefresh(true, true);
+
     ws.on('open', () => {
       if (!this.isRoomActive(entry, ws)) return;
       entry.retries = 0;
@@ -1721,6 +1804,7 @@ export class DanmakuManager {
         entry.heartbeatTimer = setInterval(() => {
           this.safeSendWs(ws, hbPayload);
         }, 55000);
+        scheduleHuyaSuperChatRefresh(false, false);
         return;
       }
       const groupReq = Buffer.concat([
@@ -1732,6 +1816,7 @@ export class DanmakuManager {
       entry.heartbeatTimer = setInterval(() => {
         this.safeSendWs(ws, Buffer.concat([tarsWriteInt(0, 1), tarsWriteBytes(1, Buffer.alloc(0))]));
       }, 55000);
+      scheduleHuyaSuperChatRefresh(false, false);
     });
 
     ws.on('message', (data) => {

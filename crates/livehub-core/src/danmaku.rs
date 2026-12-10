@@ -1478,6 +1478,9 @@ fn decode_huya_uri_v2(
             },
             _ => None,
         };
+        if clean.contains("来自") && clean.contains("上头条") {
+            res.huya_board_refresh_hint = Some(true);
+        }
         res.messages.push(NativeDanmakuItem {
             user: nick,
             text: clean,

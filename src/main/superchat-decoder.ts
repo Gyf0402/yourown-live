@@ -17,6 +17,7 @@ const MAX_SUPER_CHATS_PER_PACKET = 50;
 const MAX_TARS_DEPTH = 16;
 
 const DOUYU_CHAT_SIG = Buffer.from('chatmsg/');
+const HUYA_HEADLINE_SC_RE = /[（(]来自.+上头条[）)]/;
 const DOUYU_VOICE_TRLT_SIG = Buffer.from('voice_trlt/');
 const BILI_DANMU_SIG = Buffer.from('"DANMU_MSG');
 const BILI_SC_SIG = Buffer.from('"SUPER_CHAT_MESSAGE');
@@ -786,6 +787,9 @@ async function decodeHuyaUriPayload(
       }
     }
     batch.messages.push({ user: nick, text: clean, color });
+    if (HUYA_HEADLINE_SC_RE.test(clean)) {
+      batch.huyaBoardRefreshHint = true;
+    }
     return;
   }
 
@@ -843,4 +847,164 @@ export async function decodeHuyaFrameWithSc(
     // Ignore malformed Tars frames
   }
   return batch;
+}
+
+// ==================== 4. Huya WUP HTTP Message Board (getHeadLineMessageBoard) ====================
+
+function wupWriteHead(type: number, tag: number): Buffer {
+  return tag < 15
+    ? Buffer.from([(tag << 4) | (type & 0x0f)])
+    : Buffer.from([(15 << 4) | (type & 0x0f), tag]);
+}
+
+function wupWriteInt(tag: number, val: number | bigint): Buffer {
+  const big = typeof val === 'bigint' ? val : BigInt(Math.trunc(val));
+  if (big === 0n) return wupWriteHead(12, tag);
+  if (big >= -128n && big <= 127n) {
+    const b = Buffer.alloc(1);
+    b.writeInt8(Number(big));
+    return Buffer.concat([wupWriteHead(0, tag), b]);
+  }
+  if (big >= -32768n && big <= 32767n) {
+    const b = Buffer.alloc(2);
+    b.writeInt16BE(Number(big));
+    return Buffer.concat([wupWriteHead(1, tag), b]);
+  }
+  if (big >= -2147483648n && big <= 2147483647n) {
+    const b = Buffer.alloc(4);
+    b.writeInt32BE(Number(big));
+    return Buffer.concat([wupWriteHead(2, tag), b]);
+  }
+  const b = Buffer.alloc(8);
+  b.writeBigInt64BE(big);
+  return Buffer.concat([wupWriteHead(3, tag), b]);
+}
+
+function wupWriteString(tag: number, str: string): Buffer {
+  const sb = Buffer.from(str, 'utf-8');
+  if (sb.length < 256) {
+    return Buffer.concat([wupWriteHead(6, tag), Buffer.from([sb.length]), sb]);
+  }
+  const lb = Buffer.alloc(4);
+  lb.writeUInt32BE(sb.length);
+  return Buffer.concat([wupWriteHead(7, tag), lb, sb]);
+}
+
+function wupWriteBytes(tag: number, buf: Buffer): Buffer {
+  return Buffer.concat([wupWriteHead(13, tag), Buffer.from([0]), wupWriteInt(0, buf.length), buf]);
+}
+
+function wupWriteStruct(tag: number, body: Buffer): Buffer {
+  return Buffer.concat([wupWriteHead(10, tag), body, wupWriteHead(11, 0)]);
+}
+
+function wupWriteMapStringBytes(tag: number, entries: Array<[string, Buffer]>): Buffer {
+  const parts: Buffer[] = [wupWriteHead(8, tag), wupWriteInt(0, entries.length)];
+  for (const [k, v] of entries) {
+    parts.push(wupWriteString(0, k));
+    parts.push(wupWriteBytes(1, v));
+  }
+  return Buffer.concat(parts);
+}
+
+export function encodeHuyaMessageBoardWupRequest(presenterUid: string | number): Buffer {
+  const pid = BigInt(String(presenterUid).trim());
+  const userId = wupWriteString(4, 'webh5&2501010000&websocket');
+  const reqBody = Buffer.concat([
+    wupWriteInt(0, pid),
+    wupWriteString(1, ''),
+    wupWriteStruct(2, userId),
+    wupWriteInt(3, 0),
+    wupWriteInt(4, 50),
+  ]);
+  const sBuf = wupWriteMapStringBytes(0, [['tReq', wupWriteStruct(0, reqBody)]]);
+  const pkt = Buffer.concat([
+    wupWriteInt(1, 3), // iVersion = 3 (WUP v3)
+    wupWriteInt(2, 0), // cPacketType
+    wupWriteInt(3, 0), // iMessageType
+    wupWriteInt(4, 0), // iRequestId
+    wupWriteString(5, 'wupui'),
+    wupWriteString(6, 'getHeadLineMessageBoard'),
+    wupWriteBytes(7, sBuf),
+    wupWriteInt(8, 0), // iTimeout
+    wupWriteMapStringBytes(9, []),
+    wupWriteMapStringBytes(10, []),
+  ]);
+  const frame = Buffer.allocUnsafe(4 + pkt.length);
+  frame.writeUInt32BE(frame.length, 0);
+  pkt.copy(frame, 4);
+  return frame;
+}
+
+function extractWupMapEntry(sBuf: Buffer, targetKey: string): Buffer | null {
+  let pos = 0;
+  const h0 = tarsReadHead(sBuf, pos);
+  if (!h0 || h0.type !== 8) return null;
+  pos = h0.next;
+  const ch = tarsReadHead(sBuf, pos);
+  if (!ch) return null;
+  const cr = tarsReadIntVal(sBuf, ch.next, ch.type);
+  if (!cr) return null;
+  const count = Number(cr.val);
+  if (!Number.isSafeInteger(count) || count < 0 || count > 256) return null;
+  pos = cr.next;
+
+  for (let i = 0; i < count && pos < sBuf.length; i++) {
+    const kh = tarsReadHead(sBuf, pos);
+    if (!kh || (kh.type !== 6 && kh.type !== 7)) return null;
+    pos = kh.next;
+    let klen = 0;
+    if (kh.type === 6) {
+      if (pos >= sBuf.length) return null;
+      klen = sBuf[pos++];
+    } else {
+      if (pos + 4 > sBuf.length) return null;
+      klen = sBuf.readUInt32BE(pos);
+      pos += 4;
+    }
+    if (pos + klen > sBuf.length) return null;
+    const key = sBuf.subarray(pos, pos + klen).toString('utf-8');
+    pos += klen;
+
+    const vh = tarsReadHead(sBuf, pos);
+    if (!vh || vh.type !== 13) return null;
+    const eth = tarsReadHead(sBuf, vh.next);
+    if (!eth) return null;
+    const vlh = tarsReadHead(sBuf, eth.next);
+    if (!vlh) return null;
+    const vlr = tarsReadIntVal(sBuf, vlh.next, vlh.type);
+    if (!vlr) return null;
+    const vlen = Number(vlr.val);
+    if (!Number.isSafeInteger(vlen) || vlen < 0 || vlr.next + vlen > sBuf.length) return null;
+    const val = sBuf.subarray(vlr.next, vlr.next + vlen);
+    pos = vlr.next + vlen;
+
+    if (key === targetKey) return val;
+  }
+  return null;
+}
+
+export function decodeHuyaMessageBoardWupResponse(
+  buf: Buffer,
+  nowMs = Date.now()
+): DecodedSuperChatUpsert[] {
+  if (!Buffer.isBuffer(buf) || buf.length <= 4) return [];
+  try {
+    const declaredLen = buf.readUInt32BE(0);
+    const body = declaredLen >= 4 && declaredLen <= buf.length ? buf.subarray(4, declaredLen) : buf.subarray(4);
+    const pkt = tarsReadFieldsExtended(body);
+    const sBuf = pkt.get(7);
+    if (!Buffer.isBuffer(sBuf)) return [];
+    const tRsp = extractWupMapEntry(sBuf, 'tRsp');
+    if (!tRsp) return [];
+    const wrapped = tarsReadFieldsExtended(tRsp);
+    const rspStruct = wrapped.get(0);
+    if (!Buffer.isBuffer(rspStruct)) return [];
+    const rspFields = tarsReadFieldsExtended(rspStruct);
+    const panelBuf = rspFields.get(1);
+    if (!Buffer.isBuffer(panelBuf)) return [];
+    return decodeHuyaMessageBoardPanel(panelBuf, nowMs).items;
+  } catch {
+    return [];
+  }
 }

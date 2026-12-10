@@ -8,6 +8,8 @@ const {
   decodeDouyuFrameWithSc,
   decodeBilibiliPacketWithSc,
   decodeHuyaFrameWithSc,
+  decodeHuyaMessageBoardWupResponse,
+  encodeHuyaMessageBoardWupRequest,
   parseBilibiliSuperChatListResponse,
   tarsReadFieldsExtended,
 } = require('../dist-electron/main/superchat-decoder.js');
@@ -266,6 +268,21 @@ test('Huya decoder parses exact protocol cmd=22 (HYPushMessageV2 tag 0=groupId, 
   const truncatedList = Buffer.concat([tarsHead(9, 1), tarsInt(0, 2), boardItem1]);
   const parsedTrunc = tarsReadFieldsExtended(truncatedList);
   assert.equal(parsedTrunc.has(1), false);
+
+  // 4. Huya WUP request/response codec for getHeadLineMessageBoard
+  const wupReq = encodeHuyaMessageBoardWupRequest('333393123');
+  assert.equal(wupReq.readUInt32BE(0), wupReq.length);
+  const rspStruct = tarsStruct(0, tarsStruct(1, panel));
+  const wupMap = Buffer.concat([tarsHead(8, 0), tarsInt(0, 1), tarsStr(0, 'tRsp'), tarsBytes(1, rspStruct)]);
+  const wupPkt = Buffer.concat([tarsInt(1, 3), tarsBytes(7, wupMap)]);
+  const wupFrame = Buffer.alloc(4 + wupPkt.length);
+  wupFrame.writeUInt32BE(wupFrame.length, 0);
+  wupPkt.copy(wupFrame, 4);
+  const wupItems = decodeHuyaMessageBoardWupResponse(wupFrame, 1700000000000);
+  assert.equal(wupItems.length, 2);
+  assert.equal(wupItems[0].id, 'huya:9876543210123');
+  assert.equal(wupItems[0].price, 100);
+  assert.equal(wupItems[1].price, 19.9);
 });
 
 test('DanmakuManager: same-batch add+delete convergence, tombstone cap, alias room broadcast, hide/restore resync, and flood safety', async () => {
