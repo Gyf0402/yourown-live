@@ -22,6 +22,7 @@ pub struct NativeDanmakuItem {
     pub user: String,
     pub text: String,
     pub color: Option<String>,
+    pub uid: Option<String>,
 }
 
 #[napi(object)]
@@ -128,6 +129,13 @@ fn extract_douyu_field<'a>(txt: &'a str, slash_pat: &str, head_pat: &str) -> Opt
     None
 }
 
+fn json_uid(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|uid| uid.to_string()))
+}
+
 fn map_douyu_color(code: &str) -> Option<String> {
     match code {
         "1" => Some("#ff4d4f".to_string()),
@@ -209,6 +217,7 @@ pub fn decode_douyu_slice(buf: &[u8], out: &mut Vec<NativeDanmakuItem>) {
                 clean
             },
             color,
+            uid: extract_douyu_field(txt, "/uid@=", "uid@=").map(str::to_owned),
         });
     }
 }
@@ -310,9 +319,8 @@ fn decode_bilibili_slice_bounded(
                     if clean.is_empty() {
                         continue;
                     }
-                    let nick = info
-                        .get(2)
-                        .and_then(Value::as_array)
+                    let user = info.get(2).and_then(Value::as_array);
+                    let nick = user
                         .and_then(|u| u.get(1))
                         .and_then(Value::as_str)
                         .unwrap_or("")
@@ -333,6 +341,7 @@ fn decode_bilibili_slice_bounded(
                         user: nick,
                         text: clean,
                         color,
+                        uid: user.and_then(|u| u.first()).and_then(json_uid),
                     });
                 }
             } else if cmd.starts_with("SUPER_CHAT_MESSAGE") {
@@ -358,6 +367,7 @@ fn decode_bilibili_slice_bounded(
                         user: nick,
                         text: format!("[SC {}]{}", price_tag, clean),
                         color: Some("#fbbf24".to_string()),
+                        uid: data.get("uid").and_then(json_uid),
                     });
                 }
             }
@@ -842,6 +852,7 @@ pub fn decode_huya_slice(buf: &[u8], out: &mut Vec<NativeDanmakuItem>) {
         user: nick,
         text: clean,
         color,
+        uid: None,
     });
 }
 
@@ -1099,6 +1110,7 @@ pub fn decode_douyin_slice(
             user: nick,
             text: clean,
             color: None,
+            uid: None,
         });
     }
 
@@ -1130,13 +1142,14 @@ mod tests {
 
     #[test]
     fn test_douyu_roundtrip() {
-        let pkt = encode_douyu_stt_bytes("type@=chatmsg/nn@=Uzi@A01/txt@=666@S777/col@=1/");
+        let pkt = encode_douyu_stt_bytes("type@=chatmsg/uid@=123456/nn@=Uzi@A01/txt@=666@S777/col@=1/");
         let mut out = Vec::new();
         decode_douyu_slice(&pkt, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].user, "Uzi@01");
         assert_eq!(out[0].text, "666/777");
         assert_eq!(out[0].color.as_deref(), Some("#ff4d4f"));
+        assert_eq!(out[0].uid.as_deref(), Some("123456"));
     }
 
     #[test]
@@ -1163,6 +1176,7 @@ mod tests {
         assert_eq!(out[0].user, "BiliUser");
         assert_eq!(out[0].text, "Hello Rust!");
         assert_eq!(out[0].color.as_deref(), Some("#ff0000"));
+        assert_eq!(out[0].uid.as_deref(), Some("123"));
     }
 
     #[test]

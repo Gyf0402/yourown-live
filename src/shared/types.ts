@@ -242,6 +242,7 @@ export interface DanmakuMessage {
   user: string;
   text: string;
   color?: string;
+  isSelf?: boolean;
   ts: number;
 }
 

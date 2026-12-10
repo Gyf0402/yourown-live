@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AudioLines,
   Camera,
@@ -37,7 +37,7 @@ import type {
   SendDanmakuResult,
   VideoFitMode,
 } from '../../shared/types';
-import { DanmakuOverlay, type DanmakuBatchSubscriber } from './DanmakuOverlay';
+import { DanmakuOverlay, type DanmakuBatchSubscriber, type DanmakuSendState } from './DanmakuOverlay';
 import { DanmakuSettingsPopover } from './DanmakuSettingsPopover';
 
 interface VideoLoudnessNodes {
@@ -299,16 +299,15 @@ export function DirectPlayer({
   const [dmPanelOpen, setDmPanelOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
-  const [composerSending, setComposerSending] = useState(false);
+  const [danmakuSendState, setDanmakuSendState] = useState<DanmakuSendState>('idle');
   const [danmakuLoginRequiredFor, setDanmakuLoginRequiredFor] = useState<PlatformId | null>(null);
-  const [composerCooldown, setComposerCooldown] = useState(false);
+  const danmakuSendRoomRef = useRef<{ state: DanmakuSendState; cooldownTimer?: number }>({ state: 'idle' });
   const [hudToast, setHudToast] = useState<string | null>(null);
   const [autoplayAudioBlocked, setAutoplayAudioBlocked] = useState(false);
   const tvUnmuteBtnRef = useRef<HTMLButtonElement | null>(null);
   const dmPanelRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
-  const cooldownTimerRef = useRef<number | null>(null);
   const volumeCommitTimerRef = useRef<number | null>(null);
   const pendingVolumeCommitRef = useRef<number | null>(null);
   const playerHoveredRef = useRef(false);
@@ -450,9 +449,6 @@ export function DirectPlayer({
       if (pauseSuspendTimerRef.current !== null) {
         window.clearTimeout(pauseSuspendTimerRef.current);
       }
-      if (cooldownTimerRef.current !== null) {
-        window.clearTimeout(cooldownTimerRef.current);
-      }
       flushPendingVolumeCommit();
       if (videoRef.current) {
         const nodes = videoLoudnessMap.get(videoRef.current);
@@ -463,25 +459,54 @@ export function DirectPlayer({
     };
   }, [flushPendingVolumeCommit]);
 
+  useLayoutEffect(() => {
+    const room = danmakuSendRoomRef.current;
+    setDanmakuSendState('idle');
+    return () => {
+      window.clearTimeout(room.cooldownTimer);
+      danmakuSendRoomRef.current = { state: 'idle' };
+    };
+  }, [streamKey]);
+
   const handleSendDanmaku = useCallback(
     async (rawText: string): Promise<SendDanmakuResult> => {
       const clean = rawText.replace(/\s+/g, ' ').trim();
       if (!clean) {
         return { ok: false, error: '请输入弹幕内容' };
       }
-      if (!platform || !roomId || typeof window.livehub?.sendDanmaku !== 'function') {
+      if (!platform || !roomId || !supportsDirectDanmakuSend(platform) || typeof window.livehub?.sendDanmaku !== 'function') {
         return { ok: false, error: '当前直播间暂无法发送弹幕' };
       }
-      const res = await window.livehub.sendDanmaku(platform, roomId, clean);
+      if (!isPlatformLoggedIn || danmakuLoginRequiredFor === platform) {
+        return { ok: false, needsLogin: true, error: '请登录后再发送弹幕' };
+      }
+      const room = danmakuSendRoomRef.current;
+      if (room.state !== 'idle') {
+        return { ok: false, error: '请稍候再发弹幕' };
+      }
+      room.state = 'sending';
+      setDanmakuSendState(room.state);
+      const res = await window.livehub.sendDanmaku(platform, roomId, clean).catch((): SendDanmakuResult => ({
+        ok: false,
+        error: '发送弹幕失败，请稍后重试',
+      }));
+      // 换房后，上一间直播间的回执不更新当前分屏。
+      if (danmakuSendRoomRef.current !== room) return { ok: false };
       if (res.needsLogin) setDanmakuLoginRequiredFor(platform);
+      room.state = res.ok ? 'cooldown' : 'idle';
+      setDanmakuSendState(room.state);
       if (res.ok) {
         showHud('弹幕已发送');
+        room.cooldownTimer = window.setTimeout(() => {
+          room.state = 'idle';
+          setDanmakuSendState(room.state);
+        }, 1500);
       } else if (res.error) {
         showHud(res.error);
       }
       return res;
     },
-    [platform, roomId, showHud]
+    [platform, roomId, isPlatformLoggedIn, danmakuLoginRequiredFor, showHud]
   );
 
   const handleDanmakuLogin = useCallback((target: PlatformId) => {
@@ -492,29 +517,12 @@ export function DirectPlayer({
   const submitFloatingComposer = useCallback(
     async (e?: React.FormEvent) => {
       e?.preventDefault();
-      if (composerSending || composerCooldown) return;
-      const clean = composerText.replace(/\s+/g, ' ').trim();
-      if (!clean) return;
-      setComposerSending(true);
-      try {
-        const res = await handleSendDanmaku(clean);
-        if (res.ok) {
-          setComposerText('');
-          setComposerCooldown(true);
-          if (cooldownTimerRef.current !== null) {
-            window.clearTimeout(cooldownTimerRef.current);
-          }
-          cooldownTimerRef.current = window.setTimeout(() => {
-            cooldownTimerRef.current = null;
-            setComposerCooldown(false);
-          }, 1500);
-        }
-      } finally {
-        setComposerSending(false);
-        window.setTimeout(() => composerInputRef.current?.focus(), 0);
-      }
+      if (danmakuSendState !== 'idle' || !composerText.trim()) return;
+      const res = await handleSendDanmaku(composerText);
+      if (res.ok) setComposerText('');
+      window.setTimeout(() => composerInputRef.current?.focus(), 0);
     },
-    [composerSending, composerCooldown, composerText, handleSendDanmaku]
+    [danmakuSendState, composerText, handleSendDanmaku]
   );
 
   useEffect(() => {
@@ -1709,6 +1717,7 @@ export function DirectPlayer({
       )}
 
       <DanmakuOverlay
+        playerRef={containerRef}
         slotIndex={slotIndex}
         platform={platform}
         isPlatformLoggedIn={canSendWithLogin}
@@ -1725,6 +1734,7 @@ export function DirectPlayer({
         mode={danmakuMode}
         blockKeywords={danmakuBlockKeywords}
         subscribeBatch={danmakuSubscribeBatch}
+        sendState={danmakuSendState}
         onSendDanmaku={tvMode ? undefined : handleSendDanmaku}
         onLoginPlatform={tvMode ? undefined : handleDanmakuLogin}
         onSwitchToWebMode={tvMode ? undefined : onSwitchToWebMode}
@@ -1754,17 +1764,17 @@ export function DirectPlayer({
                       containerRef.current?.focus();
                     }
                   }}
-                  placeholder={composerCooldown ? '发送成功，稍候片刻...' : `发送${platformName}弹幕（Enter）`}
-                  disabled={composerSending}
+                  placeholder={danmakuSendState === 'cooldown' ? '稍候再发弹幕' : `发送${platformName}弹幕（Enter）`}
+                  disabled={danmakuSendState === 'sending'}
                 />
                 <button
                   type="submit"
                   className="direct-dm-composer-send"
-                  disabled={composerSending || composerCooldown || !composerText.trim()}
+                  disabled={danmakuSendState !== 'idle' || !composerText.trim()}
                   title="发送弹幕 (Enter)"
                 >
                   <Send size={12} />
-                  <span>{composerSending ? '发送中' : '发送'}</span>
+                  <span>{danmakuSendState === 'sending' ? '发送中' : '发送'}</span>
                 </button>
                 <button
                   type="button"

@@ -9,6 +9,7 @@ export interface NativeDanmakuItem {
   user: string;
   text: string;
   color?: string;
+  uid?: string;
 }
 
 export interface DouyinDecodeResult {

@@ -49,6 +49,8 @@ const BILI_DANMU_SIG = Buffer.from('"DANMU_MSG');
 const BILI_SC_SIG = Buffer.from('"SUPER_CHAT_MESSAGE');
 const DOUYIN_CHAT_SIG = Buffer.from('WebcastChatMessage');
 const MAX_PER_SLOT_BATCH = 20;
+const BILI_MAX_INFLATED_BYTES = 4 * 1024 * 1024;
+const BILI_MAX_PACKET_DEPTH = 4;
 
 function md5(s: string): string {
   return crypto.createHash('md5').update(s).digest('hex');
@@ -572,6 +574,7 @@ function buildDanmakuRoomKey(platform: PlatformId, roomId: string): string {
 export class DanmakuManager {
   private rooms = new Map<string, ActiveRoomDanmaku>();
   private douyuSender = new DouyuDanmakuSender();
+  private localAuthorUids: Partial<Record<PlatformId, string>> = {};
   private leaseToRoomKey = new Map<string, string>();
   private biliRealRidCache = new Map<string, number>();
   private seq = 0;
@@ -626,6 +629,10 @@ export class DanmakuManager {
   }): void {
     this.emitCastBatch = callbacks.emitCastBatch;
     this.emitCastStatus = callbacks.emitCastStatus;
+  }
+
+  public setLocalAuthorUid(platform: 'douyu' | 'bilibili', uid?: string): void {
+    this.localAuthorUids[platform] = uid && /^[1-9]\d{0,19}$/.test(uid) ? uid : undefined;
   }
 
   public setRendererHidden(hidden: boolean): void {
@@ -696,13 +703,19 @@ export class DanmakuManager {
     entry: ActiveRoomDanmaku,
     user: string,
     text: string,
-    color?: string
+    color?: string,
+    authorUid?: unknown
   ): void {
     if (!this.shouldDecodeRoom(entry)) return;
     const clean = text.replace(/\s+/g, ' ').trim();
     if (!clean) return;
     const cleanUser = user.trim();
     const cleanText = clean.slice(0, 80);
+    const localUid = this.localAuthorUids[entry.platform];
+    const isSelf = localUid !== undefined && (
+      authorUid === localUid ||
+      (typeof authorUid === 'number' && Number.isSafeInteger(authorUid) && String(authorUid) === localUid)
+    );
     const ts = Date.now();
     this.msgSeq += 1;
     const seqId = this.msgSeq;
@@ -725,6 +738,7 @@ export class DanmakuManager {
         user: cleanUser,
         text: cleanText,
         color,
+        ...(isSelf && lease.kind === 'desktop' ? { isSelf: true } : {}),
         ts,
       });
       queuedAny = true;
@@ -1038,6 +1052,7 @@ export class DanmakuManager {
     if (entry.stopped) return;
 
     const native = getNativeCore();
+    const nativeHasAuthorUid = native?.getCoreInfo().capabilities.includes('danmaku-author-uid');
     const pack = (str: string) => {
       if (native) return native.encodeDouyuStt(str);
       const body = Buffer.from(`${str}\0`, 'utf-8');
@@ -1073,11 +1088,11 @@ export class DanmakuManager {
         return;
       }
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-      if (native) {
+      if (native && (nativeHasAuthorUid || !this.localAuthorUids.douyu)) {
         const items = native.decodeDouyuFrame(buf);
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
-          this.enqueueRoom(entry, it.user, it.text, it.color);
+          this.enqueueRoom(entry, it.user, it.text, it.color, it.uid);
         }
         return;
       }
@@ -1102,12 +1117,14 @@ export class DanmakuManager {
             .replace(/@S/g, '/')
             .replace(/@A/g, '@');
           const colCode = txt.match(/\/col@=([^/]*)/)?.[1] || '';
+          const uid = txt.match(/(?:^|\/)uid@=(\d+)\//)?.[1];
           if (content) {
             this.enqueueRoom(
               entry,
               nick,
               isSc ? `[SC] ${content}` : content,
-              isSc ? '#fbbf24' : DOUYU_COLORS[colCode]
+              isSc ? '#fbbf24' : DOUYU_COLORS[colCode],
+              uid
             );
           }
         }
@@ -1198,6 +1215,7 @@ export class DanmakuManager {
       this.biliRealRidCache.set(entry.roomId, realRid);
     }
     const native = getNativeCore();
+    const nativeHasAuthorUid = native?.getCoreInfo().capabilities.includes('danmaku-author-uid');
     const qs = native
       ? native.signBilibiliWbi(
           { id: String(realRid), type: '0' },
@@ -1238,7 +1256,11 @@ export class DanmakuManager {
 
     const isEntryActive = () => this.isRoomActive(entry, ws);
 
-    const unpack = async (buf: Buffer): Promise<void> => {
+    const unpack = async (
+      buf: Buffer,
+      depth = 0,
+      budget = { remaining: BILI_MAX_INFLATED_BYTES }
+    ): Promise<void> => {
       let off = 0;
       while (off + 16 <= buf.length) {
         if (!isEntryActive()) return;
@@ -1249,61 +1271,50 @@ export class DanmakuManager {
         if (plen < 16 || hlen < 16 || plen < hlen || off + plen > buf.length) break;
         const body = buf.subarray(off + hlen, off + plen);
         off += plen;
-        if (op === 5) {
-          if (ver === 2) {
-            try {
-              const inflated = await inflateAsync(body);
-              if (isEntryActive()) await unpack(inflated);
-            } catch {
-              // Ignore malformed deflate
-            }
-          } else if (ver === 3) {
-            try {
-              const decompressed = await brotliDecompressAsync(body);
-              if (isEntryActive()) await unpack(decompressed);
-            } catch {
-              // Ignore malformed brotli
-            }
-            } else {
-              if (!body.includes(BILI_DANMU_SIG) && !body.includes(BILI_SC_SIG)) {
-                continue;
-              }
-              try {
-                const j = JSON.parse(body.toString('utf-8')) as {
-                cmd?: string;
-                info?: unknown[];
-                data?: {
-                  message?: string;
-                  price?: number;
-                  user_info?: { uname?: string };
-                };
-              };
-              const cmd = String(j.cmd || '');
-              if (cmd.startsWith('DANMU_MSG') && Array.isArray(j.info)) {
-                const text = String(j.info[1] || '');
-                const userArr = Array.isArray(j.info[2]) ? j.info[2] : [];
-                const metaArr = Array.isArray(j.info[0]) ? j.info[0] : [];
-                const nick = String(userArr[1] || '');
-                const decColor = Number(metaArr[3] || 0);
-                const hexColor =
-                  decColor && decColor !== 16777215
-                    ? `#${decColor.toString(16).padStart(6, '0')}`
-                    : undefined;
-                this.enqueueRoom(entry, nick, text, hexColor);
-              } else if (cmd.startsWith('SUPER_CHAT_MESSAGE') && j.data?.message) {
-                const nick = String(j.data.user_info?.uname || '');
-                const priceTag = j.data.price ? `¥${j.data.price} ` : '';
-                this.enqueueRoom(
-                  entry,
-                  nick,
-                  `[SC ${priceTag}] ${j.data.message}`,
-                  '#fbbf24'
-                );
-              }
-            } catch {
-              // Ignore non-JSON frames
-            }
+        if (op !== 5) continue;
+        if (ver === 2 || ver === 3) {
+          if (depth >= BILI_MAX_PACKET_DEPTH || budget.remaining <= 0) continue;
+          try {
+            const decompress = ver === 2 ? inflateAsync : brotliDecompressAsync;
+            const decompressed = await decompress(body, { maxOutputLength: budget.remaining });
+            budget.remaining -= decompressed.length;
+            if (isEntryActive()) await unpack(decompressed, depth + 1, budget);
+          } catch {
+            // 忽略无效或超出解压预算的数据包。
           }
+          continue;
+        }
+        if (!body.includes(BILI_DANMU_SIG) && !body.includes(BILI_SC_SIG)) continue;
+        try {
+          const j = JSON.parse(body.toString('utf-8')) as {
+            cmd?: string;
+            info?: unknown[];
+            data?: {
+              message?: string;
+              price?: number;
+              uid?: string | number;
+              user_info?: { uname?: string };
+            };
+          };
+          const cmd = String(j.cmd || '');
+          if (cmd.startsWith('DANMU_MSG') && Array.isArray(j.info)) {
+            const text = String(j.info[1] || '');
+            const userArr = Array.isArray(j.info[2]) ? j.info[2] : [];
+            const metaArr = Array.isArray(j.info[0]) ? j.info[0] : [];
+            const nick = String(userArr[1] || '');
+            const decColor = Number(metaArr[3] || 0);
+            const hexColor =
+              decColor && decColor !== 16777215
+                ? `#${decColor.toString(16).padStart(6, '0')}`
+                : undefined;
+            this.enqueueRoom(entry, nick, text, hexColor, userArr[0]);
+          } else if (cmd.startsWith('SUPER_CHAT_MESSAGE') && j.data?.message) {
+            const nick = String(j.data.user_info?.uname || '');
+            const priceTag = j.data.price ? `¥${j.data.price} ` : '';
+            this.enqueueRoom(entry, nick, `[SC ${priceTag}] ${j.data.message}`, '#fbbf24', j.data.uid);
+          }
+        } catch {
+          // 忽略无法解析的 JSON 数据。
         }
       }
     };
@@ -1344,11 +1355,11 @@ export class DanmakuManager {
     ws.on('message', (data) => {
       if (!isEntryActive() || !this.shouldDecodeRoom(entry)) return;
       const rawBuf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-      if (native) {
+      if (native && (nativeHasAuthorUid || !this.localAuthorUids.bilibili)) {
         const items = native.decodeBilibiliPacket(rawBuf);
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
-          this.enqueueRoom(entry, it.user, it.text, it.color);
+          this.enqueueRoom(entry, it.user, it.text, it.color, it.uid);
         }
         return;
       }

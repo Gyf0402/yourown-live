@@ -328,9 +328,13 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
   const huyaCookie = findCookie('huya.com', ['yyuid', 'udb_uid', 'username']);
   const huyaName = findCookie('huya.com', ['username'])?.value;
   const douyuCookie = findCookie('douyu.com', ['acf_auth', 'dy_auth', 'acf_uid', 'acf_username']);
+  const douyuAuthCookie = findCookie('douyu.com', ['acf_auth', 'dy_auth']);
+  const douyuUid = findCookie('douyu.com', ['acf_uid'])?.value;
   const douyuName = findCookie('douyu.com', ['acf_username', 'acf_uid'])?.value;
   const biliCookie = findCookie('bilibili.com', ['SESSDATA']);
   const biliUid = findCookie('bilibili.com', ['DedeUserID'])?.value;
+  danmakuManager.setLocalAuthorUid('douyu', douyuAuthCookie ? douyuUid : undefined);
+  danmakuManager.setLocalAuthorUid('bilibili', biliCookie ? biliUid : undefined);
   const douyinCookie = findCookie('douyin.com', [
     'sessionid',
     'sessionid_ss',
@@ -595,6 +599,9 @@ function configureLiveSession(): void {
     else if (cookieDomainMatches(domain, 'douyin.com')) changedPlatform = 'douyin';
     else if (cookieDomainMatches(domain, 'xiaohongshu.com')) changedPlatform = 'xiaohongshu';
     if (changedPlatform && AUTH_COOKIE_NAMES_BY_PLATFORM[changedPlatform].has(cookie.name)) {
+      if (changedPlatform === 'douyu' || changedPlatform === 'bilibili') {
+        danmakuManager.setLocalAuthorUid(changedPlatform);
+      }
       notifyAuthStatusChanged(changedPlatform);
     }
   });
