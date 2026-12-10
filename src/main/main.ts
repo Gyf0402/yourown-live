@@ -2415,7 +2415,17 @@ async function resolveShortLiveInput(
 
   ipcMain.handle(
     'livehub:send-danmaku',
-    async (_event, platform: PlatformId, roomId: string, text: string) => {
+    async (event, platform: PlatformId, roomId: string, text: string) => {
+      if (
+        isQuitting ||
+        !mainWindow ||
+        event.sender !== mainWindow.webContents ||
+        event.senderFrame !== event.sender.mainFrame ||
+        typeof roomId !== 'string' ||
+        typeof text !== 'string'
+      ) {
+        return { ok: false, error: '无法发送这条弹幕' };
+      }
       return danmakuManager.sendDanmaku(platform, roomId, text);
     }
   );

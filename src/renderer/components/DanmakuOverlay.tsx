@@ -11,6 +11,8 @@ import {
   stabilizeDanmakuLanes,
 } from '../../shared/danmaku-layout';
 import {
+  PLATFORMS,
+  getDirectDanmakuMaxLength,
   supportsDirectDanmaku,
   supportsDirectDanmakuSend,
 } from '../../shared/platforms';
@@ -888,7 +890,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
                     ref={chatInputRef}
                     className="danmaku-chat-input"
                     value={chatInput}
-                    maxLength={40}
+                    maxLength={getDirectDanmakuMaxLength(platform)}
                     onChange={(e) => setChatInput(e.target.value)}
                     placeholder={chatCooldown ? '稍候片刻...' : '发条弹幕 (Enter)...'}
                     disabled={chatSending}
@@ -897,7 +899,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
                     type="submit"
                     className="danmaku-chat-send-btn"
                     disabled={chatSending || chatCooldown || !chatInput.trim()}
-                    title="直接发送 B站弹幕"
+                    title={`发送${PLATFORMS[platform].shortName}弹幕`}
                   >
                     <Send size={12} />
                   </button>
@@ -906,15 +908,15 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
                 <button
                   type="button"
                   className="danmaku-chat-helper-btn"
-                  onClick={() => onLoginPlatform?.('bilibili')}
+                  onClick={() => onLoginPlatform?.(platform)}
                 >
                   <KeyRound size={11} />
-                  <span>登录 B站后可直接发弹幕</span>
+                  <span>登录{PLATFORMS[platform].shortName}后可发弹幕</span>
                 </button>
               )
             ) : (
               <div className="danmaku-chat-helper-row">
-                <span>直连发弹幕暂仅支持 B站</span>
+                <span>当前平台支持网页发弹幕</span>
                 {onSwitchToWebMode && (
                   <button
                     type="button"

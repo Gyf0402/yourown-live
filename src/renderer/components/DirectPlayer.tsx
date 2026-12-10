@@ -22,6 +22,8 @@ import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import { HuyaHevcLoader } from '../player/huya-hevc-loader';
 import {
+  PLATFORMS,
+  getDirectDanmakuMaxLength,
   isUniformBlankVideoFrame,
   supportsDirectDanmaku,
   supportsDirectDanmakuSend,
@@ -298,6 +300,7 @@ export function DirectPlayer({
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
   const [composerSending, setComposerSending] = useState(false);
+  const [danmakuLoginRequiredFor, setDanmakuLoginRequiredFor] = useState<PlatformId | null>(null);
   const [composerCooldown, setComposerCooldown] = useState(false);
   const [hudToast, setHudToast] = useState<string | null>(null);
   const [autoplayAudioBlocked, setAutoplayAudioBlocked] = useState(false);
@@ -470,6 +473,7 @@ export function DirectPlayer({
         return { ok: false, error: '当前直播间暂无法发送弹幕' };
       }
       const res = await window.livehub.sendDanmaku(platform, roomId, clean);
+      if (res.needsLogin) setDanmakuLoginRequiredFor(platform);
       if (res.ok) {
         showHud('弹幕已发送');
       } else if (res.error) {
@@ -479,6 +483,11 @@ export function DirectPlayer({
     },
     [platform, roomId, showHud]
   );
+
+  const handleDanmakuLogin = useCallback((target: PlatformId) => {
+    setDanmakuLoginRequiredFor(null);
+    onLoginPlatform?.(target);
+  }, [onLoginPlatform]);
 
   const submitFloatingComposer = useCallback(
     async (e?: React.FormEvent) => {
@@ -1486,6 +1495,8 @@ export function DirectPlayer({
 
   const isIdleHidden = isFullscreen && controlsIdle && !isPaused && !dmPanelOpen && !composerOpen;
   const canDirectSend = supportsDirectDanmakuSend(platform);
+  const canSendWithLogin = isPlatformLoggedIn && danmakuLoginRequiredFor !== platform;
+  const platformName = platform ? PLATFORMS[platform].shortName : '';
 
   return (
     <div
@@ -1700,7 +1711,7 @@ export function DirectPlayer({
       <DanmakuOverlay
         slotIndex={slotIndex}
         platform={platform}
-        isPlatformLoggedIn={isPlatformLoggedIn}
+        isPlatformLoggedIn={canSendWithLogin}
         streamKey={streamKey}
         enabled={danmakuEnabled && !suspended}
         paused={isPaused}
@@ -1715,7 +1726,7 @@ export function DirectPlayer({
         blockKeywords={danmakuBlockKeywords}
         subscribeBatch={danmakuSubscribeBatch}
         onSendDanmaku={tvMode ? undefined : handleSendDanmaku}
-        onLoginPlatform={tvMode ? undefined : onLoginPlatform}
+        onLoginPlatform={tvMode ? undefined : handleDanmakuLogin}
         onSwitchToWebMode={tvMode ? undefined : onSwitchToWebMode}
       />
 
@@ -1728,13 +1739,13 @@ export function DirectPlayer({
           onWheel={(e) => e.stopPropagation()}
         >
           {canDirectSend ? (
-            isPlatformLoggedIn ? (
+            canSendWithLogin ? (
               <form className="direct-dm-composer-form" onSubmit={(e) => void submitFloatingComposer(e)}>
                 <input
                   ref={composerInputRef}
                   className="direct-dm-composer-input"
                   value={composerText}
-                  maxLength={40}
+                  maxLength={getDirectDanmakuMaxLength(platform)}
                   onChange={(e) => setComposerText(e.target.value)}
                   onKeyDown={(e) => {
                     e.stopPropagation();
@@ -1743,7 +1754,7 @@ export function DirectPlayer({
                       containerRef.current?.focus();
                     }
                   }}
-                  placeholder={composerCooldown ? '发送成功，稍候片刻...' : '直连发送 B站弹幕 (Enter)...'}
+                  placeholder={composerCooldown ? '发送成功，稍候片刻...' : `发送${platformName}弹幕（Enter）`}
                   disabled={composerSending}
                 />
                 <button
@@ -1766,18 +1777,18 @@ export function DirectPlayer({
               </form>
             ) : (
               <div className="direct-dm-composer-notice">
-                <span>登录 B站后可在直连模式直接发弹幕</span>
+                <span>登录{platformName}后可在直连模式发弹幕</span>
                 <div className="direct-dm-composer-actions">
                   <button
                     type="button"
                     className="direct-dm-composer-action-btn primary"
                     onClick={() => {
                       setComposerOpen(false);
-                      onLoginPlatform?.('bilibili');
+                      handleDanmakuLogin(platform);
                     }}
                   >
                     <KeyRound size={12} />
-                    <span>扫码登录 B站</span>
+                    <span>登录{platformName}</span>
                   </button>
                   <button
                     type="button"
@@ -1792,7 +1803,7 @@ export function DirectPlayer({
             )
           ) : (
             <div className="direct-dm-composer-notice">
-              <span>直连发弹幕暂仅支持 B站，当前平台可切网页发送</span>
+              <span>当前平台可切换到网页模式发弹幕</span>
               <div className="direct-dm-composer-actions">
                 {onSwitchToWebMode && (
                   <button
@@ -1994,9 +2005,9 @@ export function DirectPlayer({
               }}
               title={
                 canDirectSend
-                  ? isPlatformLoggedIn
-                    ? '直连发送 B站弹幕 (Enter)'
-                    : '登录 B站后可在直连模式发弹幕'
+                  ? canSendWithLogin
+                    ? `发送${platformName}弹幕（Enter）`
+                    : `登录${platformName}后可在直连模式发弹幕`
                   : '发弹幕（当前平台可一键切网页发送）'
               }
             >

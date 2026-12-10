@@ -13,8 +13,13 @@ import type {
   PlatformId,
   SendDanmakuResult,
 } from '../shared/types';
-import { supportsDirectDanmaku } from '../shared/platforms';
+import {
+  getDirectDanmakuMaxLength,
+  supportsDirectDanmaku,
+  supportsDirectDanmakuSend,
+} from '../shared/platforms';
 import { recordDiagnostic } from './diagnostics';
+import { DouyuDanmakuSender } from './douyu-danmaku-sender';
 import { getNativeCore } from './native-core';
 import { resolveDouyuRealRid } from './stream-extractor';
 
@@ -566,6 +571,7 @@ function buildDanmakuRoomKey(platform: PlatformId, roomId: string): string {
 
 export class DanmakuManager {
   private rooms = new Map<string, ActiveRoomDanmaku>();
+  private douyuSender = new DouyuDanmakuSender();
   private leaseToRoomKey = new Map<string, string>();
   private biliRealRidCache = new Map<string, number>();
   private seq = 0;
@@ -945,6 +951,7 @@ export class DanmakuManager {
       this.flushTimer = null;
     }
     this.pendingByLease.clear();
+    this.douyuSender.dispose();
     destroyDouyinSigner();
   }
 
@@ -1659,20 +1666,24 @@ export class DanmakuManager {
     if (!text) {
       return { ok: false, error: '弹幕内容不能为空' };
     }
-    if (platform !== 'bilibili') {
+    if (!supportsDirectDanmakuSend(platform)) {
       return {
         ok: false,
         unsupportedPlatform: true,
-        error: '直连发弹幕暂仅支持 B站，当前平台可一键切网页发送',
+        error: '当前平台可切换到网页模式发弹幕',
       };
     }
-    if (text.length > 40) {
-      return { ok: false, error: '单条弹幕长度不能超过 40 字' };
+    const maxLength = getDirectDanmakuMaxLength(platform);
+    if (text.length > maxLength) {
+      return { ok: false, error: `单条弹幕长度不能超过 ${maxLength} 字` };
     }
 
     const liveSession = this.getSession?.();
     if (!liveSession) {
       return { ok: false, error: '会话未就绪，请重试' };
+    }
+    if (platform === 'douyu') {
+      return this.douyuSender.send(liveSession, roomId, text);
     }
 
     try {
