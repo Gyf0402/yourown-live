@@ -10,6 +10,7 @@ import {
   resolveSuperChatPalette,
   type RendererSuperChatState,
 } from '../../shared/superchat';
+import type { PlaybackDanmakuQueue } from '../../shared/playback-danmaku-queue';
 import type { PlatformId, SuperChatEvent, SuperChatItem, SuperChatSnapshot } from '../../shared/types';
 
 type SuperChatListener = (ev: SuperChatEvent) => void;
@@ -111,6 +112,7 @@ interface PanelState {
 
 type PanelAction =
   | { type: 'reset' }
+  | { type: 'reset-delivery' }
   | { type: 'snapshot'; snapshot: SuperChatSnapshot }
   | { type: 'event'; event: SuperChatEvent; matchers: Array<(text: string) => boolean> }
   | { type: 'set-drawer'; open: boolean }
@@ -134,6 +136,12 @@ function panelReducer(state: PanelState, action: PanelAction): PanelState {
   switch (action.type) {
     case 'reset':
       return createInitialPanelState();
+
+    case 'reset-delivery':
+      return {
+        ...createInitialPanelState(),
+        sc: { ...state.sc, revision: 0, items: [] },
+      };
 
     case 'snapshot': {
       const nextSc = applySuperChatSnapshot(state.sc, action.snapshot);
@@ -248,6 +256,9 @@ interface SuperChatPanelProps {
   slotIndex: number;
   platform?: PlatformId;
   streamKey: string;
+  delayQueue?: PlaybackDanmakuQueue;
+  paused?: boolean;
+  deliveryRoomKey?: string;
   enabled: boolean;
   showSuperChat: boolean;
   isObscured?: boolean;
@@ -263,6 +274,9 @@ export const SuperChatPanel = memo(function SuperChatPanel({
   slotIndex,
   platform,
   streamKey,
+  delayQueue,
+  paused = false,
+  deliveryRoomKey,
   enabled,
   showSuperChat,
   isObscured = false,
@@ -271,7 +285,10 @@ export const SuperChatPanel = memo(function SuperChatPanel({
 }: SuperChatPanelProps) {
   const [state, dispatch] = useReducer(panelReducer, undefined, createInitialPanelState);
   const [toastHovered, setToastHovered] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => delayQueue?.presentationTime() ?? Date.now());
+  const updatePresentationTime = useCallback(() => {
+    setNowMs(delayQueue?.presentationTime() ?? Date.now());
+  }, [delayQueue]);
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const snapshotReqRef = useRef(0);
@@ -308,6 +325,12 @@ export const SuperChatPanel = memo(function SuperChatPanel({
     dispatch({ type: 'reset' });
   }, [streamKey]);
 
+  useEffect(() => {
+    snapshotReqRef.current += 1;
+    dispatch({ type: 'reset-delivery' });
+    updatePresentationTime();
+  }, [updatePresentationTime]);
+
   const fetchSnapshot = useCallback(
     (isCancelled: () => boolean) => {
       if (typeof window.livehub?.getSuperChatSnapshot !== 'function') return;
@@ -315,14 +338,24 @@ export const SuperChatPanel = memo(function SuperChatPanel({
       void window.livehub
         .getSuperChatSnapshot(slotIndex)
         .then((snap) => {
-          if (isCancelled() || reqId !== snapshotReqRef.current || !snap) return;
-          dispatch({ type: 'snapshot', snapshot: snap });
+          if (isCancelled() || reqId !== snapshotReqRef.current || !snap ||
+            (deliveryRoomKey && snap.deliveryRoomKey && snap.deliveryRoomKey !== deliveryRoomKey)) return;
+          const displaySnapshot = () => {
+            if (isCancelled()) return;
+            dispatch({ type: 'snapshot', snapshot: snap });
+            updatePresentationTime();
+          };
+          if (delayQueue) {
+            delayQueue.enqueue(displaySnapshot);
+          } else {
+            displaySnapshot();
+          }
         })
         .catch(() => {
           // Best-effort snapshot sync
         });
     },
-    [slotIndex]
+    [slotIndex, delayQueue, deliveryRoomKey, updatePresentationTime]
   );
 
   // Subscribe to incremental SC events FIRST, then hydrate snapshot
@@ -330,11 +363,28 @@ export const SuperChatPanel = memo(function SuperChatPanel({
     if (!enabled || !isSupportedPlatform) return;
     let cancelled = false;
     const isCancelled = () => cancelled;
+    let lastReceived: SuperChatEvent | undefined;
 
     const unsub = subscribeSlotSuperChat(slotIndex, (ev) => {
-      if (cancelled) return;
-      dispatch({ type: 'event', event: ev, matchers: matchersRef.current });
-      setNowMs(Date.now());
+      if (cancelled || (deliveryRoomKey && ev.deliveryRoomKey && ev.deliveryRoomKey !== deliveryRoomKey)) return;
+      const displayEvent = () => {
+        if (cancelled) return;
+        dispatch({ type: 'event', event: ev, matchers: matchersRef.current });
+        updatePresentationTime();
+      };
+      if (delayQueue) {
+        const revisionGap = lastReceived && (
+          lastReceived.roomKey !== ev.roomKey ||
+          lastReceived.leaseGeneration !== ev.leaseGeneration ||
+          ev.revision > lastReceived.revision + 1
+        );
+        lastReceived = ev;
+        // 快照与增量都按收到的时间进入队列，避免恢复通知经过两次延迟。
+        if (ev.resyncRequired || revisionGap) fetchSnapshot(isCancelled);
+        delayQueue.enqueue(displayEvent);
+      } else {
+        displayEvent();
+      }
     });
 
     fetchSnapshot(isCancelled);
@@ -345,11 +395,11 @@ export const SuperChatPanel = memo(function SuperChatPanel({
       unsub();
       window.clearTimeout(initialRetryTimer);
     };
-  }, [enabled, isSupportedPlatform, slotIndex, streamKey, fetchSnapshot]);
+  }, [enabled, isSupportedPlatform, slotIndex, streamKey, fetchSnapshot, delayQueue, deliveryRoomKey, updatePresentationTime]);
 
   // Commit-phase resync effect when reducer detects a revision/room gap
   useEffect(() => {
-    if (state.resyncSeq === 0 || !enabled || !isSupportedPlatform) return;
+    if (delayQueue || state.resyncSeq === 0 || !enabled || !isSupportedPlatform) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       fetchSnapshot(() => cancelled);
@@ -358,7 +408,7 @@ export const SuperChatPanel = memo(function SuperChatPanel({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [state.resyncSeq, enabled, isSupportedPlatform, fetchSnapshot]);
+  }, [state.resyncSeq, enabled, isSupportedPlatform, fetchSnapshot, delayQueue]);
 
   // Scroll highlighted card into view after drawer commits
   useEffect(() => {
@@ -379,12 +429,12 @@ export const SuperChatPanel = memo(function SuperChatPanel({
 
   // Auto-hide transient SC toast unless hovered
   useEffect(() => {
-    if (!activeToast || toastHovered) return;
+    if (!activeToast || toastHovered || paused) return;
     const timer = window.setTimeout(() => {
       dispatch({ type: 'dismiss-toast' });
     }, TOAST_AUTO_HIDE_MS);
     return () => window.clearTimeout(timer);
-  }, [activeToast, toastHovered]);
+  }, [activeToast, toastHovered, paused]);
 
   const visibleItems = useMemo(() => {
     const afterCursor = getVisibleRendererSuperChats(state.sc);
@@ -401,11 +451,9 @@ export const SuperChatPanel = memo(function SuperChatPanel({
   useEffect(() => {
     if (!canRender) return;
     if (!effectiveDrawerOpen && activeItems.length === 0) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
+    const timer = window.setInterval(updatePresentationTime, 1000);
     return () => window.clearInterval(timer);
-  }, [canRender, effectiveDrawerOpen, activeItems.length]);
+  }, [canRender, effectiveDrawerOpen, activeItems.length, updatePresentationTime]);
 
   // Dismiss drawer on outside pointerdown or Escape ONLY when drawer is actually rendered
   useEffect(() => {

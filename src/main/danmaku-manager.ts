@@ -428,6 +428,7 @@ interface RoomSuperChatStore {
 
 interface PendingSuperChatLeaseBucket {
   lease: DanmakuLeaseDescriptor;
+  deliveryRoomKey: string;
   platform: PlatformId;
   roomKey: string;
   leaseGeneration: number;
@@ -715,7 +716,8 @@ export class DanmakuManager {
           user: cleanUser,
           text: cleanText,
           color,
-           ...(isSelf && lease.kind === 'desktop' ? { isSelf: true } : {}),
+          ...(lease.kind === 'desktop' ? { deliveryRoomKey: entry.roomKey } : {}),
+          ...(isSelf && lease.kind === 'desktop' ? { isSelf: true } : {}),
           ...(superChat ? { superChat } : {}),
           ts,
         });
@@ -900,6 +902,7 @@ export class DanmakuManager {
         ) {
           bucket = {
             lease,
+            deliveryRoomKey: room.roomKey,
             platform: store.platform,
             roomKey: store.canonicalRoomKey,
             leaseGeneration: leaseGen,
@@ -942,6 +945,7 @@ export class DanmakuManager {
           if (this.rendererHidden) continue;
           const ev: SuperChatEvent = {
             slotIndex: b.lease.slotIndex,
+            deliveryRoomKey: b.deliveryRoomKey,
             platform: b.platform,
             roomKey: b.roomKey,
             leaseGeneration: b.leaseGeneration,
@@ -1137,6 +1141,7 @@ export class DanmakuManager {
       : [];
     return {
       slotIndex,
+      deliveryRoomKey: room.roomKey,
       platform: room.platform,
       roomId: room.realRoomId || room.roomId,
       roomKey: canonicalKey,

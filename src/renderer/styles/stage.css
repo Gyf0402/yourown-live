@@ -447,6 +447,58 @@ span.pane-btn.login-hint:not(:has(svg)) {
   pointer-events: none;
 }
 
+.pane-delay-control {
+  position: relative;
+}
+
+.pane-toolbar-right .pane-delay-control > .pane-btn {
+  width: auto;
+  padding-inline: 6px;
+}
+
+.pane-toolbar-right .pane-delay-control > .pane-btn > span {
+  display: inline;
+}
+
+.pane-delay-editor {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 1;
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  width: max-content;
+  padding: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.pane-delay-editor label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.pane-delay-editor input {
+  width: 100%;
+  padding: 4px 6px;
+  color: inherit;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.pane-toolbar-right .pane-delay-editor .pane-btn {
+  width: auto;
+  padding-inline: 8px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border-color: var(--border);
+}
+
 select.pane-btn,
 .pane-select {
   max-width: 120px;
