@@ -161,10 +161,10 @@ export class DouyuDanmakuSender {
     const contents = window.webContents;
     contents.setAudioMuted(true);
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    // 斗鱼会在长号与短号之间跳转，发送前再核对页面里的真实房间号。
+    // 斗鱼活动房也会跳转到站内多级路径，发送前再核对页面里的真实房间号。
     const restrictRoomNavigation = (event: Electron.Event<{ url: string }>) => {
       const target = URL.parse(event.url);
-      if (target?.origin !== DOUYU_ORIGIN || !/^\/[\da-zA-Z_-]{1,64}\/?$/.test(target.pathname)) {
+      if (target?.origin !== DOUYU_ORIGIN || !/^\/[\w-]{1,64}(?:\/[\w.-]{1,64})*\/?$/.test(target.pathname)) {
         event.preventDefault();
       }
     };
@@ -220,8 +220,14 @@ export class DouyuDanmakuSender {
             }
             if (fields.get('type') === 'chatres' && requestId === sendSocket) {
               const code = fields.get('res') ?? '';
-              if (code === '0') finish({ ok: true });
-              if (Object.hasOwn(CHAT_ERRORS, code)) finish({ ok: false, error: CHAT_ERRORS[code] });
+              if (code === '0') {
+                finish({ ok: true });
+              } else if (Object.hasOwn(CHAT_ERRORS, code)) {
+                finish({ ok: false, error: CHAT_ERRORS[code] });
+              } else if (code) {
+                recordDiagnostic('warn', 'danmaku', `[douyu#${rid}] 未知发送回执码 (${code})`);
+                finish({ ok: false, error: `斗鱼拒绝了本次发送 (${code})` });
+              }
             }
           }
         });

@@ -181,6 +181,7 @@ export interface CoreBenchmarkComparison {
 export interface PlatformAuthInfo {
   loggedIn: boolean;
   accountHint?: string;
+  danmakuAuth?: { ready: boolean; revision: number };
 }
 
 export type AuthStatusMap = Record<PlatformId, PlatformAuthInfo>;

@@ -33,6 +33,7 @@ import type {
   DanmakuArea,
   DanmakuMode,
   DanmakuStatusEvent,
+  PlatformAuthInfo,
   PlatformId,
   SendDanmakuResult,
   VideoFitMode,
@@ -149,6 +150,7 @@ interface DirectPlayerProps {
   avatarUrl?: string;
   coverUrl?: string;
   isPlatformLoggedIn?: boolean;
+  danmakuAuth?: PlatformAuthInfo['danmakuAuth'];
   streamKey?: string;
   flvUrl?: string;
   flvFallbackUrl?: string;
@@ -216,6 +218,7 @@ export function DirectPlayer({
   avatarUrl,
   coverUrl,
   isPlatformLoggedIn = false,
+  danmakuAuth,
   streamKey = '',
   flvUrl,
   flvFallbackUrl,
@@ -300,7 +303,10 @@ export function DirectPlayer({
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
   const [danmakuSendState, setDanmakuSendState] = useState<DanmakuSendState>('idle');
-  const [danmakuLoginRequiredFor, setDanmakuLoginRequiredFor] = useState<PlatformId | null>(null);
+  const [danmakuLoginRequiredAt, setDanmakuLoginRequiredAt] = useState<number | null>(null);
+  const danmakuAuthRevision = danmakuAuth?.revision ?? 0;
+  const canSendWithLogin = (danmakuAuth?.ready ?? isPlatformLoggedIn)
+    && (danmakuLoginRequiredAt === null || danmakuAuthRevision > danmakuLoginRequiredAt);
   const danmakuSendRoomRef = useRef<{ state: DanmakuSendState; cooldownTimer?: number }>({ state: 'idle' });
   const [hudToast, setHudToast] = useState<string | null>(null);
   const [autoplayAudioBlocked, setAutoplayAudioBlocked] = useState(false);
@@ -462,6 +468,7 @@ export function DirectPlayer({
   useLayoutEffect(() => {
     const room = danmakuSendRoomRef.current;
     setDanmakuSendState('idle');
+    setDanmakuLoginRequiredAt(null);
     return () => {
       window.clearTimeout(room.cooldownTimer);
       danmakuSendRoomRef.current = { state: 'idle' };
@@ -477,7 +484,7 @@ export function DirectPlayer({
       if (!platform || !roomId || !supportsDirectDanmakuSend(platform) || typeof window.livehub?.sendDanmaku !== 'function') {
         return { ok: false, error: '当前直播间暂无法发送弹幕' };
       }
-      if (!isPlatformLoggedIn || danmakuLoginRequiredFor === platform) {
+      if (!canSendWithLogin) {
         return { ok: false, needsLogin: true, error: '请登录后再发送弹幕' };
       }
       const room = danmakuSendRoomRef.current;
@@ -492,7 +499,7 @@ export function DirectPlayer({
       }));
       // 换房后，上一间直播间的回执不更新当前分屏。
       if (danmakuSendRoomRef.current !== room) return { ok: false };
-      if (res.needsLogin) setDanmakuLoginRequiredFor(platform);
+      if (res.needsLogin) setDanmakuLoginRequiredAt(danmakuAuthRevision);
       room.state = res.ok ? 'cooldown' : 'idle';
       setDanmakuSendState(room.state);
       if (res.ok) {
@@ -506,13 +513,8 @@ export function DirectPlayer({
       }
       return res;
     },
-    [platform, roomId, isPlatformLoggedIn, danmakuLoginRequiredFor, showHud]
+    [platform, roomId, canSendWithLogin, danmakuAuthRevision, showHud]
   );
-
-  const handleDanmakuLogin = useCallback((target: PlatformId) => {
-    setDanmakuLoginRequiredFor(null);
-    onLoginPlatform?.(target);
-  }, [onLoginPlatform]);
 
   const submitFloatingComposer = useCallback(
     async (e?: React.FormEvent) => {
@@ -1503,7 +1505,6 @@ export function DirectPlayer({
 
   const isIdleHidden = isFullscreen && controlsIdle && !isPaused && !dmPanelOpen && !composerOpen;
   const canDirectSend = supportsDirectDanmakuSend(platform);
-  const canSendWithLogin = isPlatformLoggedIn && danmakuLoginRequiredFor !== platform;
   const platformName = platform ? PLATFORMS[platform].shortName : '';
 
   return (
@@ -1736,7 +1737,7 @@ export function DirectPlayer({
         subscribeBatch={danmakuSubscribeBatch}
         sendState={danmakuSendState}
         onSendDanmaku={tvMode ? undefined : handleSendDanmaku}
-        onLoginPlatform={tvMode ? undefined : handleDanmakuLogin}
+        onLoginPlatform={tvMode ? undefined : onLoginPlatform}
         onSwitchToWebMode={tvMode ? undefined : onSwitchToWebMode}
       />
 
@@ -1794,7 +1795,7 @@ export function DirectPlayer({
                     className="direct-dm-composer-action-btn primary"
                     onClick={() => {
                       setComposerOpen(false);
-                      handleDanmakuLogin(platform);
+                      onLoginPlatform?.(platform);
                     }}
                   >
                     <KeyRound size={12} />
