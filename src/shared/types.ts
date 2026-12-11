@@ -104,6 +104,7 @@ export interface AppSettings {
   danmakuMode?: DanmakuMode;
   danmakuBlockKeywords?: string[];
   danmakuShowSuperChat?: boolean;
+  roomPlaybackDelaySeconds?: Record<string, number>;
   theme?: ThemeMode;
   channelSortMode?: ChannelSortMode;
   customGroups?: string[];
@@ -222,6 +223,7 @@ export interface DirectStreamResult {
   ok: boolean;
   platform: PlatformId;
   roomId: string;
+  canonicalRoomId?: string;
   hostId?: string;
   status: 'live' | 'offline' | 'error';
   title?: string;
@@ -265,6 +267,7 @@ export interface SuperChatItem {
 
 export interface SuperChatSnapshot {
   slotIndex: number;
+  deliveryRoomKey?: string;
   platform: PlatformId;
   roomId: string;
   roomKey: string;
@@ -275,6 +278,7 @@ export interface SuperChatSnapshot {
 
 export interface SuperChatEvent {
   slotIndex: number;
+  deliveryRoomKey?: string;
   platform: PlatformId;
   roomKey: string;
   leaseGeneration: number;
@@ -287,6 +291,7 @@ export interface SuperChatEvent {
 export interface DanmakuMessage {
   id: string;
   slotIndex: number;
+  deliveryRoomKey?: string;
   platform: PlatformId;
   user: string;
   text: string;

@@ -25,6 +25,7 @@ import type {
   SendDanmakuResult,
 } from '../../shared/types';
 import { subscribeSlotSuperChat } from './SuperChatPanel';
+import type { PlaybackDanmakuQueue } from '../../shared/playback-danmaku-queue';
 
 interface CachedSprite {
   key: string;
@@ -94,6 +95,8 @@ interface DanmakuOverlayProps {
   blockKeywords?: string[];
   showSuperChat?: boolean;
   subscribeBatch?: DanmakuBatchSubscriber;
+  delayQueue?: PlaybackDanmakuQueue;
+  deliveryRoomKey?: string;
   sendState: DanmakuSendState;
   onSendDanmaku?: (text: string) => Promise<SendDanmakuResult>;
   onLoginPlatform?: (platform: PlatformId) => void;
@@ -241,6 +244,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   blockKeywords = [],
   showSuperChat = true,
   subscribeBatch,
+  delayQueue,
+  deliveryRoomKey,
   sendState,
   onSendDanmaku,
   onLoginPlatform,
@@ -251,6 +256,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const drawnHitsRef = useRef<DanmakuHit[]>([]);
   const spriteCacheRef = useRef<Map<string, CachedSprite>>(new Map());
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const revokedSuperChatIdsRef = useRef<Set<string>>(new Set());
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<number>(0);
   const needsRedrawRef = useRef<boolean>(false);
@@ -414,6 +420,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   useEffect(() => {
     clearAllBulletsAndSprites();
     seenIdsRef.current.clear();
+    revokedSuperChatIdsRef.current.clear();
     setChatMessages([]);
     setChatInput('');
     const canvas = canvasRef.current;
@@ -421,7 +428,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       const ctx = canvas.getContext('2d');
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
-  }, [streamKey]);
+  }, [streamKey, delayQueue]);
 
   useEffect(() => {
     return () => clearAllBulletsAndSprites();
@@ -741,7 +748,9 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     if (!enabled) return;
 
     const subscribeFn = subscribeBatch ?? subscribeSlotDanmaku;
-    const unsub = subscribeFn(slotIndex, (slotBatch) => {
+    let active = true;
+    const displayBatch = (slotBatch: DanmakuMessage[]) => {
+      if (!active) return;
       const cfg = styleRef.current;
       if (!cfg.enabled || cfg.paused) return;
 
@@ -751,7 +760,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         const msg = slotBatch[i];
         if (!msg.text || seenIdsRef.current.has(msg.id)) continue;
         seenIdsRef.current.add(msg.id);
-        if (msg.superChat && !cfg.showSuperChat) continue;
+        if (msg.superChat && (!cfg.showSuperChat || revokedSuperChatIdsRef.current.has(msg.superChat.id))) continue;
         if (activeMatchers.length > 0 && activeMatchers.some((fn) => fn(msg.text))) {
           continue;
         }
@@ -862,19 +871,37 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         bulletLayoutSizeRef.current = { w, h };
         ensureLoop.current();
       }
+    };
+    const unsub = subscribeFn(slotIndex, (batch) => {
+      const currentBatch = deliveryRoomKey
+        ? batch.filter((msg) => !msg.deliveryRoomKey || msg.deliveryRoomKey === deliveryRoomKey)
+        : batch;
+      if (currentBatch.length === 0) return;
+      if (delayQueue) {
+        delayQueue.enqueue(() => displayBatch(currentBatch), true);
+      } else {
+        displayBatch(currentBatch);
+      }
     });
 
     return () => {
+      active = false;
       unsub();
     };
-  }, [enabled, slotIndex, subscribeBatch]);
+  }, [enabled, slotIndex, subscribeBatch, streamKey, delayQueue, deliveryRoomKey]);
 
   // Remove revoked SCs from both chatMessages and active scrolling Canvas bullets
   useEffect(() => {
     if (!enabled || subscribeBatch) return;
-    return subscribeSlotSuperChat(slotIndex, (ev) => {
-      if (!ev.deletedIds || ev.deletedIds.length === 0) return;
-      const delSet = new Set(ev.deletedIds);
+    let active = true;
+    const removeSuperChats = (ids: string[]) => {
+      if (!active) return;
+      const delSet = new Set(ids);
+      if (delayQueue) {
+        const revoked = revokedSuperChatIdsRef.current;
+        for (const id of delSet) revoked.add(id);
+        if (revoked.size > 500) revokedSuperChatIdsRef.current = new Set(Array.from(revoked).slice(-250));
+      }
       setChatMessages((prev) => {
         const next = prev.filter((m) => !m.superChat || !delSet.has(m.superChat.id));
         return next.length === prev.length ? prev : next;
@@ -900,8 +927,21 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           ensureLoop.current();
         }
       }
+    };
+    const unsubscribe = subscribeSlotSuperChat(slotIndex, (ev) => {
+      const ids = ev.deletedIds;
+      if (!ids?.length || (deliveryRoomKey && ev.deliveryRoomKey && ev.deliveryRoomKey !== deliveryRoomKey)) return;
+      if (delayQueue) {
+        delayQueue.enqueue(() => removeSuperChats(ids));
+      } else {
+        removeSuperChats(ids);
+      }
     });
-  }, [enabled, slotIndex, subscribeBatch]);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [enabled, slotIndex, subscribeBatch, streamKey, delayQueue, deliveryRoomKey]);
 
   // Auto-scroll mini chat stream unless hovered
   useEffect(() => {

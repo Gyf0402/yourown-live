@@ -32,8 +32,37 @@
   transform: none;
 }
 
-.direct-video.fit-cover {
+.direct-video.fit-cover,
+.direct-delay-freeze.fit-cover {
   object-fit: cover;
+}
+
+.direct-delay-freeze,
+.direct-delay-status {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.direct-delay-freeze {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.direct-delay-status {
+  z-index: 13;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+}
+
+.direct-delay-status .pane-loading-pill {
+  height: auto;
+  min-height: 36px;
+  padding-block: 6px;
+  text-align: center;
 }
 
 /* ---------------------------------------------------------------------------

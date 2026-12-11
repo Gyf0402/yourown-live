@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpLeft,
+  Clock3,
   ExternalLink,
   Globe,
   GripVertical,
@@ -57,7 +58,12 @@ import type {
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
 import { getClientFlvCodecCapabilities, supportsMseHevc } from '../codec-probe';
-import { resolveTrackedLiveTarget } from '../../shared/watch-stats';
+import { getStreamerWatchKey, resolveTrackedLiveTarget } from '../../shared/watch-stats';
+import {
+  getRoomPlaybackDelaySeconds,
+  MAX_ROOM_PLAYBACK_DELAY_SECONDS,
+  type RoomPlaybackDelayUpdate,
+} from '../../shared/room-playback-delay';
 import { watchStatsTracker } from '../watch-stats-tracker';
 import { DirectPlayer } from './DirectPlayer';
 
@@ -337,6 +343,8 @@ interface LivePaneProps {
   onChangeDanmakuMode: (mode: DanmakuMode) => void;
   onChangeDanmakuBlockKeywords: (keywords: string[]) => void;
   onChangeDanmakuShowSuperChat: (show: boolean) => void;
+  roomPlaybackDelays?: Record<string, number>;
+  onChangeRoomPlaybackDelay: (update: RoomPlaybackDelayUpdate) => void;
   onUpdatePanePrefs: (
     slotIndex: number,
     patch: Partial<
@@ -432,6 +440,8 @@ export const LivePane = memo(function LivePane({
   onChangeDanmakuBlockKeywords,
   onChangeDanmakuShowSuperChat,
   onUpdatePanePrefs,
+  roomPlaybackDelays,
+  onChangeRoomPlaybackDelay,
   onToggleMaximize,
   onToggleFullscreen,
   onWebviewHtmlFullscreenChange,
@@ -569,6 +579,47 @@ export const LivePane = memo(function LivePane({
       typeof window !== 'undefined' &&
       typeof window.livehub?.resolveStream === 'function'
   );
+  const requestedDelayKey = useDirectStream && parsedTarget
+    ? getStreamerWatchKey(parsedTarget.platform, parsedTarget.roomId)
+    : null;
+  const directRoomMatches = directStream?.platform === parsedTarget?.platform &&
+    directStream?.roomId === parsedTarget?.roomId;
+  const roomDelayKey = requestedDelayKey && parsedTarget && directRoomMatches && directStream?.canonicalRoomId
+    ? getStreamerWatchKey(parsedTarget.platform, directStream.canonicalRoomId)
+    : requestedDelayKey;
+  const delayAliasKey = requestedDelayKey && requestedDelayKey !== roomDelayKey ? requestedDelayKey : undefined;
+  const aliasDelay = delayAliasKey ? roomPlaybackDelays?.[delayAliasKey] : undefined;
+  const playbackDelaySeconds = getRoomPlaybackDelaySeconds(
+    roomDelayKey ? roomPlaybackDelays?.[roomDelayKey] ?? aliasDelay : undefined
+  );
+  useEffect(() => {
+    if (roomDelayKey && delayAliasKey && aliasDelay !== undefined) {
+      onChangeRoomPlaybackDelay({ roomKey: roomDelayKey, aliasKey: delayAliasKey });
+    }
+  }, [roomDelayKey, delayAliasKey, aliasDelay, onChangeRoomPlaybackDelay]);
+
+  const [delayEditorRoom, setDelayEditorRoom] = useState<string | null>(null);
+  const delayButtonRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    setDelayEditorRoom(null);
+  }, [requestedDelayKey]);
+
+  useEffect(() => {
+    if (!isActive || !requestedDelayKey) return;
+    const openDelayEditor = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing ||
+        e.key.toLowerCase() !== 'd' || !delayButtonRef.current?.getClientRects().length) return;
+      const target = e.target;
+      if ((target instanceof HTMLElement &&
+        target.closest('input, textarea, select, [contenteditable="true"]')) ||
+        document.querySelector('.modal-backdrop, [role="dialog"]')) return;
+      e.preventDefault();
+      setDelayEditorRoom(requestedDelayKey);
+    };
+    window.addEventListener('keydown', openDelayEditor);
+    return () => window.removeEventListener('keydown', openDelayEditor);
+  }, [isActive, requestedDelayKey]);
+
   const paneUrlRef = useRef(pane.url);
   paneUrlRef.current = pane.url;
   const directStreamRef = useRef(directStream);
@@ -2586,6 +2637,72 @@ export const LivePane = memo(function LivePane({
                   </button>
                 )}
 
+                {roomDelayKey && requestedDelayKey && (
+                  <div
+                    className="pane-delay-control"
+                    onBlur={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget)) setDelayEditorRoom(null);
+                    }}
+                  >
+                    <button
+                      ref={delayButtonRef}
+                      type="button"
+                      className="pane-btn"
+                      aria-expanded={delayEditorRoom === requestedDelayKey}
+                      aria-keyshortcuts="D"
+                      aria-label={`延迟 ${playbackDelaySeconds} 秒`}
+                      title={`播放延迟 ${playbackDelaySeconds} 秒（D）`}
+                      onClick={() => setDelayEditorRoom((current) => current === requestedDelayKey ? null : requestedDelayKey)}
+                    >
+                      <Clock3 size={12} />
+                      <span>延迟 {playbackDelaySeconds} 秒</span>
+                    </button>
+                    {delayEditorRoom === requestedDelayKey && (
+                      <form
+                        className="pane-delay-editor"
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            delayButtonRef.current?.focus();
+                            setDelayEditorRoom(null);
+                          }
+                        }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const value = new FormData(e.currentTarget).get('seconds');
+                          if (typeof value === 'string' && value !== '') {
+                            onChangeRoomPlaybackDelay({
+                              roomKey: roomDelayKey,
+                              seconds: Number(value),
+                              aliasKey: delayAliasKey,
+                            });
+                          }
+                          delayButtonRef.current?.focus();
+                          setDelayEditorRoom(null);
+                        }}
+                      >
+                        <label>
+                          额外延迟（秒）
+                          <input
+                            name="seconds"
+                            type="number"
+                            inputMode="numeric"
+                            min={0}
+                            max={MAX_ROOM_PLAYBACK_DELAY_SECONDS}
+                            step={1}
+                            required
+                            autoFocus
+                            defaultValue={playbackDelaySeconds}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                        </label>
+                        <button type="submit" className="pane-btn">确定</button>
+                      </form>
+                    )}
+                  </div>
+                )}
+
                 {streamOptions.qualities.length > 0 ? (
                   <select
                     className="pane-btn pane-select"
@@ -2803,6 +2920,7 @@ export const LivePane = memo(function LivePane({
                 ? authStatus[parsedTarget.platform].danmakuAuth
                 : undefined}
               streamKey={parsedTarget ? `${parsedTarget.platform}:${parsedTarget.roomId}` : pane.url || ''}
+              playbackDelaySeconds={playbackDelaySeconds}
               flvUrl={directStream.flvUrl}
               flvFallbackUrl={directStream.flvFallbackUrl}
               hlsUrl={directStream.hlsUrl}
@@ -3086,7 +3204,7 @@ export const LivePane = memo(function LivePane({
               </div>
             </div>
           )}
-          {isLoading && !isCastSuspended && (
+          {isLoading && !isCastSuspended && !(playbackDelaySeconds > 0 && directStream?.ok && !directPlayError) && (
             <div className="pane-loading-overlay">
               <div
                 className="stream-loader-card"

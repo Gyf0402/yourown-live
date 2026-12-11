@@ -17,6 +17,7 @@ import type {
   SplitRatios,
 } from '../../shared/types';
 import { LivePane } from './LivePane';
+import type { RoomPlaybackDelayUpdate } from '../../shared/room-playback-delay';
 
 interface SplitGridProps {
   settings: AppSettings;
@@ -61,6 +62,7 @@ interface SplitGridProps {
   onToggleSolo: (slotIndex: number) => void;
   onToggleMode: (slotIndex: number, mode: PaneViewMode) => void;
   onUpdateTitle: (slotIndex: number, title: string) => void;
+  onChangeRoomPlaybackDelay: (update: RoomPlaybackDelayUpdate) => void;
   onUpdatePanePrefs: (
     slotIndex: number,
     patch: Partial<
@@ -139,6 +141,7 @@ export function SplitGrid({
   onToggleMode,
   onUpdateTitle,
   onUpdatePanePrefs,
+  onChangeRoomPlaybackDelay,
   onClearPane,
   onSwapPanes,
   onLoginPlatform,
@@ -392,6 +395,8 @@ export function SplitGrid({
               onChangeDanmakuBlockKeywords={onChangeDanmakuBlockKeywords}
               onChangeDanmakuShowSuperChat={onChangeDanmakuShowSuperChat}
               onUpdatePanePrefs={onUpdatePanePrefs}
+              roomPlaybackDelays={settings.roomPlaybackDelaySeconds}
+              onChangeRoomPlaybackDelay={onChangeRoomPlaybackDelay}
               onToggleMaximize={onToggleMaximize}
               onToggleFullscreen={onToggleFullscreen}
               onWebviewHtmlFullscreenChange={onWebviewHtmlFullscreenChange}

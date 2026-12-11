@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldCheck, Tv } from 'lucide-react';
 import { applyCastRemoteCommandToSettings } from '../shared/cast-command';
+import { updateRoomPlaybackDelay, type RoomPlaybackDelayUpdate } from '../shared/room-playback-delay';
 import {
   DEFAULT_BOSS_KEY_SHORTCUT,
   DEFAULT_GROUPS,
@@ -182,6 +183,7 @@ export function App() {
   settingsRef.current = settings;
   const stateRevisionRef = useRef<number>(1);
   const skipNextAutoSaveRef = useRef(false);
+  const savedRoomDelaysRef = useRef<AppSettings['roomPlaybackDelaySeconds']>(undefined);
   const hydratedRef = useRef(false);
   hydratedRef.current = hydrated;
   const activeSlotRef = useRef(activeSlotIndex);
@@ -302,6 +304,7 @@ export function App() {
         stateRevisionRef.current = state.revision;
       }
       setChannels(state.channels);
+      savedRoomDelaysRef.current = state.settings.roomPlaybackDelaySeconds;
       setSettings(state.settings);
       if (state.settings.layout === 'stage') {
         setActiveSlotIndex(resolveStageMainSlotIndex(state.settings));
@@ -368,8 +371,12 @@ export function App() {
             }
             skipNextAutoSaveRef.current = true;
             setSettings((prev) =>
-              authoritativeState?.settings ??
-              applyCastRemoteCommandToSettings(prev, channelsRef.current, cmd)
+              authoritativeState
+                ? {
+                    ...authoritativeState.settings,
+                    roomPlaybackDelaySeconds: prev.roomPlaybackDelaySeconds,
+                  }
+                : applyCastRemoteCommandToSettings(prev, channelsRef.current, cmd)
             );
           })
         : () => {};
@@ -465,13 +472,15 @@ export function App() {
     if (!hydrated) return;
     if (skipNextAutoSaveRef.current) {
       skipNextAutoSaveRef.current = false;
-      return;
+      // 遥控回执可能先于本地延迟设置的防抖保存到达。
+      if (settings.roomPlaybackDelaySeconds === savedRoomDelaysRef.current) return;
     }
     const snapshotRev = stateRevisionRef.current;
     const payload: PersistedState = { channels, settings, revision: snapshotRev };
     const delayMs = castStatus?.listening ? 90 : 420;
     const timer = window.setTimeout(() => {
       void window.livehub.saveState(payload).then((rev) => {
+        savedRoomDelaysRef.current = payload.settings.roomPlaybackDelaySeconds;
         if (typeof rev === 'number' && rev > stateRevisionRef.current) {
           stateRevisionRef.current = rev;
         }
@@ -1538,6 +1547,15 @@ export function App() {
     }
   }, []);
 
+  const handleChangeRoomPlaybackDelay = useCallback((update: RoomPlaybackDelayUpdate) => {
+    setSettings((prev) => {
+      const delays = updateRoomPlaybackDelay(prev.roomPlaybackDelaySeconds, update);
+      return delays === prev.roomPlaybackDelaySeconds
+        ? prev
+        : { ...prev, roomPlaybackDelaySeconds: delays };
+    });
+  }, []);
+
   const handleChangeSplitRatios = useCallback((splitRatios: SplitRatios) => {
     setSettings((prev) => ({ ...prev, splitRatios }));
   }, []);
@@ -1969,6 +1987,7 @@ export function App() {
           onToggleMode={handleToggleMode}
           onUpdateTitle={handleUpdateTitle}
           onUpdatePanePrefs={handleUpdatePanePrefs}
+          onChangeRoomPlaybackDelay={handleChangeRoomPlaybackDelay}
           onClearPane={handleClearPane}
           onSwapPanes={handleSwapPanes}
           onLoginPlatform={handleLoginPlatform}
