@@ -182,6 +182,7 @@ export interface CoreBenchmarkComparison {
 export interface PlatformAuthInfo {
   loggedIn: boolean;
   accountHint?: string;
+  danmakuAuth?: { ready: boolean; revision: number };
 }
 
 export type AuthStatusMap = Record<PlatformId, PlatformAuthInfo>;
@@ -288,6 +289,7 @@ export interface DanmakuMessage {
   user: string;
   text: string;
   color?: string;
+  isSelf?: boolean;
   superChat?: SuperChatBadgeMeta;
   ts: number;
 }

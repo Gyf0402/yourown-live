@@ -184,6 +184,12 @@ export function App() {
   const applyAuthStatusUpdate = useCallback(
     (nextStatus: AuthStatusMap, changedPlatform?: PlatformId) => {
       const prev = prevAuthRef.current;
+      for (const platform of ['douyu', 'bilibili'] as const) {
+        const current = prev[platform].danmakuAuth;
+        if (current && current.revision > (nextStatus[platform].danmakuAuth?.revision ?? -1)) {
+          nextStatus = { ...nextStatus, [platform]: prev[platform] };
+        }
+      }
       const platformsToReload: PlatformId[] = [];
       if (authHydratedRef.current) {
         PLATFORM_LIST.forEach(({ id: pid }) => {
@@ -265,9 +271,8 @@ export function App() {
       setChannels(state.channels);
       setSettings(state.settings);
       setWebviewPreloadPath(preloadPath);
-      prevAuthRef.current = initialAuth;
+      applyAuthStatusUpdate(initialAuth);
       authHydratedRef.current = true;
-      setAuthStatus(initialAuth);
       setHydrated(true);
       if (state.settings.alwaysOnTop) {
         void window.livehub.setAlwaysOnTop(true);

@@ -131,6 +131,11 @@ const freeWebContentsIds = new Set<number>();
 const mobileWebContentsIds = new Set<number>();
 let authSyncTimer: NodeJS.Timeout | null = null;
 let lastEmittedAuthJson = '';
+const danmakuAuthRevisions = { douyu: 0, bilibili: 0 };
+const DANMAKU_AUTH_COOKIE_NAMES = {
+  douyu: new Set(['acf_auth', 'dy_auth']),
+  bilibili: new Set(['SESSDATA', 'bili_jct']),
+};
 const danmakuManager = new DanmakuManager(
   (batch) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -322,7 +327,11 @@ function cookieDomainMatches(cookieDomain: string | undefined, domainKeyword: st
 
 async function computeAuthStatus(): Promise<AuthStatusMap> {
   const liveSession = session.fromPartition(LIVEHUB_PARTITION);
-  const cookies = await liveSession.cookies.get({});
+  const danmakuRevisions = { ...danmakuAuthRevisions };
+  const [cookies, douyuSendCookies] = await Promise.all([
+    liveSession.cookies.get({}),
+    liveSession.cookies.get({ url: 'https://www.douyu.com' }),
+  ]);
 
   const findCookie = (domainKeyword: string, names: string[]) =>
     cookies.find(
@@ -335,9 +344,14 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
   const huyaCookie = findCookie('huya.com', ['yyuid', 'udb_uid', 'username']);
   const huyaName = findCookie('huya.com', ['username'])?.value;
   const douyuCookie = findCookie('douyu.com', ['acf_auth', 'dy_auth', 'acf_uid', 'acf_username']);
+  const douyuAuthCookie = findCookie('douyu.com', ['acf_auth', 'dy_auth']);
+  const douyuUid = findCookie('douyu.com', ['acf_uid'])?.value;
   const douyuName = findCookie('douyu.com', ['acf_username', 'acf_uid'])?.value;
   const biliCookie = findCookie('bilibili.com', ['SESSDATA']);
+  const biliCsrf = findCookie('bilibili.com', ['bili_jct']);
   const biliUid = findCookie('bilibili.com', ['DedeUserID'])?.value;
+  danmakuManager.setLocalAuthorUid('douyu', douyuAuthCookie ? douyuUid : undefined);
+  danmakuManager.setLocalAuthorUid('bilibili', biliCookie ? biliUid : undefined);
   const douyinCookie = findCookie('douyin.com', [
     'sessionid',
     'sessionid_ss',
@@ -369,10 +383,18 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
     douyu: {
       loggedIn: Boolean(douyuCookie),
       accountHint: douyuCookie ? decodeSafe(douyuName) || '已验证' : undefined,
+      danmakuAuth: {
+        ready: douyuSendCookies.some(({ name, value }) => DANMAKU_AUTH_COOKIE_NAMES.douyu.has(name) && Boolean(value)),
+        revision: danmakuRevisions.douyu,
+      },
     },
     bilibili: {
       loggedIn: Boolean(biliCookie),
       accountHint: biliCookie ? (biliUid ? `UID ${biliUid}` : '已验证') : undefined,
+      danmakuAuth: {
+        ready: Boolean(biliCookie && biliCsrf),
+        revision: danmakuRevisions.bilibili,
+      },
     },
     douyin: {
       loggedIn: Boolean(douyinCookie),
@@ -466,7 +488,7 @@ const BLOAT_BLOCK_RE =
 const AUTH_COOKIE_NAMES_BY_PLATFORM: Record<PlatformId, Set<string>> = {
   huya: new Set(['yyuid', 'udb_uid', 'username']),
   douyu: new Set(['acf_auth', 'dy_auth', 'acf_uid', 'acf_username']),
-  bilibili: new Set(['SESSDATA', 'DedeUserID']),
+  bilibili: new Set(['SESSDATA', 'DedeUserID', 'bili_jct']),
   douyin: new Set(['sessionid', 'sessionid_ss', 'sid_tt', 'uid_tt']),
   xiaohongshu: new Set(['web_session']),
 };
@@ -602,6 +624,12 @@ function configureLiveSession(): void {
     else if (cookieDomainMatches(domain, 'douyin.com')) changedPlatform = 'douyin';
     else if (cookieDomainMatches(domain, 'xiaohongshu.com')) changedPlatform = 'xiaohongshu';
     if (changedPlatform && AUTH_COOKIE_NAMES_BY_PLATFORM[changedPlatform].has(cookie.name)) {
+      if (changedPlatform === 'douyu' || changedPlatform === 'bilibili') {
+        if (DANMAKU_AUTH_COOKIE_NAMES[changedPlatform].has(cookie.name)) {
+          danmakuAuthRevisions[changedPlatform] += 1;
+        }
+        danmakuManager.setLocalAuthorUid(changedPlatform);
+      }
       notifyAuthStatusChanged(changedPlatform);
     }
   });
@@ -2452,7 +2480,17 @@ async function resolveShortLiveInput(
 
   ipcMain.handle(
     'livehub:send-danmaku',
-    async (_event, platform: PlatformId, roomId: string, text: string) => {
+    async (event, platform: PlatformId, roomId: string, text: string) => {
+      if (
+        isQuitting ||
+        !mainWindow ||
+        event.sender !== mainWindow.webContents ||
+        event.senderFrame !== event.sender.mainFrame ||
+        typeof roomId !== 'string' ||
+        typeof text !== 'string'
+      ) {
+        return { ok: false, error: '无法发送这条弹幕' };
+      }
       return danmakuManager.sendDanmaku(platform, roomId, text);
     }
   );
