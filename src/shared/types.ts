@@ -616,7 +616,7 @@ export interface LiveHubAPI {
   flushWatchStats: () => Promise<boolean>;
   ackBeforeClose: () => Promise<void>;
   setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
-  setWindowFullScreen: (flag: boolean) => Promise<boolean>;
+  setPlayerWindowFullScreen: (flag: boolean) => Promise<void>;
   toggleBossHide: () => Promise<boolean>;
   setBossKeyShortcut: (shortcut: string) => Promise<{ ok: boolean; error?: string }>;
   openPlatformLogin: (platform: PlatformId) => Promise<void>;

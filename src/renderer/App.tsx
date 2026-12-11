@@ -1260,7 +1260,7 @@ export function App() {
     setMaximizedSlotIndex((cur) => (cur === slotIndex ? null : cur));
     setFullscreenSlotIndex((cur) => {
       if (cur === slotIndex) {
-        void window.livehub?.setWindowFullScreen?.(false);
+        void window.livehub?.setPlayerWindowFullScreen?.(false);
         return null;
       }
       return cur;
@@ -1325,7 +1325,7 @@ export function App() {
     setMaximizedSlotIndex((cur) => (cur !== null && cur >= nextCount ? null : cur));
     setFullscreenSlotIndex((cur) => {
       if (cur !== null && cur >= nextCount) {
-        void window.livehub?.setWindowFullScreen?.(false);
+        void window.livehub?.setPlayerWindowFullScreen?.(false);
         return null;
       }
       return cur;
@@ -1357,9 +1357,7 @@ export function App() {
       if (next === null && document.fullscreenElement) {
         void document.exitFullscreen().catch(() => {});
       }
-      if (typeof window.livehub?.setWindowFullScreen === 'function') {
-        void window.livehub.setWindowFullScreen(next !== null);
-      }
+      void window.livehub?.setPlayerWindowFullScreen?.(next !== null);
       return next;
     });
     setActiveSlotIndex(slotIndex);
@@ -1596,9 +1594,7 @@ export function App() {
           if (document.fullscreenElement) {
             void document.exitFullscreen().catch(() => {});
           }
-          if (typeof window.livehub?.setWindowFullScreen === 'function') {
-            void window.livehub.setWindowFullScreen(false);
-          }
+          void window.livehub?.setPlayerWindowFullScreen?.(false);
           return;
         }
         if (maximizedSlotIndex !== null && !document.fullscreenElement) {

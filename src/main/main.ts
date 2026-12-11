@@ -103,6 +103,7 @@ const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0';
 
 let mainWindow: BrowserWindow | null = null;
+let playerWindowFullscreen: 'active' | 'leaving' | 'reentering' | null = null;
 let tray: Tray | null = null;
 let isBossHidden = false;
 let isQuitting = false;
@@ -1254,6 +1255,7 @@ function configureApplicationMenu(): void {
 function createMainWindow(initialState: PersistedState): void {
   const bounds = validateSavedBounds(initialState.settings.windowBounds);
   const startDark = initialState.settings.theme === 'dark';
+  playerWindowFullscreen = null;
 
   mainWindow = new BrowserWindow({
     x: bounds.x,
@@ -1300,9 +1302,15 @@ function createMainWindow(initialState: PersistedState): void {
     }
   });
   mainWindow.on('leave-full-screen', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('livehub:fullscreen-changed', false);
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (playerWindowFullscreen === 'reentering') {
+      // macOS 的退出动画完成后，再处理播放器发起的下一次全屏。
+      playerWindowFullscreen = 'active';
+      mainWindow.setFullScreen(true);
+      return;
     }
+    playerWindowFullscreen = null;
+    mainWindow.webContents.send('livehub:fullscreen-changed', false);
   });
   mainWindow.on('show', () => {
     syncDanmakuVisibility();
@@ -1861,13 +1869,22 @@ app.whenReady().then(async () => {
     return mainWindow.isAlwaysOnTop();
   });
 
-  ipcMain.handle('livehub:set-window-fullscreen', (_event, flag: boolean) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    const next = Boolean(flag);
-    if (mainWindow.isFullScreen() !== next) {
-      mainWindow.setFullScreen(next);
+  ipcMain.handle('livehub:set-player-window-fullscreen', (_event, flag: boolean) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (flag) {
+      if (playerWindowFullscreen === 'leaving') {
+        playerWindowFullscreen = 'reentering';
+      } else if (playerWindowFullscreen === null && !mainWindow.isFullScreen()) {
+        // 只记录播放器发起的窗口全屏，保留用户已经开启的系统全屏。
+        playerWindowFullscreen = 'active';
+        mainWindow.setFullScreen(true);
+      }
+    } else if (playerWindowFullscreen === 'reentering') {
+      playerWindowFullscreen = 'leaving';
+    } else if (playerWindowFullscreen === 'active') {
+      playerWindowFullscreen = 'leaving';
+      mainWindow.setFullScreen(false);
     }
-    return mainWindow.isFullScreen();
   });
 
   ipcMain.handle('livehub:toggle-boss-hide', () => toggleBossMode());
