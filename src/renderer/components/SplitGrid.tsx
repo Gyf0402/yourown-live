@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import { LAYOUT_CONFIGS, detectPlatformFromUrl, isLivePlatform } from '../../shared/platforms';
+import { detectPlatformFromUrl, isLivePlatform } from '../../shared/platforms';
+import { DEFAULT_STAGE_ROW_RATIO, clampStageRowRatio, getVisibleSlotCount } from '../../shared/stage-layout';
 import type {
   AppSettings,
   AuthStatusMap,
@@ -19,6 +20,9 @@ import { LivePane } from './LivePane';
 
 interface SplitGridProps {
   settings: AppSettings;
+  stageMainSlotIndex: number;
+  stageDockOrder: ReadonlyArray<number>;
+  onPromoteStageMain: (slotIndex: number) => void;
   bossHidden: boolean;
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
@@ -96,8 +100,21 @@ function getLayoutClassName(layout: AppSettings['layout']): string {
   return `layout-${layout}`;
 }
 
+function getRowDividerTop(ratio: number, stageTrackInset: number | null): string {
+  const offset = stageTrackInset === null ? 4 : (ratio / 100) * stageTrackInset;
+  return `calc(${ratio}% - ${offset}px)`;
+}
+
+function getStageTrackInset(grid: HTMLDivElement): number {
+  const rowGap = parseFloat(getComputedStyle(grid).rowGap) || 0;
+  return grid.offsetHeight - grid.clientHeight + rowGap;
+}
+
 export function SplitGrid({
   settings,
+  stageMainSlotIndex,
+  stageDockOrder,
+  onPromoteStageMain,
   bossHidden,
   authStatus,
   reloadEpochs,
@@ -144,20 +161,37 @@ export function SplitGrid({
   const colDividerRef = useRef<HTMLDivElement | null>(null);
   const rowDividerRef = useRef<HTMLDivElement | null>(null);
   const [draggingAxis, setDraggingAxis] = useState<'col' | 'row' | null>(null);
+  const [stageTrackInset, setStageTrackInset] = useState(0);
 
-  const visibleCount = LAYOUT_CONFIGS[settings.layout].count;
+  const isStageLayout = settings.layout === 'stage';
+  const visibleCount = getVisibleSlotCount(settings);
+  const dockCount = visibleCount - 1;
   const visiblePanes = settings.panes.slice(0, visibleCount);
   const effectiveMaxSlot =
     maximizedSlotIndex !== null && maximizedSlotIndex < visibleCount ? maximizedSlotIndex : null;
   const canMaximize = visibleCount > 1;
 
   const colRatio = Math.max(20, Math.min(80, settings.splitRatios?.col ?? (settings.layout === '1+2' ? 64 : 50)));
-  const rowRatio = Math.max(20, Math.min(80, settings.splitRatios?.row ?? 50));
+  const rowRatio = isStageLayout
+    ? clampStageRowRatio(settings.splitRatios?.row)
+    : Math.max(20, Math.min(80, settings.splitRatios?.row ?? 50));
 
   const ratiosRef = useRef({ col: colRatio, row: rowRatio });
   if (!draggingAxis) {
     ratiosRef.current = { col: colRatio, row: rowRatio };
   }
+
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!grid || !isStageLayout || effectiveMaxSlot !== null) return;
+
+    // 分隔线是滚动容器的兄弟节点，定位时扣除滚动条与两行之间的间距。
+    const measure = () => setStageTrackInset(getStageTrackInset(grid));
+    const observer = new ResizeObserver(measure);
+    measure();
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [isStageLayout, effectiveMaxSlot]);
 
   // Drive grid tracks & divider handles directly on DOM via rAF during drag (0 React re-renders / IPC writes),
   // and commit final ratios to App state once on mouseup!
@@ -167,6 +201,8 @@ export function SplitGrid({
     if (!grid) return;
 
     const rect = grid.getBoundingClientRect();
+    const trackInset = isStageLayout ? getStageTrackInset(grid) : null;
+    const rowTrackHeight = rect.height - (trackInset ?? 0);
     let rafId: number | null = null;
     let dirty = false;
 
@@ -176,14 +212,14 @@ export function SplitGrid({
       if (settings.layout === '1x2' || settings.layout === '1+2' || settings.layout === '2x2') {
         grid.style.gridTemplateColumns = `${col}fr ${100 - col}fr`;
       }
-      if (settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2') {
+      if (isStageLayout || settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2') {
         grid.style.gridTemplateRows = `${row}fr ${100 - row}fr`;
       }
       if (colDividerRef.current) {
         colDividerRef.current.style.left = `calc(${col}% - 4px)`;
       }
       if (rowDividerRef.current) {
-        rowDividerRef.current.style.top = `calc(${row}% - 4px)`;
+        rowDividerRef.current.style.top = getRowDividerTop(row, trackInset);
         if (settings.layout === '1+2') {
           rowDividerRef.current.style.left = `calc(${col}% + 4px)`;
         }
@@ -198,9 +234,10 @@ export function SplitGrid({
           ratiosRef.current = { ...ratiosRef.current, col: clamped };
           dirty = true;
         }
-      } else if (draggingAxis === 'row' && rect.height > 0) {
-        const pct = ((e.clientY - rect.top) / rect.height) * 100;
-        const clamped = Math.max(20, Math.min(80, Math.round(pct * 10) / 10));
+      } else if (draggingAxis === 'row' && rowTrackHeight > 0) {
+        const offset = e.clientY - rect.top - (isStageLayout ? 4 : 0);
+        const pct = Math.round((offset / rowTrackHeight) * 1000) / 10;
+        const clamped = isStageLayout ? clampStageRowRatio(pct) : Math.max(20, Math.min(80, pct));
         if (clamped !== ratiosRef.current.row) {
           ratiosRef.current = { ...ratiosRef.current, row: clamped };
           dirty = true;
@@ -214,7 +251,7 @@ export function SplitGrid({
     const handleUp = () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
-        rafId = null;
+        applyDomPreview();
       }
       setDraggingAxis(null);
       if (dirty) {
@@ -232,12 +269,32 @@ export function SplitGrid({
       window.removeEventListener('mousemove', handleMove);
       window.removeEventListener('mouseup', handleUp);
     };
-  }, [draggingAxis, settings.layout, onChangeSplitRatios]);
+  }, [draggingAxis, isStageLayout, settings.layout, onChangeSplitRatios]);
+
+  useEffect(() => {
+    const grid = gridRef.current;
+    if (!grid || !isStageLayout || effectiveMaxSlot !== null) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!(e.target instanceof Element) || !e.target.closest('.pane-wrapper.is-stage-dock')) return;
+      if (grid.scrollWidth > grid.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        grid.scrollLeft += e.deltaY;
+        e.preventDefault();
+      }
+    };
+
+    // React 的委托滚轮监听是 passive，横向滚动需要在容器上取消默认行为。
+    grid.addEventListener('wheel', handleWheel, { passive: false });
+    return () => grid.removeEventListener('wheel', handleWheel);
+  }, [isStageLayout, effectiveMaxSlot]);
 
   const gridStyle: CSSProperties = {};
   if (effectiveMaxSlot !== null) {
     gridStyle.gridTemplateColumns = '1fr';
     gridStyle.gridTemplateRows = '1fr';
+  } else if (isStageLayout) {
+    gridStyle.gridTemplateRows = `${rowRatio}fr ${100 - rowRatio}fr`;
+    gridStyle.gridTemplateColumns = `repeat(${dockCount}, minmax(210px, 1fr))`;
   } else if (settings.layout === '1x2') {
     gridStyle.gridTemplateColumns = `${colRatio}fr ${100 - colRatio}fr`;
   } else if (settings.layout === '2x1') {
@@ -255,7 +312,8 @@ export function SplitGrid({
     (settings.layout === '1x2' || settings.layout === '1+2' || settings.layout === '2x2');
   const showRowHandle =
     effectiveMaxSlot === null &&
-    (settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2');
+    (isStageLayout || settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2');
+  const rowDividerTop = getRowDividerTop(rowRatio, isStageLayout ? stageTrackInset : null);
 
   return (
     <main className="stage">
@@ -266,6 +324,7 @@ export function SplitGrid({
         } ${draggingAxis ? 'is-resizing' : ''}`}
         style={gridStyle}
       >
+        {/* 主副角色仅改变 CSS 位置，播放器始终按槽位顺序挂在同一父节点。 */}
         {visiblePanes.map((pane) => {
           const isSolo = settings.soloSlotIndex === pane.slotIndex;
           const effectiveMuted =
@@ -289,11 +348,15 @@ export function SplitGrid({
           const isHiddenByFullscreen =
             fullscreenSlotIndex !== null && fullscreenSlotIndex !== pane.slotIndex;
           const isObscured = bossHidden || isHiddenByMaximize || isHiddenByFullscreen;
+          const stageRole = isStageLayout ? (pane.slotIndex === stageMainSlotIndex ? 'main' : 'dock') : undefined;
 
           return (
             <LivePane
               key={pane.slotIndex}
               pane={pane}
+              stageRole={stageRole}
+              stageDockColumn={stageRole === 'dock' ? stageDockOrder.indexOf(pane.slotIndex) + 1 : undefined}
+              onPromoteStageMain={onPromoteStageMain}
               isActive={activeSlotIndex === pane.slotIndex}
               isSolo={isSolo}
               isMaximized={isMaximized}
@@ -359,52 +422,52 @@ export function SplitGrid({
             />
           );
         })}
-
-        {showColHandle && (
-          <div
-            ref={colDividerRef}
-            className={`split-divider split-divider-col ${draggingAxis === 'col' ? 'dragging' : ''}`}
-            style={{ left: `calc(${colRatio}% - 4px)` }}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              setDraggingAxis('col');
-            }}
-            onDoubleClick={() =>
-              onChangeSplitRatios({
-                ...ratiosRef.current,
-                col: settings.layout === '1+2' ? 64 : 50,
-              })
-            }
-            title="左右拖拽调整分屏比例（双击还原默认）"
-          />
-        )}
-
-        {showRowHandle && (
-          <div
-            ref={rowDividerRef}
-            className={`split-divider split-divider-row ${draggingAxis === 'row' ? 'dragging' : ''}`}
-            style={
-              settings.layout === '1+2'
-                ? { top: `calc(${rowRatio}% - 4px)`, left: `calc(${colRatio}% + 4px)`, right: 0 }
-                : { top: `calc(${rowRatio}% - 4px)`, left: 0, right: 0 }
-            }
-            onMouseDown={(e) => {
-              e.preventDefault();
-              setDraggingAxis('row');
-            }}
-            onDoubleClick={() =>
-              onChangeSplitRatios({ ...ratiosRef.current, row: 50 })
-            }
-            title="上下拖拽调整分屏比例（双击还原默认）"
-          />
-        )}
-
-        {draggingAxis && (
-          <div
-            className={`split-drag-shield ${draggingAxis === 'col' ? 'col-cursor' : 'row-cursor'}`}
-          />
-        )}
       </div>
+
+      {showColHandle && (
+        <div
+          ref={colDividerRef}
+          className={`split-divider split-divider-col ${draggingAxis === 'col' ? 'dragging' : ''}`}
+          style={{ left: `calc(${colRatio}% - 4px)` }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setDraggingAxis('col');
+          }}
+          onDoubleClick={() =>
+            onChangeSplitRatios({
+              ...ratiosRef.current,
+              col: settings.layout === '1+2' ? 64 : 50,
+            })
+          }
+          title="左右拖拽调整分屏比例（双击还原默认）"
+        />
+      )}
+
+      {showRowHandle && (
+        <div
+          ref={rowDividerRef}
+          className={`split-divider split-divider-row ${draggingAxis === 'row' ? 'dragging' : ''}`}
+          style={{
+            top: rowDividerTop,
+            left: settings.layout === '1+2' ? `calc(${colRatio}% + 4px)` : 0,
+            right: 0,
+          }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setDraggingAxis('row');
+          }}
+          onDoubleClick={() =>
+            onChangeSplitRatios({ ...ratiosRef.current, row: isStageLayout ? DEFAULT_STAGE_ROW_RATIO : 50 })
+          }
+          title="上下拖拽调整分屏比例（双击还原默认）"
+        />
+      )}
+
+      {draggingAxis && (
+        <div
+          className={`split-drag-shield ${draggingAxis === 'col' ? 'col-cursor' : 'row-cursor'}`}
+        />
+      )}
     </main>
   );
 }
