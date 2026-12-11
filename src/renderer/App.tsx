@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldCheck, Tv } from 'lucide-react';
 import { applyCastRemoteCommandToSettings } from '../shared/cast-command';
 import {
+  DEFAULT_BOSS_KEY_SHORTCUT,
   DEFAULT_GROUPS,
   LAYOUT_CONFIGS,
   PLATFORM_LIST,
@@ -81,11 +82,12 @@ const FALLBACK_SETTINGS: AppSettings = {
   danmakuSpeed: 1,
   danmakuMode: 'scroll',
   danmakuBlockKeywords: [],
+  danmakuShowSuperChat: true,
   theme: 'light',
   customGroups: [],
   hiddenDefaultGroups: [],
   splitRatios: { col: 50, row: 50 },
-  bossKeyShortcut: 'Alt+X',
+  bossKeyShortcut: DEFAULT_BOSS_KEY_SHORTCUT,
   panes: [0, 1, 2, 3].map((slotIndex) => ({
     slotIndex,
     channelId: null,
@@ -1411,6 +1413,10 @@ export function App() {
     setSettings((prev) => ({ ...prev, danmakuBlockKeywords: keywords }));
   }, []);
 
+  const handleChangeDanmakuShowSuperChat = useCallback((show: boolean) => {
+    setSettings((prev) => ({ ...prev, danmakuShowSuperChat: show }));
+  }, []);
+
   const handleCycleTheme = useCallback(() => {
     setSettings((prev) => {
       const cur: ThemeMode = prev.theme ?? 'light';
@@ -1719,6 +1725,7 @@ export function App() {
         onChangeDanmakuSpeed={handleChangeDanmakuSpeed}
         onChangeDanmakuMode={handleChangeDanmakuMode}
         onChangeDanmakuBlockKeywords={handleChangeDanmakuBlockKeywords}
+        onChangeDanmakuShowSuperChat={handleChangeDanmakuShowSuperChat}
         onCycleTheme={handleCycleTheme}
         onBossHide={() => void window.livehub.toggleBossHide()}
         watchStatsOpen={watchStatsModalOpen}
@@ -1825,6 +1832,7 @@ export function App() {
           onChangeDanmakuSpeed={handleChangeDanmakuSpeed}
           onChangeDanmakuMode={handleChangeDanmakuMode}
           onChangeDanmakuBlockKeywords={handleChangeDanmakuBlockKeywords}
+          onChangeDanmakuShowSuperChat={handleChangeDanmakuShowSuperChat}
           castTargetSlotIndex={castStatus?.listening ? castStatus.targetSlotIndex : null}
           castSuspendedSlotIndex={
             castStatus?.localSuspendActive ? castStatus.targetSlotIndex : null

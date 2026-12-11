@@ -12,6 +12,27 @@ export interface NativeDanmakuItem {
   uid?: string;
 }
 
+export interface NativeSuperChatItem {
+  id?: string;
+  user: string;
+  text: string;
+  uid?: string;
+  price?: number;
+  durationSec?: number;
+  remainSec?: number;
+  ts?: number;
+  expiresAt?: number;
+  headerColor?: string;
+  isJpn?: boolean;
+}
+
+export interface NativeFrameDecodeResult {
+  messages: NativeDanmakuItem[];
+  superChats: NativeSuperChatItem[];
+  deletedSuperChatIds: string[];
+  huyaBoardRefreshHint?: boolean;
+}
+
 export interface DouyinDecodeResult {
   ackFrame?: Buffer;
   messages: NativeDanmakuItem[];
@@ -54,11 +75,14 @@ export interface LiveHubNativeBinding {
   ): string;
   encodeDouyuStt(body: string): Buffer;
   decodeDouyuFrame(buf: Buffer): NativeDanmakuItem[];
+  decodeDouyuFrameV2?: (buf: Buffer) => NativeFrameDecodeResult;
   encodeBilibiliPacket(op: number, body: Buffer): Buffer;
   decodeBilibiliPacket(buf: Buffer): NativeDanmakuItem[];
+  decodeBilibiliPacketV2?: (buf: Buffer) => NativeFrameDecodeResult;
   encodeHuyaJoin(ayyuid: string): Buffer;
   encodeHuyaHb(): Buffer;
   decodeHuyaFrame(buf: Buffer): NativeDanmakuItem[];
+  decodeHuyaFrameV2?: (buf: Buffer) => NativeFrameDecodeResult;
   encodeDouyinHb(): Buffer;
   decodeDouyinFrame(buf: Buffer, parseMessages: boolean): DouyinDecodeResult;
   NativeKeywordFilter: new (keywords: string[]) => NativeKeywordFilterInstance;

@@ -40,6 +40,7 @@ import type {
 } from '../../shared/types';
 import { DanmakuOverlay, type DanmakuBatchSubscriber, type DanmakuSendState } from './DanmakuOverlay';
 import { DanmakuSettingsPopover } from './DanmakuSettingsPopover';
+import { SuperChatPanel } from './SuperChatPanel';
 
 interface VideoLoudnessNodes {
   ctx: AudioContext;
@@ -174,6 +175,7 @@ interface DirectPlayerProps {
   danmakuSpeed?: number;
   danmakuMode?: DanmakuMode;
   danmakuBlockKeywords?: string[];
+  danmakuShowSuperChat?: boolean;
   danmakuStatus?: DanmakuStatusEvent | null;
   danmakuSubscribeBatch?: DanmakuBatchSubscriber;
   onLoginPlatform?: (platform: PlatformId) => void;
@@ -188,6 +190,7 @@ interface DirectPlayerProps {
   onChangeDanmakuSpeed?: (speed: number) => void;
   onChangeDanmakuMode?: (mode: DanmakuMode) => void;
   onChangeDanmakuBlockKeywords?: (keywords: string[]) => void;
+  onChangeDanmakuShowSuperChat?: (show: boolean) => void;
   onToggleMute: () => void;
   onReload: () => void;
   isFullscreen?: boolean;
@@ -242,6 +245,7 @@ export function DirectPlayer({
   danmakuSpeed = 1,
   danmakuMode = 'scroll',
   danmakuBlockKeywords = [],
+  danmakuShowSuperChat = true,
   danmakuStatus = null,
   danmakuSubscribeBatch,
   onLoginPlatform,
@@ -256,6 +260,7 @@ export function DirectPlayer({
   onChangeDanmakuSpeed,
   onChangeDanmakuMode,
   onChangeDanmakuBlockKeywords,
+  onChangeDanmakuShowSuperChat,
   onToggleMute,
   onReload,
   isFullscreen: controlledFullscreen,
@@ -300,6 +305,7 @@ export function DirectPlayer({
   const lastStreamKeyRef = useRef(streamKey);
   const lastFallbackResetRef = useRef(fallbackResetToken);
   const [dmPanelOpen, setDmPanelOpen] = useState(false);
+  const [scDrawerOpen, setScDrawerOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerText, setComposerText] = useState('');
   const [danmakuSendState, setDanmakuSendState] = useState<DanmakuSendState>('idle');
@@ -1503,7 +1509,8 @@ export function DirectPlayer({
     return () => document.removeEventListener('mousedown', onDown);
   }, [dmPanelOpen]);
 
-  const isIdleHidden = isFullscreen && controlsIdle && !isPaused && !dmPanelOpen && !composerOpen;
+  const isIdleHidden =
+    isFullscreen && controlsIdle && !isPaused && !dmPanelOpen && !composerOpen && !scDrawerOpen;
   const canDirectSend = supportsDirectDanmakuSend(platform);
   const platformName = platform ? PLATFORMS[platform].shortName : '';
 
@@ -1512,7 +1519,7 @@ export function DirectPlayer({
       ref={containerRef}
       className={`direct-player-root ${isPaused ? 'is-paused' : ''} ${isFullscreen ? 'is-fullscreen' : ''} ${
         isIdleHidden ? 'is-idle' : ''
-      } ${dmPanelOpen || composerOpen ? 'dm-menu-open' : ''}`}
+      } ${dmPanelOpen || composerOpen || scDrawerOpen ? 'dm-menu-open' : ''}`}
       tabIndex={0}
       onMouseEnter={() => {
         playerHoveredRef.current = true;
@@ -1734,12 +1741,27 @@ export function DirectPlayer({
         speed={danmakuSpeed}
         mode={danmakuMode}
         blockKeywords={danmakuBlockKeywords}
+        showSuperChat={danmakuShowSuperChat}
         subscribeBatch={danmakuSubscribeBatch}
         sendState={danmakuSendState}
         onSendDanmaku={tvMode ? undefined : handleSendDanmaku}
         onLoginPlatform={tvMode ? undefined : onLoginPlatform}
         onSwitchToWebMode={tvMode ? undefined : onSwitchToWebMode}
       />
+
+      {!tvMode && (
+        <SuperChatPanel
+          playerRef={containerRef}
+          slotIndex={slotIndex}
+          platform={platform}
+          streamKey={streamKey}
+          enabled={danmakuEnabled && !suspended}
+          showSuperChat={danmakuShowSuperChat}
+          isObscured={isObscured}
+          blockKeywords={danmakuBlockKeywords}
+          onDrawerOpenChange={setScDrawerOpen}
+        />
+      )}
 
       {composerOpen && platform && (
         <div
@@ -2060,12 +2082,14 @@ export function DirectPlayer({
                     speed={danmakuSpeed}
                     mode={danmakuMode}
                     blockKeywords={danmakuBlockKeywords}
+                    showSuperChat={danmakuShowSuperChat}
                     onChangeArea={onChangeDanmakuArea}
                     onChangeOpacity={onChangeDanmakuOpacity}
                     onChangeFontSize={onChangeDanmakuFontSize}
                     onChangeSpeed={onChangeDanmakuSpeed}
                     onChangeMode={onChangeDanmakuMode}
                     onChangeBlockKeywords={onChangeDanmakuBlockKeywords}
+                    onChangeShowSuperChat={onChangeDanmakuShowSuperChat}
                   />
                 )}
               </div>

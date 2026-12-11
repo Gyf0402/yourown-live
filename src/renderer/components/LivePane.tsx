@@ -326,12 +326,14 @@ interface LivePaneProps {
   danmakuSpeed: number;
   danmakuMode: DanmakuMode;
   danmakuBlockKeywords: string[];
+  danmakuShowSuperChat: boolean;
   onChangeDanmakuArea: (area: DanmakuArea) => void;
   onChangeDanmakuOpacity: (opacity: number) => void;
   onChangeDanmakuFontSize: (size: number) => void;
   onChangeDanmakuSpeed: (speed: number) => void;
   onChangeDanmakuMode: (mode: DanmakuMode) => void;
   onChangeDanmakuBlockKeywords: (keywords: string[]) => void;
+  onChangeDanmakuShowSuperChat: (show: boolean) => void;
   onUpdatePanePrefs: (
     slotIndex: number,
     patch: Partial<
@@ -415,12 +417,14 @@ export const LivePane = memo(function LivePane({
   danmakuSpeed,
   danmakuMode,
   danmakuBlockKeywords,
+  danmakuShowSuperChat,
   onChangeDanmakuArea,
   onChangeDanmakuOpacity,
   onChangeDanmakuFontSize,
   onChangeDanmakuSpeed,
   onChangeDanmakuMode,
   onChangeDanmakuBlockKeywords,
+  onChangeDanmakuShowSuperChat,
   onUpdatePanePrefs,
   onToggleMaximize,
   onToggleFullscreen,
@@ -2756,6 +2760,7 @@ export const LivePane = memo(function LivePane({
               danmakuSpeed={danmakuSpeed}
               danmakuMode={danmakuMode}
               danmakuBlockKeywords={danmakuBlockKeywords}
+              danmakuShowSuperChat={danmakuShowSuperChat}
               danmakuStatus={danmakuStatus}
               onLoginPlatform={onLoginPlatform}
               onSwitchToWebMode={() => onToggleMode(pane.slotIndex, 'full')}
@@ -2784,6 +2789,7 @@ export const LivePane = memo(function LivePane({
               onChangeDanmakuSpeed={onChangeDanmakuSpeed}
               onChangeDanmakuMode={onChangeDanmakuMode}
               onChangeDanmakuBlockKeywords={onChangeDanmakuBlockKeywords}
+              onChangeDanmakuShowSuperChat={onChangeDanmakuShowSuperChat}
               onToggleMute={() => onToggleMute(pane.slotIndex)}
               onReload={handleReload}
               isFullscreen={isPlayerFullscreen}

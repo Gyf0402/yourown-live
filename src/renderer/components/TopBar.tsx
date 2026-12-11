@@ -21,7 +21,7 @@ import {
   VolumeX,
   Wand2,
 } from 'lucide-react';
-import { LAYOUT_CONFIGS, PLATFORM_LIST, resolveBossKeyShortcut } from '../../shared/platforms';
+import { LAYOUT_CONFIGS, PLATFORM_LIST, formatBossKeyShortcut } from '../../shared/platforms';
 import type {
   AppSettings,
   AuthStatusMap,
@@ -50,6 +50,7 @@ interface TopBarProps {
   onChangeDanmakuSpeed: (speed: number) => void;
   onChangeDanmakuMode: (mode: DanmakuMode) => void;
   onChangeDanmakuBlockKeywords: (keywords: string[]) => void;
+  onChangeDanmakuShowSuperChat: (show: boolean) => void;
   onCycleTheme: () => void;
   onBossHide: () => void;
   watchStatsOpen?: boolean;
@@ -147,6 +148,7 @@ export function TopBar({
   onChangeDanmakuSpeed,
   onChangeDanmakuMode,
   onChangeDanmakuBlockKeywords,
+  onChangeDanmakuShowSuperChat,
   onCycleTheme,
   onBossHide,
   watchStatsOpen = false,
@@ -172,8 +174,9 @@ export function TopBar({
   const danmakuSpeed = settings.danmakuSpeed ?? 1;
   const danmakuMode: DanmakuMode = settings.danmakuMode ?? 'scroll';
   const danmakuBlockKeywords = settings.danmakuBlockKeywords ?? [];
+  const danmakuShowSuperChat = settings.danmakuShowSuperChat !== false;
   const theme: ThemeMode = settings.theme ?? 'light';
-  const bossKeyShortcut = resolveBossKeyShortcut(settings.bossKeyShortcut);
+  const bossKeyShortcut = formatBossKeyShortcut(settings.bossKeyShortcut, window.livehub?.platform);
 
   const areaLabel =
     danmakuMode === 'chat'
@@ -266,12 +269,14 @@ export function TopBar({
               speed={danmakuSpeed}
               mode={danmakuMode}
               blockKeywords={danmakuBlockKeywords}
+              showSuperChat={danmakuShowSuperChat}
               onChangeArea={onChangeDanmakuArea}
               onChangeOpacity={onChangeDanmakuOpacity}
               onChangeFontSize={onChangeDanmakuFontSize}
               onChangeSpeed={onChangeDanmakuSpeed}
               onChangeMode={onChangeDanmakuMode}
               onChangeBlockKeywords={onChangeDanmakuBlockKeywords}
+              onChangeShowSuperChat={onChangeDanmakuShowSuperChat}
             />
           )}
         </div>

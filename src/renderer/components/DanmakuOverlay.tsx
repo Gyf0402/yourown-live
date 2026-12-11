@@ -16,6 +16,7 @@ import {
   supportsDirectDanmaku,
   supportsDirectDanmakuSend,
 } from '../../shared/platforms';
+import { buildSuperChatProjectionText, resolveSuperChatPalette } from '../../shared/superchat';
 import type {
   DanmakuArea,
   DanmakuMessage,
@@ -23,6 +24,7 @@ import type {
   PlatformId,
   SendDanmakuResult,
 } from '../../shared/types';
+import { subscribeSlotSuperChat } from './SuperChatPanel';
 
 interface CachedSprite {
   key: string;
@@ -38,7 +40,9 @@ interface CachedSprite {
 
 interface CanvasBullet {
   id: string;
+  scId?: string;
   text: string;
+  repeatText?: string;
   color: string;
   isSelf?: boolean;
   lane: number;
@@ -88,6 +92,7 @@ interface DanmakuOverlayProps {
   speed?: number;
   mode?: DanmakuMode;
   blockKeywords?: string[];
+  showSuperChat?: boolean;
   subscribeBatch?: DanmakuBatchSubscriber;
   sendState: DanmakuSendState;
   onSendDanmaku?: (text: string) => Promise<SendDanmakuResult>;
@@ -234,6 +239,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   speed = 1,
   mode = 'scroll',
   blockKeywords = [],
+  showSuperChat = true,
   subscribeBatch,
   sendState,
   onSendDanmaku,
@@ -289,6 +295,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     isObscured,
     isPriorityPane,
     canRepeat,
+    showSuperChat,
   });
   styleRef.current = {
     safeOpacity,
@@ -303,6 +310,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     isObscured,
     isPriorityPane,
     canRepeat,
+    showSuperChat,
   };
 
   const releaseSpriteRef = (sprite: CachedSprite | null) => {
@@ -661,7 +669,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           if (hits && b.x < w && b.x + b.width > 0) {
             const hit = hits[hitCount] ??= { text: '', left: 0, right: 0, top: 0, bottom: 0 };
             hitCount += 1;
-            hit.text = b.text;
+            hit.text = b.repeatText ?? b.text;
             hit.left = textX;
             hit.right = hit.left + b.width;
             hit.top = textY;
@@ -743,6 +751,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         const msg = slotBatch[i];
         if (!msg.text || seenIdsRef.current.has(msg.id)) continue;
         seenIdsRef.current.add(msg.id);
+        if (msg.superChat && !cfg.showSuperChat) continue;
         if (activeMatchers.length > 0 && activeMatchers.some((fn) => fn(msg.text))) {
           continue;
         }
@@ -778,16 +787,23 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       ctx.font = `600 ${effFont}px ${FONT_FAMILY}`;
 
       const existing = bulletsRef.current;
+      // Prioritize SC projections ahead of normal flood messages for both cap and lane allocation
+      const ordered = filtered.some((m) => Boolean(m.superChat))
+        ? [...filtered.filter((m) => Boolean(m.superChat)), ...filtered.filter((m) => !m.superChat)]
+        : filtered;
       let added = 0;
 
-      for (const msg of filtered) {
+      for (const msg of ordered) {
         if (added >= 10) break;
-        const color = msg.color || '#ffffff';
-        const cacheKey = `${effFont}|${dpr}|${color}|${msg.text}`;
+        const displayText = msg.superChat
+          ? buildSuperChatProjectionText({ priceLabel: msg.superChat.priceLabel, text: msg.text })
+          : msg.text;
+        const color = msg.superChat ? '#fde68a' : msg.color || '#ffffff';
+        const cacheKey = `${effFont}|${dpr}|${color}|${displayText}`;
         const cachedEntry = spriteCacheRef.current.get(cacheKey);
         const textWidth = cachedEntry
           ? cachedEntry.textWidth
-          : Math.ceil(ctx.measureText(msg.text).width);
+          : Math.ceil(ctx.measureText(displayText).width);
         const baseSpeed = computeDanmakuBaseSpeed(w, textWidth, effFont);
         const spawnX = w + 12 + added * 16;
 
@@ -816,11 +832,12 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         }
         if (chosenLane === -1) continue;
 
-        const sprite = acquireSprite(ctx, msg.text, color, effFont, dpr, textWidth);
+        const sprite = acquireSprite(ctx, displayText, color, effFont, dpr, textWidth);
 
         existing.push({
           id: msg.id,
-          text: msg.text,
+          ...(msg.superChat ? { scId: msg.superChat.id, repeatText: msg.text } : {}),
+          text: displayText,
           color,
           isSelf: msg.isSelf,
           lane: chosenLane,
@@ -850,6 +867,40 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     return () => {
       unsub();
     };
+  }, [enabled, slotIndex, subscribeBatch]);
+
+  // Remove revoked SCs from both chatMessages and active scrolling Canvas bullets
+  useEffect(() => {
+    if (!enabled || subscribeBatch) return;
+    return subscribeSlotSuperChat(slotIndex, (ev) => {
+      if (!ev.deletedIds || ev.deletedIds.length === 0) return;
+      const delSet = new Set(ev.deletedIds);
+      setChatMessages((prev) => {
+        const next = prev.filter((m) => !m.superChat || !delSet.has(m.superChat.id));
+        return next.length === prev.length ? prev : next;
+      });
+      const bullets = bulletsRef.current;
+      if (bullets.length > 0) {
+        let removedAny = false;
+        const kept: CanvasBullet[] = [];
+        for (let i = 0; i < bullets.length; i++) {
+          const b = bullets[i];
+          if (b.scId && delSet.has(b.scId)) {
+            const sp = b.sprite;
+            b.sprite = null;
+            releaseSpriteRef(sp);
+            removedAny = true;
+          } else {
+            kept.push(b);
+          }
+        }
+        if (removedAny) {
+          bulletsRef.current = kept;
+          needsRedrawRef.current = true;
+          ensureLoop.current();
+        }
+      }
+    });
   }, [enabled, slotIndex, subscribeBatch]);
 
   // Auto-scroll mini chat stream unless hovered
@@ -1028,6 +1079,11 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   );
 
   if (mode === 'chat') {
+    const visibleChatMessages = chatMessages.filter((m) => {
+      if (m.superChat && !showSuperChat) return false;
+      if (matchers.length > 0 && matchers.some((fn) => fn(m.text))) return false;
+      return true;
+    });
     const ChatRow = canRepeat ? 'button' : 'div';
     const chatPanel = (
       <div
@@ -1041,35 +1097,44 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         onKeyDown={(e) => e.stopPropagation()}
       >
         <div className="danmaku-chat-scroll" ref={chatScrollRef}>
-          {chatMessages.length === 0 ? (
+          {visibleChatMessages.length === 0 ? (
             <div className="danmaku-chat-empty">
               {canReceiveDirect
                 ? '等待弹幕流入...'
                 : '小红书暂不支持直连弹幕，切网页模式可看/发评论'}
             </div>
           ) : (
-            chatMessages.map((m) => (
-              <ChatRow
-                key={m.id}
-                type={canRepeat ? 'button' : undefined}
-                className={m.isSelf ? 'danmaku-chat-row is-self' : 'danmaku-chat-row'}
-                style={{ fontSize: Math.max(11, Math.min(15, safeFontSize - 5)) }}
-                onClick={canRepeat ? (event) => {
-                  const row = event.currentTarget;
-                  if (event.detail === 0) {
-                    const rect = row.getBoundingClientRect();
-                    selectDanmaku(m.text, rect.left + rect.width / 2, rect.top + rect.height / 2, row, true);
-                  } else {
-                    selectDanmaku(m.text, event.clientX, event.clientY, row);
-                  }
-                } : undefined}
-              >
-                {m.user && <span className="danmaku-chat-user">{m.user}：</span>}
-                <span className="danmaku-chat-text" style={m.color ? { color: m.color } : undefined}>
-                  {m.text}
-                </span>
-              </ChatRow>
-            ))
+            visibleChatMessages.map((m) => {
+              const sc = m.superChat;
+              const palette = sc ? resolveSuperChatPalette(sc.price, sc.bgColor, sc.headerColor) : undefined;
+              const rowStyle = {
+                fontSize: Math.max(11, Math.min(15, safeFontSize - 5)),
+                ...(palette ? { '--sc-header': palette.headerColor, '--sc-bg': palette.bgColor } : {}),
+              };
+              return (
+                <ChatRow
+                  key={m.id}
+                  type={canRepeat ? 'button' : undefined}
+                  className={`danmaku-chat-row${m.isSelf ? ' is-self' : ''}${sc ? ' is-superchat' : ''}`}
+                  style={rowStyle}
+                  onClick={canRepeat ? (event) => {
+                    const row = event.currentTarget;
+                    if (event.detail === 0) {
+                      const rect = row.getBoundingClientRect();
+                      selectDanmaku(m.text, rect.left + rect.width / 2, rect.top + rect.height / 2, row, true);
+                    } else {
+                      selectDanmaku(m.text, event.clientX, event.clientY, row);
+                    }
+                  } : undefined}
+                >
+                  {sc && <span className="danmaku-chat-sc-badge">{sc.priceLabel}</span>}
+                  {m.user && <span className="danmaku-chat-user">{m.user}：</span>}
+                  <span className="danmaku-chat-text" style={!sc && m.color ? { color: m.color } : undefined}>
+                    {m.text}
+                  </span>
+                </ChatRow>
+              );
+            })
           )}
         </div>
 
