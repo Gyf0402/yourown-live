@@ -72,6 +72,15 @@
   letter-spacing: 0.02em;
 }
 
+.state-persistence-warning {
+  flex: 0 0 auto;
+  padding: 6px 16px;
+  color: var(--warning);
+  background: var(--warning-soft);
+  font-size: 12px;
+  text-align: center;
+}
+
 /* ---------------------------------------------------------------------------
  * Unified toolbar (single row, merges with the window chrome)
  * ------------------------------------------------------------------------ */

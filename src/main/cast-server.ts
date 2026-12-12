@@ -23,9 +23,7 @@ import type {
   CastStreamDescriptor,
   CastTvSettingsSnapshot,
   CodecProbeResult,
-  DanmakuArea,
   DanmakuMessage,
-  DanmakuMode,
   DanmakuStatusEvent,
   DirectStreamRequest,
   DirectStreamResult,
@@ -91,6 +89,8 @@ const DEV_PROXY_ALLOW_PREFIXES = [
 
 const WS_TICKET_TTL_MS = 30_000;
 
+type RemoteCommandOutcome = { ok: boolean; error?: string };
+
 interface PairedDeviceInternal extends CastPairedDevice {
   sessionTokenHash: string;
   codecs: CodecProbeResult | null;
@@ -99,7 +99,7 @@ interface PairedDeviceInternal extends CastPairedDevice {
   lastMediaTime: number | null;
   lastHeartbeatAt: number;
   playingExpiryTimer: NodeJS.Timeout | null;
-  processedCmdIds: Set<string>;
+  processedCmdIds: Map<string, RemoteCommandOutcome>;
   wsClients: Set<WebSocket>;
 }
 
@@ -119,7 +119,7 @@ export interface CastServerDeps {
   danmakuManager: DanmakuManager;
   watchStatsTracker: WatchStatsTracker;
   onStatusChanged?: (status: CastServerStatus) => void;
-  onRemoteCommand?: (cmd: CastRemoteControlCommand) => void;
+  onRemoteCommand?: (cmd: CastRemoteControlCommand) => RemoteCommandOutcome | void;
   allowLoopbackBindForTest?: boolean;
   playingLeaseTtlMs?: number;
   proxyOptions?: CastStreamProxyOptions;
@@ -243,6 +243,7 @@ export class CastServer {
   private recentFailTimestamps: number[] = [];
   private triedLineIds = new Set<string>();
   private forcedLineId: string | undefined;
+  private liveStatusSeq = 0;
   private liveStatuses: Record<string, LiveRoomStatus> = {};
 
   constructor(deps: CastServerDeps) {
@@ -335,6 +336,9 @@ export class CastServer {
       tvUrl,
       remotePairingUrl,
       remoteBootstrapExpiresAt,
+      padUrl: null,
+      padPairingUrl: null,
+      padBootstrapExpiresAt: null,
       interfaces,
       targetSlotIndex: this.targetSlotIndex,
       localSuspendOnPlaying: this.localSuspendOnPlaying,
@@ -747,7 +751,7 @@ export class CastServer {
       lastMediaTime: null,
       lastHeartbeatAt: 0,
       playingExpiryTimer: null,
-      processedCmdIds: new Set(),
+      processedCmdIds: new Map(),
       wsClients: new Set(),
     };
     this.pairedDevices.set(deviceId, device);
@@ -940,6 +944,7 @@ export class CastServer {
         this.sendJson(res, 400, { ok: false, error: 'Invalid URL' });
         return;
       }
+      if (roleParam === 'pad') return this.sendJson(res, 404, { error: 'Pad 暂不可用' });
       const role: CastDeviceRole = roleParam === 'remote' ? 'remote' : 'tv';
       const dev = this.authenticateRequest(req, role);
       if (!dev) {
@@ -971,6 +976,7 @@ export class CastServer {
 
     // Request a 6-digit pairing code (used by /tv screen and manual /remote fallback)
     if (pathname === '/cast/api/pair/request') {
+      if (body.role === 'pad') return this.sendJson(res, 404, { error: 'Pad 暂不可用' });
       const role: CastDeviceRole = body.role === 'remote' ? 'remote' : 'tv';
       const clientIp = normalizeRemoteIp(req.socket.remoteAddress);
 
@@ -1083,6 +1089,7 @@ export class CastServer {
 
     // Issue a short-lived (30s) single-use WS upgrade ticket for WebViews that omit cookies on WS upgrade
     if (pathname === '/cast/api/ws-ticket') {
+      if (body.role === 'pad') return this.sendJson(res, 404, { error: 'Pad 暂不可用' });
       const role: CastDeviceRole = body.role === 'remote' ? 'remote' : 'tv';
       const dev = this.authenticateRequest(req, role);
       if (!dev) {
@@ -1290,6 +1297,11 @@ export class CastServer {
     }
 
     const roleParam = urlObj.searchParams.get('role');
+    if (roleParam === 'pad') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const role: CastDeviceRole = roleParam === 'remote' ? 'remote' : 'tv';
     let dev = this.authenticateRequest(req, role);
 
@@ -1433,6 +1445,7 @@ export class CastServer {
 
     return {
       type: 'REMOTE_STATE',
+      statusSeq: this.liveStatusSeq,
       targetSlotIndex: this.targetSlotIndex,
       panes: state.settings.panes.map((p) => ({
         slotIndex: p.slotIndex,
@@ -1681,36 +1694,41 @@ export class CastServer {
   ): void {
     if (msg.type !== 'REMOTE_COMMAND') return;
     const cmdId = typeof msg.cmdId === 'string' ? msg.cmdId.slice(0, 48) : '';
-    if (cmdId) {
-      if (dev.processedCmdIds.has(cmdId)) {
-        this.sendWsJson(ws, { type: 'REMOTE_ACK', cmdId, deduplicated: true });
-        return;
-      }
-      dev.processedCmdIds.add(cmdId);
-      if (dev.processedCmdIds.size > 256) {
-        const oldest = dev.processedCmdIds.values().next().value;
-        if (oldest) dev.processedCmdIds.delete(oldest);
-      }
+    const replay = cmdId && dev.processedCmdIds.get(cmdId);
+    if (replay) {
+      this.sendWsJson(ws, { type: 'REMOTE_ACK', cmdId, ...replay, deduplicated: true });
+      return;
     }
 
+    let outcome: RemoteCommandOutcome = { ok: false, error: '无效遥控指令' };
     const dispatchRemoteMutation = (cmd: CastRemoteControlCommand) => {
+      if (cmd.type === 'select-channel' && !this.deps.onRemoteCommand &&
+          !this.deps.getPersistedState().channels.some((ch) => ch.id === cmd.channelId && isLivePlatform(ch.platform))) {
+        outcome = { ok: false, error: '频道已删除' };
+        return;
+      }
       this.deps.mutatePersistedState?.((prev) => applyCastRemoteCommand(prev, cmd));
-      this.deps.onRemoteCommand?.(cmd);
+      const result = this.deps.onRemoteCommand?.(cmd);
+      outcome = result ? { ok: result.ok, ...(result.error ? { error: result.error } : {}) } : { ok: true };
     };
 
     const action = msg.action;
-    if (action === 'select-slot' && typeof msg.slotIndex === 'number') {
+    if (action === 'select-slot' && typeof msg.slotIndex === 'number' && Number.isFinite(msg.slotIndex)) {
       const idx = Math.max(0, Math.min(3, Math.floor(msg.slotIndex)));
-      void this.updateConfig({ targetSlotIndex: idx });
       dispatchRemoteMutation({ type: 'select-slot', slotIndex: idx });
+      if (outcome.ok) void this.updateConfig({ targetSlotIndex: idx });
     } else if (action === 'select-channel' && typeof msg.channelId === 'string') {
-      this.forcedLineId = undefined;
-      this.triedLineIds.clear();
       dispatchRemoteMutation({
         type: 'select-channel',
         slotIndex: this.targetSlotIndex,
         channelId: msg.channelId,
       });
+      if (outcome.ok) {
+        this.forcedLineId = undefined;
+        this.triedLineIds.clear();
+      }
+    } else if (action === 'select-channel') {
+      outcome = { ok: false, error: '无效的频道' };
     } else if (action === 'select-quality' && typeof msg.qualityId === 'string') {
       this.forcedLineId = undefined;
       this.triedLineIds.clear();
@@ -1727,6 +1745,7 @@ export class CastServer {
         lineId: msg.lineId,
       });
     } else if (action === 'reload-stream') {
+      outcome = { ok: true };
       this.forcedLineId = undefined;
       this.triedLineIds.clear();
       void this.syncTargetSlotStream(true);
@@ -1735,7 +1754,7 @@ export class CastServer {
         type: 'toggle-mute',
         slotIndex: this.targetSlotIndex,
       });
-    } else if (action === 'set-volume' && typeof msg.volume === 'number') {
+    } else if (action === 'set-volume' && typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
       dispatchRemoteMutation({
         type: 'set-volume',
         slotIndex: this.targetSlotIndex,
@@ -1747,31 +1766,35 @@ export class CastServer {
         slotIndex: this.targetSlotIndex,
       });
     } else if (action === 'update-danmaku-prefs') {
-      const nextScale =
-        typeof msg.danmakuScale === 'number' &&
-        msg.danmakuScale >= 0.8 &&
-        msg.danmakuScale <= 2.4
-          ? Math.round(msg.danmakuScale * 100) / 100
-          : undefined;
-      if (typeof nextScale === 'number') {
-        this.tvDanmakuScale = nextScale;
-        this.emitStatusChanged();
+      const finite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+      const { danmakuArea, danmakuMode } = msg;
+      const scale = finite(msg.danmakuScale);
+      const prefs = {
+        danmakuArea: danmakuArea === 'third' || danmakuArea === 'half' || danmakuArea === 'full' ? danmakuArea : undefined,
+        danmakuMode: danmakuMode === 'scroll' || danmakuMode === 'chat' ? danmakuMode : undefined,
+        danmakuOpacity: finite(msg.danmakuOpacity),
+        danmakuFontSize: finite(msg.danmakuFontSize),
+        danmakuSpeed: finite(msg.danmakuSpeed),
+        danmakuScale: scale !== undefined && scale >= 0.8 && scale <= 2.4 ? Math.round(scale * 100) / 100 : undefined,
+      } satisfies Partial<CastRemoteControlCommand>;
+      if (Object.values(prefs).some((value) => value !== undefined)) {
+        if (prefs.danmakuScale !== undefined) {
+          this.tvDanmakuScale = prefs.danmakuScale;
+          this.emitStatusChanged();
+        }
+        dispatchRemoteMutation({ type: 'update-danmaku-prefs', ...prefs });
+        this.broadcastTvSettings();
+        this.broadcastRemoteState();
       }
-      dispatchRemoteMutation({
-        type: 'update-danmaku-prefs',
-        danmakuArea: msg.danmakuArea as DanmakuArea | undefined,
-        danmakuOpacity: typeof msg.danmakuOpacity === 'number' ? msg.danmakuOpacity : undefined,
-        danmakuFontSize: typeof msg.danmakuFontSize === 'number' ? msg.danmakuFontSize : undefined,
-        danmakuSpeed: typeof msg.danmakuSpeed === 'number' ? msg.danmakuSpeed : undefined,
-        danmakuMode: msg.danmakuMode as DanmakuMode | undefined,
-        danmakuScale: nextScale,
-      });
-      this.broadcastTvSettings();
-      this.broadcastRemoteState();
     }
 
     if (cmdId) {
-      this.sendWsJson(ws, { type: 'REMOTE_ACK', cmdId });
+      dev.processedCmdIds.set(cmdId, outcome);
+      if (dev.processedCmdIds.size > 256) {
+        const oldest = dev.processedCmdIds.keys().next().value;
+        if (oldest !== undefined) dev.processedCmdIds.delete(oldest);
+      }
+      this.sendWsJson(ws, { type: 'REMOTE_ACK', cmdId, ...outcome });
     }
   }
 
@@ -1790,8 +1813,10 @@ export class CastServer {
     }
   }
 
-  public notifyLiveStatusesUpdated(statuses: Record<string, LiveRoomStatus>): void {
-    this.liveStatuses = { ...this.liveStatuses, ...statuses };
+  public notifyLiveStatusesUpdated(statuses: Record<string, LiveRoomStatus>, statusSeq?: number): void {
+    if (statusSeq !== undefined && statusSeq <= this.liveStatusSeq) return;
+    this.liveStatuses = statusSeq === undefined ? { ...this.liveStatuses, ...statuses } : statuses;
+    this.liveStatusSeq = statusSeq ?? this.liveStatusSeq;
     if (this.enabled && this.httpServer) {
       this.broadcastRemoteState();
     }

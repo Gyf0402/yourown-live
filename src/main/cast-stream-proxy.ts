@@ -78,7 +78,7 @@ export interface CastStreamProxyOptions {
   maxChildTicketsPerRoot?: number;
   maxUrisPerManifest?: number;
   manifestReadTimeoutMs?: number;
-  lookupAllFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+  lookupAllFn?: LookupAll;
   tlsCa?: string | Buffer | Array<string | Buffer>;
   nowFn?: () => number;
 }
@@ -213,6 +213,23 @@ export function isPublicUnicastIp(rawIp: string): boolean {
   return false;
 }
 
+export type LookupAll = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+export function validatePublicDnsRecords(
+  hostname: string, records: Awaited<ReturnType<LookupAll>>, allowLoopbackForTest = false
+): { address: string; family: 4 | 6 } {
+  if (!records || records.length === 0) {
+    throw new Error(`DNS lookup returned no addresses for ${hostname}`);
+  }
+  for (const { address } of records) {
+    if (!isPublicUnicastIp(address) && !(allowLoopbackForTest && isLoopbackIp(address))) {
+      throw new Error(`Blocked private/loopback DNS resolution (${address}) for ${hostname}`);
+    }
+  }
+  const primary = records.find((record) => record.family === 4) ?? records[0];
+  return { address: primary.address, family: primary.family === 6 ? 6 : 4 };
+}
+
 function validateUrlSyntax(rawUrl: string, allowLoopbackForTest: boolean): URL {
   let parsed: URL;
   try {
@@ -263,7 +280,7 @@ export class CastStreamProxy {
   private readonly maxChildTicketsPerRoot: number;
   private readonly maxUrisPerManifest: number;
   private readonly manifestReadTimeoutMs: number;
-  private readonly lookupAllFn: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+  private readonly lookupAllFn: LookupAll;
   private readonly tlsCa?: string | Buffer | Array<string | Buffer>;
   private readonly nowFn: () => number;
   private tickets = new Map<string, InternalTicket>();
@@ -488,27 +505,17 @@ export class CastStreamProxy {
     }
 
     const records = await this.lookupAllFn(lowerHost);
-    if (!records || records.length === 0) {
-      throw new Error(`DNS lookup returned no addresses for ${lowerHost}`);
-    }
-    for (const rec of records) {
-      if (!isAllowedIp(rec.address)) {
-        throw new Error(`Blocked private/loopback DNS resolution (${rec.address}) for ${lowerHost}`);
-      }
-    }
-
-    const primary = records.find((r) => r.family === 4) ?? records[0];
-    const family: 4 | 6 = primary.family === 6 ? 6 : 4;
+    const primary = validatePublicDnsRecords(lowerHost, records, this.allowLoopbackForTest);
     if (this.dnsCache.size > 256) {
       const oldest = this.dnsCache.keys().next().value;
       if (oldest) this.dnsCache.delete(oldest);
     }
     this.dnsCache.set(lowerHost, {
       address: primary.address,
-      family,
+      family: primary.family,
       expiresAt: now + DNS_CACHE_TTL_MS,
     });
-    return { parsedUrl: parsed, address: primary.address, family };
+    return { parsedUrl: parsed, address: primary.address, family: primary.family };
   }
 
   private async openUpstreamWithRedirects(
@@ -1156,7 +1163,7 @@ export async function probeVerifiedPublicUrl(
     timeoutMs?: number;
     signal?: AbortSignal;
     allowLoopbackForTest?: boolean;
-    lookupAllFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+    lookupAllFn?: LookupAll;
   } = {}
 ): Promise<{
   ok: boolean;

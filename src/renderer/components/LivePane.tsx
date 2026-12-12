@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -48,6 +48,7 @@ import type {
   DanmakuMode,
   DanmakuStatusEvent,
   DirectStreamResult,
+  LibraryOperationResult,
   PaneSlot,
   PaneViewMode,
   PlatformId,
@@ -57,6 +58,7 @@ import type {
   WebviewPurifyConfig,
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
+import { matchesPanePlayback, matchesWebviewBookmarkTarget } from '../../shared/pane-navigation';
 import { getClientFlvCodecCapabilities, supportsMseHevc } from '../codec-probe';
 import { getStreamerWatchKey, resolveTrackedLiveTarget } from '../../shared/watch-stats';
 import {
@@ -304,6 +306,19 @@ function adaptUrlForUaMode(
   return rawUrl;
 }
 
+export interface PaneRoomBinding {
+  slotIndex: number;
+  navigationGeneration: number;
+  channelId: string;
+  expectedUrl: string;
+  platform: PlatformId;
+  roomId: string;
+}
+
+export type BookmarkFromPane = (
+  channel: Channel, slotIndex: number, canBind: () => boolean
+) => Promise<Pick<LibraryOperationResult, 'ok' | 'persisted' | 'error'>>;
+
 interface LivePaneProps {
   pane: PaneSlot;
   stageRole?: 'main' | 'dock';
@@ -363,16 +378,9 @@ interface LivePaneProps {
   onToggleMaximize: (slotIndex: number) => void;
   onToggleFullscreen: (slotIndex: number) => void;
   onWebviewHtmlFullscreenChange: (slotIndex: number, entering: boolean) => void;
-  onDetectedCategory?: (
-    channelId: string,
-    roomId: string,
-    category?: string,
-    title?: string,
-    anchorName?: string,
-    hostId?: string,
-    detectedStatus?: DirectStreamResult['status']
-  ) => void;
-  onBookmarkFromPane?: (channel: Channel, slotIndex?: number) => void;
+  onDetectedCategory?: (binding: PaneRoomBinding, result: DirectStreamResult) => void;
+  onBookmarkFromPane?: BookmarkFromPane;
+  getPaneNavigationGeneration: (slotIndex: number) => number;
   onSelectPane: (slotIndex: number) => void;
   onLoadUrlInPane: (
     slotIndex: number,
@@ -447,6 +455,7 @@ export const LivePane = memo(function LivePane({
   onWebviewHtmlFullscreenChange,
   onDetectedCategory,
   onBookmarkFromPane,
+  getPaneNavigationGeneration,
   onSelectPane,
   onLoadUrlInPane,
   onLoadChannelInPane,
@@ -525,6 +534,7 @@ export const LivePane = memo(function LivePane({
   const lastSlotReloadRef = useRef(slotReloadTick);
   const isMediaActivelyPlayingRef = useRef(false);
   const liveGuestUrlRef = useRef(pane.url || '');
+  const guestNavigationRef = useRef(0);
   const liveGuestTitleRef = useRef('');
   const [guestLiveRoom, setGuestLiveRoom] = useState<{
     platform: PlatformId;
@@ -620,8 +630,17 @@ export const LivePane = memo(function LivePane({
     return () => window.removeEventListener('keydown', openDelayEditor);
   }, [isActive, requestedDelayKey]);
 
-  const paneUrlRef = useRef(pane.url);
-  paneUrlRef.current = pane.url;
+  const paneBinding = useMemo(() => ({
+    slotIndex: pane.slotIndex,
+    url: pane.url,
+    channelId: pane.channelId,
+    platform: pane.platform,
+    mode: pane.mode,
+  }), [pane.slotIndex, pane.url, pane.channelId, pane.platform, pane.mode]);
+  const paneBindingRef = useRef(paneBinding);
+  useLayoutEffect(() => {
+    paneBindingRef.current = paneBinding;
+  }, [paneBinding]);
   const directStreamRef = useRef(directStream);
   directStreamRef.current = directStream;
   const lastDirectTargetKeyRef = useRef<string | null>(null);
@@ -1094,13 +1113,20 @@ export const LivePane = memo(function LivePane({
     const effectiveLineId = directLineId || stableLineIdRef.current || undefined;
 
     const timer = window.setTimeout(() => {
+      const binding = paneBindingRef.current;
+      const slotIndex = binding.slotIndex;
+      const expectedUrl = binding.url;
+      if (cancelled || !expectedUrl || slotIndex !== pane.slotIndex) return;
+      const target = parseLiveInput(expectedUrl, binding.platform ?? undefined);
+      if (!target.ok || target.roomId !== parsedTarget.roomId || target.platform !== parsedTarget.platform) return;
+      const navigationGeneration = getPaneNavigationGeneration(slotIndex);
+      const isCurrentPlayback = () => !cancelled && matchesPanePlayback(paneBindingRef.current, binding);
       void window.livehub
         .resolveStream({
           platform: parsedTarget.platform,
           roomId: parsedTarget.roomId,
-          ...(parsedTarget.platform === 'xiaohongshu' && paneUrlRef.current
-            ? { roomUrl: paneUrlRef.current }
-            : {}),
+          ...(parsedTarget.platform === 'xiaohongshu' ? { roomUrl: expectedUrl } : {}),
+          ...(binding.channelId ? { playerBinding: { channelId: binding.channelId, expectedUrl } } : {}),
           qualityId: directQualityId,
           lineId: effectiveLineId,
           autoHighestQuality,
@@ -1108,7 +1134,7 @@ export const LivePane = memo(function LivePane({
           supportedCodecs: getClientFlvCodecCapabilities(),
         })
         .then((res) => {
-          if (cancelled) return;
+          if (!isCurrentPlayback()) return;
           setDirectStream(res);
           setDirectStreamSeq((s) => s + 1);
           const fbId = fallbackQualityIdRef.current;
@@ -1125,7 +1151,9 @@ export const LivePane = memo(function LivePane({
             ? (res.qualities || []).map((q) => ({ ...q, active: q.id === fbId }))
             : res.qualities || [];
           setStreamOptions({ qualities: effectiveQualities, lines: res.lines || [] });
-          if (res.anchorName || res.title) {
+          const stillBound = paneBindingRef.current === binding &&
+            getPaneNavigationGeneration(slotIndex) === navigationGeneration;
+          if (stillBound && (res.anchorName || res.title)) {
             const displayTitle = res.anchorName
               ? res.title && res.title !== res.anchorName
                 ? `${res.anchorName} · ${res.title}`
@@ -1135,20 +1163,16 @@ export const LivePane = memo(function LivePane({
               onUpdateTitleRef.current(pane.slotIndex, displayTitle);
             }
           }
-          if (
-            pane.channelId &&
-            parsedTarget &&
-            (res.category || res.hostId || res.anchorName || res.status === 'offline')
-          ) {
-            onDetectedCategoryRef.current?.(
-              pane.channelId,
-              parsedTarget.roomId,
-              res.category,
-              res.title,
-              res.anchorName,
-              res.hostId,
-              res.status
-            );
+          if (stillBound && binding.channelId &&
+              (res.category || res.hostId || res.anchorName || res.status === 'offline' || res.status === 'live')) {
+            onDetectedCategoryRef.current?.({
+              channelId: binding.channelId,
+              expectedUrl,
+              slotIndex,
+              navigationGeneration,
+              platform: parsedTarget.platform,
+              roomId: parsedTarget.roomId,
+            }, res);
           }
           const pendingQ = pendingQualityRef.current;
           pendingQualityRef.current = null;
@@ -1188,7 +1212,7 @@ export const LivePane = memo(function LivePane({
           }
         })
         .catch((err) => {
-          if (cancelled) return;
+          if (!isCurrentPlayback()) return;
           if (autoRetryCountRef.current < 3) {
             autoRetryCountRef.current += 1;
             const delayMs = autoRetryCountRef.current * 1200;
@@ -1232,6 +1256,7 @@ export const LivePane = memo(function LivePane({
     platformReloadEpoch,
     pane.slotIndex,
     isCastSuspended,
+    getPaneNavigationGeneration,
   ]);
 
   // Attach Electron webview lifecycle & IPC listeners (both live Web mode and Free-Web mode)
@@ -1389,6 +1414,7 @@ export const LivePane = memo(function LivePane({
     };
 
     const handleLiveGuestUrlChange = (nextUrl: string, isFullDocumentNav: boolean) => {
+      if (nextUrl !== liveGuestUrlRef.current || isFullDocumentNav) guestNavigationRef.current += 1;
       if (!nextUrl || nextUrl === 'about:blank') return;
       const prevResolved = resolveTrackedLiveTarget(
         liveGuestUrlRef.current || pane.url,
@@ -1445,6 +1471,11 @@ export const LivePane = memo(function LivePane({
           }, 900);
         }
       }
+    };
+
+    const handleStartNavigation = (event: Event) => {
+      const navigation = event as Event & { isMainFrame?: boolean };
+      if (!isWebPane && navigation.isMainFrame) guestNavigationRef.current += 1;
     };
 
     const handleNavigate = (event: Event) => {
@@ -1572,6 +1603,7 @@ export const LivePane = memo(function LivePane({
     el.addEventListener('did-finish-load', handleFinishLoad);
     el.addEventListener('did-fail-load', handleFailLoad);
     el.addEventListener('dom-ready', handleDomReady);
+    el.addEventListener('did-start-navigation', handleStartNavigation);
     el.addEventListener('did-navigate', handleNavigate);
     el.addEventListener('did-navigate-in-page', handleNavigateInPage);
     el.addEventListener('media-started-playing', handleMediaPlay);
@@ -1591,6 +1623,7 @@ export const LivePane = memo(function LivePane({
       el.removeEventListener('did-finish-load', handleFinishLoad);
       el.removeEventListener('did-fail-load', handleFailLoad);
       el.removeEventListener('dom-ready', handleDomReady);
+      el.removeEventListener('did-start-navigation', handleStartNavigation);
       el.removeEventListener('did-navigate', handleNavigate);
       el.removeEventListener('did-navigate-in-page', handleNavigateInPage);
       el.removeEventListener('media-started-playing', handleMediaPlay);
@@ -1849,7 +1882,22 @@ export const LivePane = memo(function LivePane({
   const handleBookmarkNavigatedRoom = async () => {
     if (!activeNavigatedGuestRoom || !onBookmarkFromPane || bookmarkingRoom) return;
     const targetSnap = activeNavigatedGuestRoom;
-    const initialSlotUrl = paneUrlRef.current;
+    const getGuestUrl = () => {
+      try {
+        return webviewRef.current?.getURL() ?? '';
+      } catch {
+        return '';
+      }
+    };
+    const guestUrl = getGuestUrl();
+    if (!matchesWebviewBookmarkTarget(guestUrl, targetSnap)) return;
+    const initialBinding = paneBindingRef.current;
+    const slotIndex = initialBinding.slotIndex;
+    const slotGeneration = getPaneNavigationGeneration(slotIndex);
+    const guestGeneration = guestNavigationRef.current;
+    const isSameNavigation = () => guestNavigationRef.current === guestGeneration &&
+      getPaneNavigationGeneration(slotIndex) === slotGeneration;
+    const canBind = () => paneBindingRef.current === initialBinding && isSameNavigation() && getGuestUrl() === guestUrl;
     const titleSnap = liveGuestTitleRef.current;
     setBookmarkingRoom(true);
     try {
@@ -1866,6 +1914,7 @@ export const LivePane = memo(function LivePane({
           suggestedName = resolved.suggestedName;
         }
       }
+      if (!canBind()) return;
       const cleanGuestTitle = titleSnap
         .replace(/的小红书直播间$|的抖音直播间$|\s*-\s*小红书$/g, '')
         .trim();
@@ -1892,17 +1941,12 @@ export const LivePane = memo(function LivePane({
         groupLocked: false,
         createdAt: Date.now(),
       };
-      const currentGuestParsed = parseLiveInput(
-        liveGuestUrlRef.current || '',
-        pane.platform ?? undefined
-      );
-      const stillOnTargetRoom =
-        paneUrlRef.current === initialSlotUrl &&
-        currentGuestParsed.ok &&
-        currentGuestParsed.platform === targetSnap.platform &&
-        currentGuestParsed.roomId === targetSnap.roomId;
-      onBookmarkFromPane(newCh, stillOnTargetRoom ? pane.slotIndex : undefined);
-      showTempHint(`已收藏「${displayName}」`);
+      const result = await onBookmarkFromPane(newCh, slotIndex, canBind);
+      if (isSameNavigation()) {
+        showTempHint(result.ok
+          ? result.persisted === false ? `已添加「${displayName}」，正在重试保存` : `已收藏「${displayName}」`
+          : result.error || '收藏失败，请重试');
+      }
     } finally {
       setBookmarkingRoom(false);
     }

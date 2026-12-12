@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   clipboard,
   ClipboardItem,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
@@ -12,7 +13,6 @@ import {
   Tray,
   webContents,
 } from 'electron';
-import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -41,11 +41,12 @@ import type {
   AppSettings,
   AuthStatusMap,
   CastConfigPatch,
+  ChannelLibraryOperation,
   ChannelPlatform,
   DirectStreamRequest,
-  LiveRoomStatus,
   LiveStatusCheckItem,
   PaneSlot,
+  PlayerLiveStatusReport,
   PersistedState,
   PlatformId,
   ResolvedLiveInput,
@@ -55,7 +56,11 @@ import type {
   WindowBounds,
 } from '../shared/types';
 import { WatchStatsTracker } from '../shared/watch-stats-tracker';
+import { finishStateSaveForQuit, StatePersistence } from './state-persistence';
 import { CastServer } from './cast-server';
+import { applyAuthoritativeLibraryOperation } from './library-operation';
+import { LiveStatusCoordinator } from './live-status-coordinator';
+import { normalizeLiveTarget, projectRestrictedLiveInputFailure, requestRestrictedHttp, validateRestrictedLiveUrl, type RestrictedFetcher, type RestrictedHttpOptions } from './restricted-http';
 import { WatchStatsDiskPersistence } from './watch-stats-persistence';
 import {
   checkLiveStatuses,
@@ -63,6 +68,7 @@ import {
   enrichXiaohongshuRoomMeta,
   resolveDirectStream,
   resolveDouyuRealRid,
+  type StreamTransportOptions,
 } from './stream-extractor';
 import { DanmakuManager } from './danmaku-manager';
 import {
@@ -113,7 +119,28 @@ let currentBossShortcut = DEFAULT_BOSS_KEY_SHORTCUT;
 let latestWindowBounds: WindowBounds | undefined;
 let lastSavedState: PersistedState | null = null;
 let stateAuthority: VersionedStateAuthority | null = null;
-let saveQueue: Promise<void> = Promise.resolve();
+let pendingStateLoad: Promise<PersistedState | null> | null = null;
+const statePersistence = new StatePersistence({
+  getFilePath: getStateFilePath,
+  getLatestState: () => stateAuthority?.getState() ?? lastSavedState,
+  getWindowBounds: () => latestWindowBounds,
+  onReadOnlyRecoveryChanged: (readOnly, error) => {
+    if (readOnly) {
+      recordDiagnostic('warn', 'system', `无法读取状态文件，已保护原文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('livehub:state-read-only-recovery', readOnly);
+    }
+  },
+  onStatusChanged: (failed, error) => {
+    if (failed) {
+      recordDiagnostic('error', 'system', `状态保存失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('livehub:state-persistence-status', failed);
+    }
+  },
+});
 let beforeCloseAckResolver: (() => void) | null = null;
 const watchStatsPersistence = new WatchStatsDiskPersistence({
   getFilePath: () => getWatchStatsFilePath(),
@@ -125,7 +152,15 @@ const mainWatchStatsTracker = new WatchStatsTracker({
   isDocumentHiddenFn: () => false,
 });
 let castServer: CastServer | null = null;
-let cachedLiveStatuses: Record<string, LiveRoomStatus> = {};
+const liveStatuses = new LiveStatusCoordinator(
+  (items) => checkLiveStatuses(items, { transportPolicy: 'restricted' }),
+  (packet) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('livehub:live-statuses-sync', packet);
+    }
+    castServer?.notifyLiveStatusesUpdated(packet.statuses, packet.statusSeq);
+  }
+);
 let boundsSaveTimer: NodeJS.Timeout | null = null;
 const loginWindows = new Map<PlatformId, BrowserWindow>();
 const extraWindows = new Set<BrowserWindow>();
@@ -245,11 +280,23 @@ function createDefaultState(): PersistedState {
   };
 }
 
-async function loadPersistedState(): Promise<PersistedState> {
-  const filePath = getStateFilePath();
-  try {
-    const raw = await fs.readFile(filePath, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+function loadPersistedState(): Promise<PersistedState | null> {
+  if (stateAuthority) return Promise.resolve(stateAuthority.getState());
+  if (isQuitting) return Promise.resolve(null);
+  pendingStateLoad ??= readPersistedState().finally(() => { pendingStateLoad = null; });
+  return pendingStateLoad;
+}
+
+async function readPersistedState(): Promise<PersistedState | null> {
+  const recovering = statePersistence.isReadOnlyRecovery;
+  const authority = await statePersistence.readInitialState((raw) => {
+    const parsed = JSON.parse(raw) as Partial<PersistedState> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        (parsed.channels !== undefined && !Array.isArray(parsed.channels)) ||
+        (parsed.settings !== undefined && (!parsed.settings || typeof parsed.settings !== 'object' || Array.isArray(parsed.settings))) ||
+        (parsed.channels === undefined && parsed.settings === undefined)) {
+      throw new Error('状态文件格式无效');
+    }
     const defaults = createDefaultSettings();
     const layout = isValidLayoutMode(parsed.settings?.layout) ? parsed.settings.layout : defaults.layout;
     const stageDockCount = layout === 'stage' || parsed.settings?.stageDockCount !== undefined
@@ -266,6 +313,8 @@ async function loadPersistedState(): Promise<PersistedState> {
         }))
       : defaults.panes;
     const loaded: PersistedState = {
+      revision: parsed.revision,
+      libraryRevision: parsed.libraryRevision,
       channels: Array.isArray(parsed.channels) ? parsed.channels : SAMPLE_CHANNELS,
       settings: {
         ...defaults,
@@ -283,61 +332,45 @@ async function loadPersistedState(): Promise<PersistedState> {
         panes,
       },
     };
-    latestWindowBounds = loaded.settings.windowBounds;
-    const versioned = stateAuthority
-      ? stateAuthority.resetFromLoaded(loaded)
-      : (() => {
-          stateAuthority = new VersionedStateAuthority(loaded);
-          return stateAuthority.getState();
-        })();
-    lastSavedState = versioned;
-    return versioned;
-  } catch {
-    const fallback = createDefaultState();
-    const versioned = stateAuthority
-      ? stateAuthority.resetFromLoaded(fallback)
-      : (() => {
-          stateAuthority = new VersionedStateAuthority(fallback);
-          return stateAuthority.getState();
-        })();
-    lastSavedState = versioned;
-    return versioned;
+    return new VersionedStateAuthority(loaded);
+  }, () => new VersionedStateAuthority(createDefaultState()));
+  if (!authority || isQuitting) return null;
+
+  const loaded = authority.getState();
+  stateAuthority = authority;
+  lastSavedState = loaded;
+  latestWindowBounds = loaded.settings.windowBounds;
+  liveStatuses.setChannels(loaded.channels, false);
+  if (recovering) {
+    const settings = loaded.settings;
+    registerBossShortcut(resolveBossKeyShortcut(settings.bossKeyShortcut));
+    await castServer?.updateConfig({
+      bindAddress: settings.castBindAddress,
+      port: settings.castPort,
+      targetSlotIndex: settings.castTargetSlotIndex,
+      localSuspendOnPlaying: settings.castLocalSuspend,
+      tvDanmakuScale: settings.castDanmakuScale,
+    });
   }
+  return loaded;
 }
 
-function writeAuthoritativeStateToDisk(authoritative: PersistedState): Promise<void> {
-  const merged: PersistedState = {
-    ...authoritative,
-    settings: {
-      ...authoritative.settings,
-      ...(latestWindowBounds ? { windowBounds: latestWindowBounds } : {}),
-    },
-  };
-  lastSavedState = merged;
-  castServer?.notifyDesktopStateChanged(merged);
-  const serialized = JSON.stringify(merged, null, 2);
+function writeAuthoritativeStateToDisk(authoritative: PersistedState, notify = true): Promise<boolean> {
+  if (statePersistence.isReadOnlyRecovery) return Promise.resolve(false);
+  lastSavedState = authoritative;
+  if (notify) castServer?.notifyDesktopStateChanged(authoritative);
 
-  saveQueue = saveQueue
-    .catch(() => {})
-    .then(async () => {
-      const filePath = getStateFilePath();
-      const tmpPath = `${filePath}.tmp`;
-      await fs.mkdir(path.dirname(filePath), { recursive: true });
-      await fs.writeFile(tmpPath, serialized, 'utf-8');
-      await fs.rename(tmpPath, filePath);
-    });
-  return saveQueue;
+  return statePersistence.saveLatest();
 }
 
 function acceptDesktopSnapshot(incoming: PersistedState) {
-  if (!stateAuthority) {
-    stateAuthority = new VersionedStateAuthority(incoming);
-  }
-  return stateAuthority.acceptDesktopSnapshot(incoming);
+  return statePersistence.isReadOnlyRecovery ? undefined : stateAuthority?.acceptDesktopSnapshot(incoming);
 }
 
-async function savePersistedStateFromDesktop(incoming: PersistedState): Promise<number> {
-  const { state, revision } = acceptDesktopSnapshot(incoming);
+async function savePersistedStateFromDesktop(incoming: PersistedState): Promise<number | void> {
+  const accepted = acceptDesktopSnapshot(incoming);
+  if (!accepted) return;
+  const { state, revision } = accepted;
   await writeAuthoritativeStateToDisk(state);
   return revision;
 }
@@ -1050,7 +1083,7 @@ function createTray(): void {
 }
 
 function captureWindowBounds(): void {
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFullScreen()) return;
+  if (!stateAuthority || !mainWindow || mainWindow.isDestroyed() || mainWindow.isFullScreen()) return;
   const isMaximized = mainWindow.isMaximized();
   const b = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
   latestWindowBounds = {
@@ -1108,6 +1141,7 @@ function validateSavedBounds(saved?: WindowBounds): WindowBounds {
 async function shutdownAndExit(): Promise<void> {
   if (isQuitting) return;
   isQuitting = true;
+  statePersistence.pauseRetries();
   void cancelActiveUpdateDownload();
 
   if (boundsSaveTimer) {
@@ -1145,17 +1179,34 @@ async function shutdownAndExit(): Promise<void> {
   await mainWatchStatsTracker.flushAsync().catch(() => {});
   mainWatchStatsTracker.dispose();
 
-  const finalPersistTasks: Array<Promise<unknown>> = [watchStatsPersistence.waitForIdle()];
-  const finalAuthState = stateAuthority?.getState() ?? lastSavedState;
-  if (finalAuthState) {
-    finalPersistTasks.push(writeAuthoritativeStateToDisk(finalAuthState));
-  } else {
-    finalPersistTasks.push(saveQueue.catch(() => {}));
+  if (stateAuthority || lastSavedState || statePersistence.isReadOnlyRecovery) {
+    await finishStateSaveForQuit(statePersistence, () => {
+      const win = mainWindow;
+      return win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && !isBossHidden ? win : undefined;
+    }, async (result, parent) => {
+      const options = {
+        type: 'warning' as const,
+        title: '状态尚未保存',
+        message: result === 'timeout' ? '等待保存超时' : '无法将最新状态写入磁盘',
+        detail: '可以重试保存，或放弃本次尚未保存的改动后退出。',
+        buttons: ['重试保存', '放弃改动并退出'],
+        defaultId: 0,
+        cancelId: 0,
+      };
+      const choice = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+      return choice.response === 0;
+    });
   }
-  await Promise.race([
-    Promise.allSettled(finalPersistTasks),
-    new Promise((resolve) => setTimeout(resolve, 3000)),
-  ]);
+
+  let watchStatsTimeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      watchStatsPersistence.waitForIdle(),
+      new Promise<void>((resolve) => { watchStatsTimeout = setTimeout(resolve, 3000); }),
+    ]);
+  } finally {
+    clearTimeout(watchStatsTimeout);
+  }
 
   danmakuManager.stopAll();
   cleanupStreamExtractor();
@@ -1303,7 +1354,7 @@ function configureApplicationMenu(): void {
 }
 
 function createMainWindow(initialState: PersistedState): void {
-  const bounds = validateSavedBounds(initialState.settings.windowBounds);
+  const bounds = validateSavedBounds(latestWindowBounds ?? initialState.settings.windowBounds);
   const startDark = initialState.settings.theme === 'dark';
   playerWindowFullscreen = null;
 
@@ -1831,7 +1882,7 @@ app.whenReady().then(async () => {
   configureLiveSession();
   configureDirectStreamNetworking();
 
-  const initialState = await loadPersistedState();
+  const initialState = await loadPersistedState() ?? createDefaultState();
   await mainWatchStatsTracker.hydrate();
   if (isQuitting) return;
   currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
@@ -1841,7 +1892,6 @@ app.whenReady().then(async () => {
     distDir: path.join(__dirname, '../../dist'),
     getDevServerUrl: () => (app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL),
     getPersistedState: () => stateAuthority?.getState() ?? lastSavedState ?? initialState,
-    getLiveStatuses: () => cachedLiveStatuses,
     resolveStream: async (req) => {
       const liveSession = session.fromPartition(LIVEHUB_PARTITION);
       return resolveDirectStream({ ...req, enforcePublicStreamProbe: true }, liveSession);
@@ -1854,20 +1904,44 @@ app.whenReady().then(async () => {
       }
     },
     onRemoteCommand: (cmd) => {
-      if (!stateAuthority) {
-        stateAuthority = new VersionedStateAuthority(lastSavedState ?? initialState);
-      }
-      const { changed, state } = stateAuthority.applyRemoteCommand(cmd);
+      if (!stateAuthority || statePersistence.isReadOnlyRecovery) return { ok: false, error: '状态文件处于只读恢复模式' };
+      const { changed, ok, error, state } = stateAuthority.applyRemoteCommand(cmd);
       if (changed) {
-        void writeAuthoritativeStateToDisk(state);
+        void writeAuthoritativeStateToDisk(state, cmd.type !== 'select-slot');
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('livehub:cast-remote-cmd', cmd, state);
+        }
       }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('livehub:cast-remote-cmd', cmd, state);
-      }
+      return { ok, error };
     },
   });
 
-  ipcMain.handle('livehub:load-state', async () => loadPersistedState());
+  ipcMain.handle('livehub:load-state', async (event) => {
+    const loaded = await loadPersistedState();
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('livehub:state-persistence-status', statePersistence.hasFailed);
+      event.sender.send('livehub:state-read-only-recovery', statePersistence.isReadOnlyRecovery);
+      const packet = liveStatuses.getSnapshot();
+      if (packet.statusSeq > 0) event.sender.send('livehub:live-statuses-sync', packet);
+    }
+    return loaded;
+  });
+  ipcMain.handle('livehub:apply-library-op', (_event, op: ChannelLibraryOperation) => {
+    const authority = stateAuthority;
+    if (!authority || statePersistence.isReadOnlyRecovery) throw new Error('状态文件处于只读恢复模式');
+    if (op.type === 'enrich-channel-meta' && op.expectedTargetVersion !== undefined &&
+        !liveStatuses.isCurrentTargetVersion(op.channelId, op.expectedTargetVersion)) {
+      return { ok: false, snapshot: authority.getLibrarySnapshot(), error: '频道直播目标已变更' };
+    }
+    return applyAuthoritativeLibraryOperation(authority, op, (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('livehub:library-sync', snapshot);
+      }
+      liveStatuses.setChannels(snapshot.channels);
+    }, (changed) => changed || statePersistence.hasFailed
+      ? writeAuthoritativeStateToDisk(authority.getState(), changed)
+      : statePersistence.waitForIdle());
+  });
   ipcMain.handle('livehub:save-state', async (_event, state: PersistedState) =>
     savePersistedStateFromDesktop(state)
   );
@@ -2026,15 +2100,39 @@ const MOBILE_UA =
 
 async function resolveShortLiveInput(
   rawInput: string,
-  fallbackPlatform?: ChannelPlatform
+  fallbackPlatform?: ChannelPlatform,
+  restricted?: RestrictedHttpOptions
 ): Promise<ResolvedLiveInput> {
+  const controller = new AbortController();
+  const deadlineAt = Math.min(restricted?.deadlineAt ?? Infinity, Date.now() + (restricted?.timeoutMs ?? 7500));
+  const restrictedOptions = { ...restricted, deadlineAt };
+  const fetchRestricted: RestrictedFetcher = async (url, init, readOptions) =>
+    (await requestRestrictedHttp(url, init, { ...restrictedOptions, ...readOptions })).response;
+  const transport: StreamTransportOptions = restricted
+    ? {
+        transportPolicy: 'restricted',
+        signal: AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())),
+        restrictedFetcher: restricted.lookupAllFn || restricted.allowLoopbackForTest || restricted.maxBodyBytes
+          ? fetchRestricted : undefined,
+      }
+    : {};
   const initial = parseLiveInput(rawInput, fallbackPlatform);
+  if (initial.ok && restricted) {
+    if (!normalizeLiveTarget(initial.platform, initial.roomId)) {
+      return { ok: false, needsPlatform: false, reason: '请选择有效的直播间' };
+    }
+    try {
+      validateRestrictedLiveUrl(new URL(initial.url));
+    } catch {
+      return { ok: false, needsPlatform: false, reason: '直播链接域名不在允许范围内' };
+    }
+  }
   if (initial.ok) {
     // For Douyu vanity/short numeric room IDs (e.g. 728 -> 12821), keep user's friendly URL/roomId
     // or enrich suggestedName when available, while stream-extractor/danmaku resolve real rid automatically.
     if (initial.platform === 'douyu') {
       try {
-        const resolved = await resolveDouyuRealRid(initial.roomId);
+        const resolved = await resolveDouyuRealRid(initial.roomId, transport);
         return {
           ...initial,
           roomId: resolved.rid || initial.roomId,
@@ -2049,7 +2147,7 @@ async function resolveShortLiveInput(
     }
     if (initial.platform === 'xiaohongshu' && initial.roomId !== 'home') {
       try {
-        const enriched = await enrichXiaohongshuRoomMeta(initial.roomId, initial.url);
+        const enriched = await enrichXiaohongshuRoomMeta(initial.roomId, initial.url, transport);
         return {
           ...initial,
           ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
@@ -2071,8 +2169,7 @@ async function resolveShortLiveInput(
     };
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 7500);
+  const timeout = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
   try {
     // Follow redirects step-by-step so offline Douyin rooms don't silently lose room_id/web_rid by redirecting to live.douyin.com/
     const maxHops = 8;
@@ -2085,48 +2182,58 @@ async function resolveShortLiveInput(
     let invalidRedirect = false;
     let appSchemeTarget: URL | null = null;
 
-    for (let hop = 0; hop < maxHops; hop++) {
-      const resp = await fetch(currentUrl, {
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': MOBILE_UA,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        },
-      });
-      lastResp = resp;
-      if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get('location');
-        if (!loc) {
-          invalidRedirect = true;
-          break;
+    const headers = {
+      'User-Agent': MOBILE_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    };
+    if (restricted) {
+      const result = await requestRestrictedHttp(initial.shortUrl, { signal: controller.signal, headers }, restrictedOptions);
+      lastResp = result.response;
+      visitedUrls.splice(0, visitedUrls.length, ...result.visitedUrls);
+      currentUrl = visitedUrls.at(-1) ?? initial.shortUrl;
+      appSchemeTarget = result.appSchemeTarget;
+      invalidRedirect = !appSchemeTarget && lastResp.status >= 300 && lastResp.status < 400;
+    } else {
+      for (let hop = 0; hop < maxHops; hop++) {
+        const resp = await fetch(currentUrl, {
+          redirect: 'manual',
+          signal: controller.signal,
+          headers,
+        });
+        lastResp = resp;
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get('location');
+          if (!loc) {
+            invalidRedirect = true;
+            break;
+          }
+          try {
+            const nextParsed = new URL(loc, currentUrl);
+            if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+              appSchemeTarget = nextParsed;
+              break;
+            }
+            const nextUrl = nextParsed.toString();
+            if (seenUrls.has(nextUrl)) {
+              redirectLoopDetected = true;
+              break;
+            }
+            if (hop === maxHops - 1) {
+              redirectExhausted = true;
+              break;
+            }
+            await resp.body?.cancel().catch(() => {});
+            seenUrls.add(nextUrl);
+            visitedUrls.push(nextUrl);
+            currentUrl = nextUrl;
+            continue;
+          } catch {
+            invalidRedirect = true;
+            break;
+          }
         }
-        try {
-          const nextParsed = new URL(loc, currentUrl);
-          if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
-            appSchemeTarget = nextParsed;
-            break;
-          }
-          const nextUrl = nextParsed.toString();
-          if (seenUrls.has(nextUrl)) {
-            redirectLoopDetected = true;
-            break;
-          }
-          if (hop === maxHops - 1) {
-            redirectExhausted = true;
-            break;
-          }
-          await resp.body?.cancel().catch(() => {});
-          seenUrls.add(nextUrl);
-          visitedUrls.push(nextUrl);
-          currentUrl = nextUrl;
-          continue;
-        } catch {
-          invalidRedirect = true;
-          break;
-        }
+        break;
       }
-      break;
     }
 
     const finalUrl = currentUrl;
@@ -2165,7 +2272,7 @@ async function resolveShortLiveInput(
           isValidXiaohongshuRoomId(dlRoomId)
         ) {
           const canonicalRoomUrl = buildCanonicalUrl('xiaohongshu', dlRoomId);
-          const enriched = await enrichXiaohongshuRoomMeta(dlRoomId, canonicalRoomUrl).catch(
+          const enriched = await enrichXiaohongshuRoomMeta(dlRoomId, canonicalRoomUrl, transport).catch(
             () => null
           );
           const dlNick = (appSchemeTarget.searchParams.get('host_nickname') || '').trim();
@@ -2204,7 +2311,8 @@ async function resolveShortLiveInput(
         if (finalParsed.roomId !== 'home') {
           const enriched = await enrichXiaohongshuRoomMeta(
             finalParsed.roomId,
-            finalParsed.url
+            finalParsed.url,
+            transport
           ).catch(() => null);
           return {
             ...finalParsed,
@@ -2242,7 +2350,7 @@ async function resolveShortLiveInput(
         candidate.roomId !== 'home'
       ) {
         if (candidate.platform === 'douyu') {
-          const resolved = await resolveDouyuRealRid(candidate.roomId).catch(() => null);
+          const resolved = await resolveDouyuRealRid(candidate.roomId, transport).catch(() => null);
           const finalRid = resolved?.rid || candidate.roomId;
           return {
             ...candidate,
@@ -2274,7 +2382,7 @@ async function resolveShortLiveInput(
         htmlText.match(/\$ROOM\.room_id\s*=\s*(\d+)/)?.[1];
       const rawRid = ridFromUrl || ridFromHtml;
       if (rawRid) {
-        const resolved = await resolveDouyuRealRid(rawRid).catch(() => null);
+        const resolved = await resolveDouyuRealRid(rawRid, transport).catch(() => null);
         const finalRid = resolved?.rid || rawRid;
         return {
           ok: true,
@@ -2316,7 +2424,7 @@ async function resolveShortLiveInput(
 
       if (roomId) {
         try {
-          const infoResp = await fetch(
+          const infoResp = await (restricted ? fetchRestricted : fetch)(
             `https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id=${roomId}&app_id=1128`,
             {
               signal: controller.signal,
@@ -2401,13 +2509,34 @@ async function resolveShortLiveInput(
   }
 }
 
+async function resolveShortLiveInputRestricted(
+  rawInput: string,
+  fallbackPlatform?: ChannelPlatform,
+  options: RestrictedHttpOptions = {}
+): Promise<ResolvedLiveInput> {
+  try {
+    const result = await resolveShortLiveInput(rawInput, fallbackPlatform, options);
+    return result.ok && normalizeLiveTarget(result.platform, result.roomId)
+      ? result : projectRestrictedLiveInputFailure(result);
+  } catch {
+    return projectRestrictedLiveInputFailure({ ok: false });
+  }
+}
+
   ipcMain.handle(
     'livehub:resolve-live-input',
-    async (_event, rawInput: string, fallbackPlatform?: ChannelPlatform) =>
-      resolveShortLiveInput(rawInput, fallbackPlatform)
+    async (
+      _event, rawInput: string, fallbackPlatform?: ChannelPlatform,
+      transportPolicy?: StreamTransportOptions['transportPolicy']
+    ) => transportPolicy === 'restricted'
+      ? resolveShortLiveInputRestricted(rawInput, fallbackPlatform)
+      : resolveShortLiveInput(rawInput, fallbackPlatform)
   );
 
   ipcMain.handle('livehub:resolve-stream', async (_event, req: DirectStreamRequest) => {
+    const playerObservation = req.playerBinding && liveStatuses.capturePlayerObservation({
+      ...req.playerBinding, platform: req.platform, roomId: req.roomId,
+    });
     const liveSession = session.fromPartition(LIVEHUB_PARTITION);
     const result = await resolveDirectStream(
       { ...req, enforcePublicStreamProbe: true },
@@ -2418,16 +2547,17 @@ async function resolveShortLiveInput(
       registerStreamHost(result.flvFallbackUrl, result.referer);
       registerStreamHost(result.hlsUrl, result.referer);
     }
-    return result;
+    return playerObservation ? { ...result, playerObservation } : result;
+  });
+
+  ipcMain.handle('livehub:report-player-live-status', (_event, report: PlayerLiveStatusReport) => {
+    if (report && typeof report === 'object') liveStatuses.reportPlayerStatus(report);
   });
 
   ipcMain.handle(
     'livehub:check-live-statuses',
     async (_event, items: LiveStatusCheckItem[]) => {
-      const res = await checkLiveStatuses(items);
-      cachedLiveStatuses = { ...cachedLiveStatuses, ...res };
-      castServer?.notifyLiveStatusesUpdated(res);
-      return res;
+      return Array.isArray(items) ? liveStatuses.refresh(items.map(({ id }) => id)) : {};
     }
   );
 
@@ -2441,14 +2571,21 @@ async function resolveShortLiveInput(
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
+    if (!stateAuthority || statePersistence.isReadOnlyRecovery) return castServer.getStatus();
     if (!desktopState) return castServer.updateConfig(patch || {});
 
     // 先更新权威窗格，再切换运行中的投屏目标，避免从交换前的槽位解析直播。
-    const { state } = acceptDesktopSnapshot(desktopState);
+    const accepted = acceptDesktopSnapshot(desktopState);
+    if (!accepted) return castServer.getStatus();
+    const { state } = accepted;
     await Promise.all([
       castServer.updateConfig({ ...patch, targetSlotIndex: state.settings.castTargetSlotIndex }),
       writeAuthoritativeStateToDisk(state),
     ]);
+    return castServer.getStatus();
+  });
+  ipcMain.handle('livehub:cast-refresh-pad-qr', () => {
+    if (!castServer) throw new Error('Cast server not initialized');
     return castServer.getStatus();
   });
   ipcMain.handle('livehub:cast-refresh-remote-qr', () => {
