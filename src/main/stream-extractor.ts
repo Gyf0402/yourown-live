@@ -147,27 +147,46 @@ interface DouyuBetardRoom {
   cate_name?: string;
 }
 
+export async function withRequestDeadline<T>(
+  timeoutMs: number,
+  request: (signal: AbortSignal) => Promise<T>,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  const controller = new AbortController();
+  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+  signal.throwIfAborted();
+  const timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([request(signal), cancelled]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+    controller.abort();
+  }
+}
+
 async function fetchDouyuBetard(
   rid: string,
   extraHeaders: Record<string, string> = {},
-  liveSession?: Session
+  liveSession?: Session,
+  parentSignal?: AbortSignal
 ): Promise<DouyuBetardRoom | null> {
   try {
     const url = `https://www.douyu.com/betard/${encodeURIComponent(rid)}`;
-    const resp = liveSession
-      ? await sessionFetchWithTimeout(liveSession, url, 5500)
-      : await fetchWithTimeout(
-          url,
-          {
-            headers: {
-              'User-Agent': DESKTOP_UA,
-              Referer: `https://www.douyu.com/${rid}`,
-              ...extraHeaders,
-            },
-          },
-          5500
-        );
-    const text = await resp.text();
+    const text = await withRequestDeadline(5500, async signal => {
+      const resp = liveSession
+        ? await sessionFetchForPlatform(liveSession, url, { signal })
+        : await fetchFromPlatform(url, {
+            headers: { 'User-Agent': DESKTOP_UA, Referer: `https://www.douyu.com/${rid}`, ...extraHeaders },
+            signal,
+          });
+      return await resp.text();
+    }, parentSignal);
     if (!text.trim().startsWith('{')) return null;
     const json = JSON.parse(text) as { room?: DouyuBetardRoom; game?: { tag_name?: string } };
     if (!json?.room?.room_id) return null;
@@ -176,15 +195,16 @@ async function fetchDouyuBetard(
     }
     return json.room;
   } catch {
+    parentSignal?.throwIfAborted();
     return null;
   }
 }
 
 export function resolveDouyuRealRid(rawRoomId: string, options: StreamTransportOptions = {}) {
-  return withTransport(options, () => resolveDouyuRealRidInternal(rawRoomId));
+  return withTransport(options, () => resolveDouyuRealRidInternal(rawRoomId, options.signal));
 }
 
-async function resolveDouyuRealRidInternal(rawRoomId: string): Promise<{
+async function resolveDouyuRealRidInternal(rawRoomId: string, signal?: AbortSignal): Promise<{
   rid: string;
   room?: DouyuBetardRoom | null;
 }> {
@@ -193,12 +213,12 @@ async function resolveDouyuRealRidInternal(rawRoomId: string): Promise<{
   const cacheKey = transportKey(clean.toLowerCase());
   const cached = douyuRidCache.get(cacheKey);
   if (cached) {
-    const room = await fetchDouyuBetard(cached);
+    const room = await fetchDouyuBetard(cached, {}, undefined, signal);
     return { rid: cached, room };
   }
 
   // 1. Try betard directly (works for standard numeric room IDs like 9999, 288016)
-  const directRoom = await fetchDouyuBetard(clean);
+  const directRoom = await fetchDouyuBetard(clean, {}, undefined, signal);
   if (directRoom?.room_id) {
     const realRid = String(directRoom.room_id);
     douyuRidCache.set(cacheKey, realRid);
@@ -207,27 +227,24 @@ async function resolveDouyuRealRidInternal(rawRoomId: string): Promise<{
 
   // 2. Fallback to m.douyu.com/{id} — resolves vanity short IDs (e.g. 728 -> 12821, 2222 -> 4615502) & slugs
   try {
-    const mResp = await fetchWithTimeout(
-      `https://m.douyu.com/${encodeURIComponent(clean)}`,
-      {
-        headers: {
-          'User-Agent': MOBILE_UA,
-          Referer: 'https://m.douyu.com/',
-        },
-      },
-      6500
-    );
-    const html = await mResp.text();
+    const html = await withRequestDeadline(6500, async requestSignal => {
+      const resp = await fetchFromPlatform(`https://m.douyu.com/${encodeURIComponent(clean)}`, {
+        headers: { 'User-Agent': MOBILE_UA, Referer: 'https://m.douyu.com/' },
+        signal: requestSignal,
+      });
+      return await resp.text();
+    }, signal);
     const match =
       html.match(/"rid"\s*:\s*(\d+)/) ||
       html.match(/room_id["']?\s*[:=]\s*["']?(\d+)/);
     if (match?.[1]) {
       const realRid = match[1];
+      const room = await fetchDouyuBetard(realRid, {}, undefined, signal);
       douyuRidCache.set(cacheKey, realRid);
-      const room = await fetchDouyuBetard(realRid);
       return { rid: realRid, room };
     }
   } catch {
+    signal?.throwIfAborted();
     // Ignore mobile page lookup errors
   }
 
@@ -847,23 +864,20 @@ async function sessionFetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const transport = extractorTransport.getStore();
-    if (transport) {
-      const headers = new Headers(init.headers);
-      headers.delete('cookie');
-      const cookies = await liveSession.cookies.get({ url });
-      const cookie = cookies.map(({ name, value }) => `${name}=${value}`).join('; ');
-      if (cookie) headers.set('cookie', cookie);
-      return await fetchFromPlatform(url, { ...init, headers, signal: controller.signal });
-    }
-    return await liveSession.fetch(url, {
-      ...init,
-      credentials: 'include',
-      signal: controller.signal,
-    });
+    return await sessionFetchForPlatform(liveSession, url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function sessionFetchForPlatform(liveSession: Session, url: string, init: RequestInit): Promise<Response> {
+  if (!extractorTransport.getStore()) return liveSession.fetch(url, { ...init, credentials: 'include' });
+  const headers = new Headers(init.headers);
+  headers.delete('cookie');
+  const cookies = await liveSession.cookies.get({ url });
+  const cookie = cookies.map(({ name, value }) => `${name}=${value}`).join('; ');
+  if (cookie) headers.set('cookie', cookie);
+  return fetchFromPlatform(url, { ...init, headers });
 }
 
 function resolveBilibiliCategory(info?: {

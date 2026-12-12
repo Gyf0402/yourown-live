@@ -112,6 +112,8 @@ const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0';
 
 let mainWindow: BrowserWindow | null = null;
+let mainFrameNavGeneration = 0;
+let mainFrameSendValidity = new AbortController();
 let playerWindowFullscreen: 'active' | 'leaving' | 'reentering' | null = null;
 let tray: Tray | null = null;
 let isBossHidden = false;
@@ -200,6 +202,12 @@ subscribeDiagnostics((entry) => {
     mainWindow.webContents.send('livehub:diagnostic-log', entry);
   }
 });
+
+function invalidateMainFrameSends(): void {
+  mainFrameNavGeneration++;
+  mainFrameSendValidity.abort();
+  mainFrameSendValidity = new AbortController();
+}
 
 function emitWatchStatsSnapshotToRenderer(force = false): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1505,23 +1513,11 @@ function createMainWindow(initialState: PersistedState): void {
     }
   });
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-  if (devServerUrl) {
-    void mainWindow.loadURL(devServerUrl).catch((err) => {
-      console.error('[YourOwn Live] loadURL failed:', err);
-    });
-  } else {
-    void mainWindow
-      .loadFile(path.join(__dirname, '../../dist/index.html'))
-      .catch((err) => {
-        console.error('[YourOwn Live] loadFile failed:', err);
-      });
-  }
-
   mainWindow.webContents.on(
     'did-start-navigation',
-    (_event, _url, isInPlace, isMainFrame) => {
-      if (isMainFrame && !isInPlace) {
+    (details, _url, isInPlace, isMainFrame) => {
+      if ((details.isMainFrame ?? isMainFrame) && !(details.isSameDocument ?? isInPlace)) {
+        invalidateMainFrameSends();
         mainWatchStatsTracker.clearInactiveSlotsFrom(0);
         danmakuManager.releaseDesktopLeases();
       }
@@ -1529,6 +1525,7 @@ function createMainWindow(initialState: PersistedState): void {
   );
 
   mainWindow.webContents.on('render-process-gone', () => {
+    invalidateMainFrameSends();
     mainWatchStatsTracker.clearInactiveSlotsFrom(0);
     danmakuManager.releaseDesktopLeases();
   });
@@ -1544,6 +1541,7 @@ function createMainWindow(initialState: PersistedState): void {
   });
 
   mainWindow.on('closed', () => {
+    invalidateMainFrameSends();
     mainWatchStatsTracker.clearInactiveSlotsFrom(0);
     danmakuManager.releaseDesktopLeases();
     mainWindow = null;
@@ -1551,6 +1549,19 @@ function createMainWindow(initialState: PersistedState): void {
       void shutdownAndExit();
     }
   });
+
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devServerUrl) {
+    void mainWindow.loadURL(devServerUrl).catch((err) => {
+      console.error('[YourOwn Live] loadURL failed:', err);
+    });
+  } else {
+    void mainWindow
+      .loadFile(path.join(__dirname, '../../dist/index.html'))
+      .catch((err) => {
+        console.error('[YourOwn Live] loadFile failed:', err);
+      });
+  }
 }
 
 app.on('web-contents-created', (_event, contents) => {
@@ -2695,7 +2706,12 @@ async function resolveShortLiveInputRestricted(
       ) {
         return { ok: false, error: '无法发送这条弹幕' };
       }
-      return danmakuManager.sendDanmaku(platform, roomId, text);
+      const navigationGeneration = mainFrameNavGeneration;
+      return danmakuManager.sendDanmaku(platform, roomId, text, {
+        isStillValid: () => !isQuitting && mainWindow?.webContents === event.sender &&
+          navigationGeneration === mainFrameNavGeneration,
+        signal: mainFrameSendValidity.signal,
+      });
     }
   );
 

@@ -648,6 +648,30 @@ export interface CastStreamDescriptor {
   danmakuSupported: boolean;
 }
 
+export type PadSnapshot = Pick<CastStreamDescriptor,
+  'slotIndex' | 'status' | 'error' | 'platform' | 'roomId' | 'title' | 'container' | 'codec' |
+  'loaderType' | 'flvProxyUrl' | 'flvFallbackProxyUrl' | 'flvFallbackQualityId' | 'hlsProxyUrl' |
+  'qualities' | 'lines' | 'danmakuSupported'
+> & {
+  mediaEpoch: number;
+  playRef?: PadSlotPlayRef;
+  channelId?: string;
+  danmakuEnabled: boolean;
+  playbackIntent: 'active' | 'suspended';
+  danmakuLeaseGeneration?: number;
+  danmakuDeliveryRoomKey?: string;
+};
+
+export type PadDanmakuEventFrame = {
+  slotIndex: number;
+  leaseGeneration: number;
+  deliveryRoomKey: string;
+} & (
+  | { type: 'PAD_DANMAKU_BATCH'; platform: PlatformId; roomId: string; batch: DanmakuMessage[] }
+  | { type: 'PAD_DANMAKU_STATUS'; status: DanmakuStatusEvent }
+  | { type: 'PAD_SUPERCHAT_EVENT'; event: SuperChatEvent }
+);
+
 export interface CastTvSettingsSnapshot {
   muted: boolean;
   volume: number;

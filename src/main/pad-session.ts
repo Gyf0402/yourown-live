@@ -1,12 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import type WebSocket from 'ws';
-import { isLivePlatform, isValidLiveRoomId, PLATFORM_LIST, supportsDirectDanmaku } from '../shared/platforms';
+import {
+  getDirectDanmakuMaxLength, isLivePlatform, isValidLiveRoomId, PLATFORM_LIST,
+  supportsDirectDanmaku, supportsDirectDanmakuSend,
+} from '../shared/platforms';
 import type {
-  CastStreamDescriptor, ChannelPlatform, DirectStreamRequest, DirectStreamResult,
-  LibrarySyncSnapshot, LiveRoomStatus, PadPlatformAuthSummary, PadSlotPlayRef, PersistedState,
-  PlatformId, StreamOptionItem,
+  ChannelPlatform, DanmakuMessage, DanmakuStatusEvent, DirectStreamRequest, DirectStreamResult,
+  LibrarySyncSnapshot, LiveRoomStatus, PadDanmakuEventFrame, PadPlatformAuthSummary, PadSlotPlayRef,
+  PadSnapshot, PersistedState, PlatformId, SendDanmakuResult, StreamOptionItem, SuperChatEvent,
+  SuperChatSnapshot,
 } from '../shared/types';
 import type { CastStreamProxy } from './cast-stream-proxy';
+import type { DanmakuLeaseBinding, DanmakuLeaseDescriptor, DanmakuManager } from './danmaku-manager';
 import { projectPadChannelItem } from './pad-projection';
 import { normalizeLiveTarget } from './restricted-http';
 
@@ -29,17 +34,7 @@ type Selection = {
   disableHevc?: boolean;
   preferHls?: boolean;
 };
-type PadSnapshot = Pick<CastStreamDescriptor,
-  'slotIndex' | 'status' | 'error' | 'platform' | 'roomId' | 'title' | 'container' | 'codec' |
-  'loaderType' | 'flvProxyUrl' | 'flvFallbackProxyUrl' | 'flvFallbackQualityId' | 'hlsProxyUrl' |
-  'qualities' | 'lines' | 'danmakuSupported'
-> & {
-  mediaEpoch: number;
-  playRef?: PadSlotPlayRef;
-  channelId?: string;
-  danmakuEnabled: boolean;
-  playbackIntent: 'active' | 'suspended';
-};
+export const padDanmakuLeaseId = (deviceId: string, slotIndex: number) => `pad:${deviceId}:slot-${slotIndex}`;
 
 interface PadSlotRuntime {
   snapshot: PadSnapshot;
@@ -48,6 +43,10 @@ interface PadSlotRuntime {
   slotIntentToken: number;
   ticketIds: string[];
   leaseRoom?: string;
+  danmakuBinding?: DanmakuLeaseBinding;
+  danmakuStatus?: DanmakuStatusEvent;
+  sendValidity?: AbortController;
+  pendingRoomSwitch?: number;
   downgrade?: { ownerGen: number; slotIntentToken: number; mediaEpoch: number };
 }
 
@@ -65,6 +64,7 @@ interface PadDevice {
   roomRefs: Map<string, RoomRefEntry>;
   pipeline: Pipeline;
   restoreQueue?: Array<{ slotIndex: number; intent: number; command: Frame }>;
+  nextDanmakuSendAt?: number;
 }
 
 export interface PadSessionOptions {
@@ -74,8 +74,15 @@ export interface PadSessionOptions {
   getLiveStatuses?: () => Record<string, LiveRoomStatus>;
   getAuthSummary?: () => Promise<PadPlatformAuthSummary>;
   onStatusChanged?: (deviceId: string, connected: boolean) => void;
-  acquireDanmaku?: (deviceId: string, slotIndex: number, platform: PlatformId, roomId: string) => void;
+  // 新租约在此调用返回前发布绑定，连接状态可以紧接着同步投递。
+  acquireDanmaku?: (
+    deviceId: string, slotIndex: number, platform: PlatformId, roomId: string,
+    publishBinding: (binding: DanmakuLeaseBinding) => void
+  ) => void;
   releaseDanmaku?: (deviceId: string, slotIndex: number) => void;
+  getDanmakuSnapshot?: DanmakuManager['getLeaseSuperChatSnapshot'];
+  sendDanmaku?: DanmakuManager['sendDanmaku'];
+  sendMinIntervalMs?: number;
   disconnectGraceMs?: number;
   pingIntervalMs?: number;
 }
@@ -160,6 +167,7 @@ export class PadSessionController {
       dev.welcomed = false;
       dev.restoreQueue = undefined;
       dev.ownerGen++;
+      this.invalidateOwnerSends(dev);
       const grace = this.options.disconnectGraceMs ?? 15_000;
       dev.resumeUntil = Date.now() + grace;
       dev.disconnectGraceTimer = setTimeout(() => {
@@ -222,6 +230,7 @@ export class PadSessionController {
       dev.pipeline = pipeline;
       dev.restoreQueue = undefined;
       dev.welcomed = false;
+      this.invalidateOwnerSends(dev);
       this.devices.set(deviceId, dev);
       onHelloAccepted?.();
       if (previous) displace(previous, 'replaced-by-new-tab');
@@ -255,6 +264,21 @@ export class PadSessionController {
         statusSeq: this.statusSeq, liveStatuses: this.projectStatuses(), authSummary,
         slots: dev.slots.map(s => s.snapshot),
       });
+      for (const slot of dev.slots) {
+        if (!slot.danmakuBinding) continue;
+        const { slotIndex } = slot.snapshot;
+        const { leaseGeneration, deliveryRoomKey } = slot.danmakuBinding;
+        if (slot.danmakuStatus) this.emitDanmakuFrame(dev, {
+          type: 'PAD_DANMAKU_STATUS', slotIndex, leaseGeneration, deliveryRoomKey, status: slot.danmakuStatus,
+        });
+        const { snapshot } = this.getSuperChatSnapshot(deviceId, slotIndex);
+        if (!snapshot) continue;
+        const { roomKey, platform, revision } = snapshot;
+        this.emitDanmakuFrame(dev, {
+          type: 'PAD_SUPERCHAT_EVENT', slotIndex, leaseGeneration, deliveryRoomKey,
+          event: { slotIndex, leaseGeneration, deliveryRoomKey, platform, roomKey, revision, resyncRequired: true },
+        });
+      }
       if (authVersion !== this.authSeq) void this.notifyAuthStatusChanged();
       dev.restoreQueue = restore.map((item: Frame & { slotIndex: number }) => ({
         slotIndex: item.slotIndex, intent: dev.slots[item.slotIndex].slotIntentToken,
@@ -344,6 +368,7 @@ export class PadSessionController {
         dev.roomRefs.set(roomRef, { platform, roomId, internalRoomUrl, expiresAt: Date.now() + ROOM_REF_TTL });
         const playRef: PadSlotPlayRef = { kind: 'room', platform, roomId, roomRef };
         slot.target = { platform, roomId, playRef, title: target.title };
+        if (slot.leaseRoom) slot.leaseRoom = `${platform}:${roomId.toLowerCase()}`;
         slot.snapshot = { ...view, channelId: undefined, playRef };
         this.emitSlot(dev, slot);
       }
@@ -402,15 +427,112 @@ export class PadSessionController {
     });
   }
 
+  private emitDanmakuFrame(dev: PadDevice, frame: PadDanmakuEventFrame) {
+    if (dev.welcomed) send(dev.activeWs, frame);
+  }
+
+  private getDanmakuRecipient(lease: DanmakuLeaseDescriptor, leaseGeneration: number, deliveryRoomKey: string) {
+    if (lease.kind !== 'cast' || !lease.receiverId || !isPadSlotIndex(lease.slotIndex) ||
+        lease.leaseId !== padDanmakuLeaseId(lease.receiverId, lease.slotIndex)) return;
+    const dev = this.devices.get(lease.receiverId);
+    if (!dev) return;
+    const slot = dev.slots[lease.slotIndex];
+    const binding = slot.danmakuBinding;
+    if (binding?.leaseGeneration !== leaseGeneration || binding.deliveryRoomKey !== deliveryRoomKey) return;
+    return { dev, slot };
+  }
+
+  public handleDanmakuBatch(
+    lease: DanmakuLeaseDescriptor, leaseGeneration: number, deliveryRoomKey: string, batch: DanmakuMessage[]
+  ) {
+    const recipient = this.getDanmakuRecipient(lease, leaseGeneration, deliveryRoomKey);
+    const { platform, roomId } = recipient?.slot.snapshot ?? {};
+    if (!recipient || !platform || !roomId) return;
+    this.emitDanmakuFrame(recipient.dev, {
+      type: 'PAD_DANMAKU_BATCH', slotIndex: lease.slotIndex, leaseGeneration, deliveryRoomKey,
+      platform, roomId, batch,
+    });
+  }
+
+  public handleDanmakuStatus(
+    lease: DanmakuLeaseDescriptor, leaseGeneration: number, deliveryRoomKey: string, status: DanmakuStatusEvent
+  ) {
+    const recipient = this.getDanmakuRecipient(lease, leaseGeneration, deliveryRoomKey);
+    if (!recipient) return;
+    recipient.slot.danmakuStatus = status;
+    this.emitDanmakuFrame(recipient.dev, {
+      type: 'PAD_DANMAKU_STATUS', slotIndex: lease.slotIndex, leaseGeneration, deliveryRoomKey, status,
+    });
+  }
+
+  public handleSuperChatEvent(
+    lease: DanmakuLeaseDescriptor, leaseGeneration: number, deliveryRoomKey: string, event: SuperChatEvent
+  ) {
+    const recipient = this.getDanmakuRecipient(lease, leaseGeneration, deliveryRoomKey);
+    if (recipient) this.emitDanmakuFrame(recipient.dev, {
+      type: 'PAD_SUPERCHAT_EVENT', slotIndex: lease.slotIndex, leaseGeneration, deliveryRoomKey, event,
+    });
+  }
+
+  public getSuperChatSnapshot(
+    deviceId: string, slotIndex: number, leaseGen?: string, roomKey?: string
+  ): { snapshot: SuperChatSnapshot | null; stale?: true } {
+    const binding = this.devices.get(deviceId)?.slots[slotIndex]?.danmakuBinding;
+    if ((leaseGen !== undefined && (!binding || String(binding.leaseGeneration) !== leaseGen)) ||
+        (roomKey !== undefined && binding?.deliveryRoomKey !== roomKey)) {
+      return { stale: true, snapshot: null };
+    }
+    if (!binding) return { snapshot: null };
+    const snapshot = this.options.getDanmakuSnapshot?.(padDanmakuLeaseId(deviceId, slotIndex));
+    if (snapshot?.slotIndex !== slotIndex || snapshot.leaseGeneration !== binding.leaseGeneration ||
+        snapshot.deliveryRoomKey !== binding.deliveryRoomKey) {
+      return { stale: true, snapshot: null };
+    }
+    return { snapshot };
+  }
+
   private syncLease(dev: PadDevice, slot: PadSlotRuntime) {
     const view = slot.snapshot;
-    const key = view.status === 'live' && view.danmakuEnabled && view.danmakuSupported
-      ? `${view.platform}:${view.roomId}` : undefined;
-    if (slot.leaseRoom === key) return;
-    if (slot.leaseRoom) this.options.releaseDanmaku?.(dev.deviceId, view.slotIndex);
-    slot.leaseRoom = key;
-    if (key && view.platform && view.roomId) {
-      this.options.acquireDanmaku?.(dev.deviceId, view.slotIndex, view.platform, view.roomId);
+    const { platform, roomId, slotIndex } = view;
+    // 换票时解析器可能补全规范房号，租约仍跟随同一个播放目标。
+    const key = view.status === 'live' && view.danmakuEnabled && view.danmakuSupported && platform && roomId
+      ? `${platform}:${(slot.target?.roomId ?? roomId).toLowerCase()}` : undefined;
+    if (slot.leaseRoom !== key) {
+      this.releaseSlotLease(dev, slot);
+      slot.leaseRoom = key;
+      if (key && platform && roomId) {
+        this.options.acquireDanmaku?.(dev.deviceId, slotIndex, platform, roomId, binding => {
+          if (slot.snapshot !== view || slot.leaseRoom !== key || this.devices.get(dev.deviceId) !== dev) return;
+          slot.danmakuBinding = binding;
+          view.danmakuLeaseGeneration = binding.leaseGeneration;
+          view.danmakuDeliveryRoomKey = binding.deliveryRoomKey;
+          this.emitSlot(dev, slot);
+        });
+        if (slot.danmakuBinding) return;
+      }
+    }
+    view.danmakuLeaseGeneration = slot.danmakuBinding?.leaseGeneration;
+    view.danmakuDeliveryRoomKey = slot.danmakuBinding?.deliveryRoomKey;
+    this.emitSlot(dev, slot);
+  }
+
+  private releaseSlotLease(dev: PadDevice, slot: PadSlotRuntime) {
+    // 释放时管理器会同步发送终止状态，旧绑定需要保留到回调返回。
+    if (slot.leaseRoom) this.options.releaseDanmaku?.(dev.deviceId, slot.snapshot.slotIndex);
+    slot.leaseRoom = undefined;
+    slot.danmakuBinding = undefined;
+    slot.danmakuStatus = undefined;
+  }
+
+  private invalidateSlotSends(slot: PadSlotRuntime) {
+    slot.sendValidity?.abort();
+    slot.sendValidity = undefined;
+  }
+
+  private invalidateOwnerSends(dev: PadDevice) {
+    for (const slot of dev.slots) {
+      slot.pendingRoomSwitch = undefined;
+      this.invalidateSlotSends(slot);
     }
   }
 
@@ -420,13 +542,16 @@ export class PadSessionController {
   }
 
   private clearSlot(dev: PadDevice, slot: PadSlotRuntime) {
+    this.invalidateSlotSends(slot);
+    slot.pendingRoomSwitch = undefined;
+    this.releaseSlotLease(dev, slot);
     this.revokeMedia(slot);
     slot.slotIntentToken++;
     slot.target = undefined;
     slot.selection = {};
     slot.snapshot = emptySlot(slot.snapshot.slotIndex, slot.snapshot.mediaEpoch + 1).snapshot;
     slot.downgrade = undefined;
-    this.syncLease(dev, slot);
+    this.emitSlot(dev, slot);
   }
 
   public revokeDevice(deviceId: string) {
@@ -453,18 +578,18 @@ export class PadSessionController {
     const serverGen = this.serverGen;
     const currentOwner = () => this.serverGen === serverGen && this.devices.get(deviceId) === dev &&
       dev.ownerGen === ownerGen && dev.activeOwnerId === activeOwnerId && dev.activeWs === ws && ws?.readyState === 1;
-    const ack = (error?: string) => {
+    const ackResult = ({ ok, error, needsLogin }: SendDanmakuResult) => {
       if (!currentOwner()) return;
       const cmdId = safePadText(msg.cmdId) ? msg.cmdId : undefined;
-      send(ws, { type: 'PAD_ACK', cmdId, ok: !error, error });
+      send(ws, { type: 'PAD_ACK', cmdId, ok, ...(error ? { error } : {}), ...(needsLogin ? { needsLogin: true } : {}) });
     };
+    const ack = (error?: string) => ackResult({ ok: !error, error });
     const { slotIndex, type } = msg;
     if (!isPadSlotIndex(slotIndex)) return ack('无效的画面编号');
     const slot = dev.slots[slotIndex];
     const view = slot.snapshot;
     if (type === 'PAD_CLOSE_SLOT') {
       this.clearSlot(dev, slot);
-      this.emitSlot(dev, slot);
       this.options.onStatusChanged?.(deviceId, true);
       return ack();
     }
@@ -492,11 +617,12 @@ export class PadSessionController {
         if (typeof msg.enabled !== 'boolean') return ack('无效的弹幕设置');
         view.danmakuEnabled = msg.enabled;
         this.syncLease(dev, slot);
-        this.emitSlot(dev, slot);
         return ack();
       }
       if (type === 'PAD_SET_PLAYBACK_INTENT' && msg.mode === 'suspended') {
         slot.slotIntentToken++;
+        slot.pendingRoomSwitch = undefined;
+        this.invalidateSlotSends(slot);
         this.revokeMedia(slot);
         slot.snapshot = {
           ...view, playbackIntent: 'suspended',
@@ -508,9 +634,27 @@ export class PadSessionController {
       if (type !== 'PAD_SET_PLAYBACK_INTENT' && view.playbackIntent !== 'active') return ack('画面已暂停');
       selection = { ...slot.selection };
       switch (type) {
-        case 'PAD_SEND_DANMAKU':
-          if (view.status !== 'live') return ack('画面未在直播');
-          return ack('弹幕发送通道待 Wave 3 启用');
+        case 'PAD_SEND_DANMAKU': {
+          const { platform, roomId, mediaEpoch: expectedEpoch } = view;
+          if (view.status !== 'live' || !platform || !roomId) return ack('画面未在直播');
+          if (slot.pendingRoomSwitch !== undefined) return ack('画面已变更');
+          if (!supportsDirectDanmakuSend(platform)) return ack('当前平台不支持直连发送弹幕');
+          const { sendDanmaku } = this.options;
+          if (!sendDanmaku) return ack('弹幕发送通道待 Wave 3 启用');
+          const text = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim() : '';
+          if (!text) return ack('弹幕内容不能为空');
+          const maxLength = getDirectDanmakuMaxLength(platform);
+          if (text.length > maxLength) return ack(`单条弹幕长度不能超过 ${maxLength} 字`);
+          const now = Date.now();
+          if (now < (dev.nextDanmakuSendAt ?? 0)) return ack('发送过于频繁，请稍候');
+          dev.nextDanmakuSendAt = now + (this.options.sendMinIntervalMs ?? 1200);
+          const { signal } = slot.sendValidity ??= new AbortController();
+          const isStillValid = () => currentOwner() && slot.snapshot.status === 'live' &&
+            slot.snapshot.playbackIntent === 'active' && slot.pendingRoomSwitch === undefined &&
+            slot.snapshot.mediaEpoch === expectedEpoch && slot.snapshot.platform === platform &&
+            slot.snapshot.roomId === roomId;
+          return ackResult(await sendDanmaku(platform, roomId, text, { isStillValid, signal }));
+        }
         case 'PAD_SET_PLAYBACK_INTENT':
           if (msg.mode !== 'active') return ack('无效的播放意图');
           break;
@@ -554,6 +698,9 @@ export class PadSessionController {
       return ack('正在解析的画面过多，请稍后重试');
     }
     const intent = ++slot.slotIntentToken;
+    const switchingRoom = slot.target && (target.platform !== slot.target.platform || target.roomId !== slot.target.roomId);
+    slot.pendingRoomSwitch = switchingRoom ? intent : undefined;
+    if (switchingRoom) this.invalidateSlotSends(slot);
     const downgrade = downgradeRequested ? { ownerGen, slotIntentToken: intent, mediaEpoch: view.mediaEpoch } : undefined;
     if (downgrade) slot.downgrade = downgrade;
     const current = () => currentOwner() && intent === slot.slotIntentToken;
@@ -660,15 +807,16 @@ export class PadSessionController {
         ? { platform, roomId, playRef, title: latest.title }
         : latest;
       slot.selection = selection;
+      this.invalidateSlotSends(slot);
       slot.snapshot = next;
       slot.downgrade = undefined;
       if (!current()) return;
       this.syncLease(dev, slot);
       if (!current()) return;
-      this.emitSlot(dev, slot);
       this.options.onStatusChanged?.(deviceId, true);
       ack(next.error);
     } finally {
+      if (slot.pendingRoomSwitch === intent) slot.pendingRoomSwitch = undefined;
       if (downgrade && !currentOwner() && slot.downgrade?.slotIntentToken === intent) slot.downgrade = undefined;
       this.globalExtractions--;
       const remaining = this.extractions.get(deviceId)! - 1;

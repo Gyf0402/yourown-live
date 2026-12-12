@@ -43,7 +43,7 @@ import type {
 import type { WatchStatsTracker } from '../shared/watch-stats-tracker';
 import { CastStreamProxy, type CastStreamProxyOptions } from './cast-stream-proxy';
 import type { DanmakuManager } from './danmaku-manager';
-import { MAX_PAIRED_PADS, PadSessionController, safePadText, type PadSessionOptions } from './pad-session';
+import { MAX_PAIRED_PADS, PadSessionController, padDanmakuLeaseId, safePadText, type PadSessionOptions } from './pad-session';
 import { projectPadChannelItem } from './pad-projection';
 import { normalizeLiveTarget } from './restricted-http';
 import { recordDiagnostic } from './diagnostics';
@@ -152,7 +152,9 @@ export interface CastServerDeps {
   refreshLiveStatuses?: (channelIds?: string[]) => Promise<unknown>;
   getAuthSummary?: PadSessionOptions['getAuthSummary'];
   padFirstConnectGraceMs?: number;
-  padSessionOptions?: Pick<PadSessionOptions, 'pingIntervalMs' | 'disconnectGraceMs' | 'acquireDanmaku' | 'releaseDanmaku'>;
+  padSessionOptions?: Pick<PadSessionOptions,
+    'pingIntervalMs' | 'disconnectGraceMs' | 'acquireDanmaku' | 'releaseDanmaku' | 'sendMinIntervalMs'
+  >;
   danmakuManager: DanmakuManager;
   watchStatsTracker: WatchStatsTracker;
   onStatusChanged?: (status: CastServerStatus) => void;
@@ -294,6 +296,15 @@ export class CastServer {
     this.deps = deps;
     this.streamProxy = new CastStreamProxy(deps.proxyOptions);
     this.padSessions = new PadSessionController({
+      acquireDanmaku: (deviceId, slotIndex, platform, roomId, publishBinding) => {
+        void deps.danmakuManager.acquireLease({
+          leaseId: padDanmakuLeaseId(deviceId, slotIndex),
+          kind: 'cast', receiverId: deviceId, slotIndex, includeSelfMark: true, structuredSuperChat: true,
+        }, platform, roomId, false, publishBinding);
+      },
+      releaseDanmaku: (deviceId, slotIndex) => deps.danmakuManager.releaseLease?.(padDanmakuLeaseId(deviceId, slotIndex)),
+      getDanmakuSnapshot: leaseId => deps.danmakuManager.getLeaseSuperChatSnapshot(leaseId),
+      sendDanmaku: (platform, roomId, text, options) => deps.danmakuManager.sendDanmaku(platform, roomId, text, options),
       ...deps.padSessionOptions,
       streamProxy: this.streamProxy,
       resolveStream: deps.resolveStream,
@@ -328,6 +339,9 @@ export class CastServer {
       emitCastBatch: (receiverId, roomKey, batch) =>
         this.handleCastDanmakuBatch(receiverId, roomKey, batch),
       emitCastStatus: (receiverId, ev) => this.handleCastDanmakuStatus(receiverId, ev),
+      emitCastLeaseBatch: (...args) => this.padSessions.handleDanmakuBatch(...args),
+      emitCastLeaseStatus: (...args) => this.padSessions.handleDanmakuStatus(...args),
+      emitCastSuperChat: (...args) => this.padSessions.handleSuperChatEvent(...args),
     });
   }
 
@@ -697,7 +711,7 @@ export class CastServer {
     this.streamProxy.revokeAll();
     for (const dev of this.pairedDevices.values()) {
       this.clearDevicePlayingLease(dev);
-      this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
+      if (dev.role === 'tv') this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
       dev.connected = false;
       dev.playing = false;
       for (const ws of dev.wsClients) {
@@ -867,7 +881,7 @@ export class CastServer {
     this.pairedDevices.delete(deviceId);
     if (dev.role === 'pad') {
       this.padSessions.revokeDevice(deviceId);
-      this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
+      this.deps.danmakuManager.releaseReceiverLeases(deviceId);
     }
     this.tokenHashToDeviceId.delete(dev.sessionTokenHash);
     this.clearDevicePlayingLease(dev);
@@ -1052,10 +1066,17 @@ export class CastServer {
       if (req.headers.origin !== undefined && !this.isValidSameOriginHeader(req)) {
         return this.sendJson(res, 403, { ok: false });
       }
-      if (!this.authenticateRequest(req, 'pad')) return this.sendJson(res, 401, { ok: false });
-      const slots = new URL(req.url!, 'http://localhost').searchParams.getAll('slotIndex');
-      if (slots.length !== 1 || !/^[0-2]$/.test(slots[0])) return this.sendJson(res, 400, { ok: false });
-      return this.sendJson(res, 200, { ok: true, snapshot: null });
+      const dev = this.authenticateRequest(req, 'pad');
+      if (!dev) return this.sendJson(res, 401, { ok: false });
+      const params = new URL(req.url!, 'http://localhost').searchParams;
+      const slots = params.getAll('slotIndex');
+      const leaseGens = params.getAll('leaseGen');
+      const roomKeys = params.getAll('roomKey');
+      if (slots.length !== 1 || !/^[0-2]$/.test(slots[0]) || leaseGens.length > 1 || roomKeys.length > 1) {
+        return this.sendJson(res, 400, { ok: false });
+      }
+      const result = this.padSessions.getSuperChatSnapshot(dev.deviceId, Number(slots[0]), leaseGens[0], roomKeys[0]);
+      return this.sendJson(res, 200, { ok: true, ...result });
     }
 
     // State-changing POST endpoints require strict same-origin header
