@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState, type RefObject } from 'react';
-import { ChevronDown, ChevronUp, Sparkles, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Lock, LockOpen, Sparkles, Trash2, X } from 'lucide-react';
+import { useSuperChatPosition } from '../player/useSuperChatPosition';
 import {
   applySuperChatEvent,
   applySuperChatSnapshot,
@@ -478,15 +479,21 @@ export const SuperChatPanel = memo(function SuperChatPanel({
     };
   }, [effectiveDrawerOpen, playerRef]);
 
-  if (!canRender) {
-    return null;
-  }
+  const visible = canRender && (visibleItems.length > 0 || effectiveDrawerOpen);
+  const { layout, locked, toggleLock, handlers, suppressClick } =
+    useSuperChatPosition(playerRef, slotIndex, visible);
+  if (!visible) return null;
 
-  if (visibleItems.length === 0 && !effectiveDrawerOpen) {
-    return null;
-  }
-
-  const activePills = activeItems.slice(0, MAX_ACTIVE_PILLS);
+  const activePills = activeItems.slice(0, Math.min(MAX_ACTIVE_PILLS, Math.floor(layout.pillSpace / 48)));
+  const lockLabel = locked ? '解锁 SC 位置' : '锁定 SC 位置';
+  const panelStyle: React.CSSProperties = {
+    left: layout.panelLeft,
+    width: layout.panelWidth,
+    maxHeight: Math.min(360, layout.panelHeight),
+    ...(layout.opensUp
+      ? { top: layout.panelTop + layout.panelHeight, transform: 'translateY(-100%)' }
+      : { top: layout.panelTop }),
+  };
 
   return (
     <div
@@ -497,9 +504,19 @@ export const SuperChatPanel = memo(function SuperChatPanel({
       onWheel={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
-      <div className="sc-bar-row">
-        {!effectiveDrawerOpen && activePills.length > 0 && (
-          <div className="sc-active-pills" aria-label="生效中的醒目留言">
+      <div
+        className="sc-bar-row"
+        style={{ left: layout.left, top: layout.top, width: layout.width, height: layout.height }}
+      >
+        {!effectiveDrawerOpen && !(activeToast && layout.inlineToast) && activePills.length > 0 && (
+          <div
+            className="sc-active-pills"
+            aria-label="生效中的醒目留言"
+            style={{
+              maxWidth: layout.pillSpace,
+              [layout.pillsOnLeft ? 'right' : 'left']: 'calc(100% + 5px)',
+            }}
+          >
             {activePills.map((item) => {
               const palette = resolveSuperChatPalette(item.price, item.bgColor, item.headerColor);
               const totalMs = Math.max(1000, (item.durationSec ?? 60) * 1000);
@@ -534,11 +551,14 @@ export const SuperChatPanel = memo(function SuperChatPanel({
               : `展开醒目留言历史（${visibleItems.length}条）`
           }
           title={
-            effectiveDrawerOpen
-              ? '收起醒目留言 (Esc)'
-              : `查看历史醒目留言（共 ${visibleItems.length} 条）`
+            (effectiveDrawerOpen ? '收起醒目留言 (Esc)' : `查看历史醒目留言（共 ${visibleItems.length} 条）`) +
+            (locked ? ' · 位置已锁定' : ' · 拖动调整位置')
           }
-          onClick={() => dispatch({ type: 'toggle-drawer' })}
+          data-locked={locked}
+          {...handlers}
+          onClick={(e) => {
+            if (e.detail === 0 || !suppressClick()) dispatch({ type: 'toggle-drawer' });
+          }}
         >
           <Sparkles size={11} className="sc-capsule-icon" />
           <span className="sc-capsule-label">SC</span>
@@ -546,16 +566,29 @@ export const SuperChatPanel = memo(function SuperChatPanel({
           {state.unreadCount > 0 && !effectiveDrawerOpen && (
             <span className="sc-unread-dot" aria-hidden="true" />
           )}
-          {effectiveDrawerOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          {effectiveDrawerOpen !== layout.opensUp ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+        </button>
+        <button
+          type="button"
+          className="sc-position-lock"
+          aria-label={lockLabel}
+          aria-pressed={locked}
+          title={lockLabel}
+          onClick={toggleLock}
+        >
+          {locked ? <Lock size={13} /> : <LockOpen size={13} />}
         </button>
       </div>
 
-      {!effectiveDrawerOpen && activeToast && (
+      {!effectiveDrawerOpen && activeToast && layout.toastWidth > 0 && (
         <div
-          className="sc-toast-card"
+          className={`sc-toast-card ${layout.inlineToast ? 'is-inline' : ''}`}
           role="status"
           style={
             {
+              ...(layout.inlineToast ? { top: layout.top, height: layout.height } : panelStyle),
+              left: layout.toastLeft,
+              width: layout.toastWidth,
               '--sc-header': resolveSuperChatPalette(
                 activeToast.price,
                 activeToast.bgColor,
@@ -592,7 +625,7 @@ export const SuperChatPanel = memo(function SuperChatPanel({
       )}
 
       {effectiveDrawerOpen && (
-        <div className="sc-history-drawer" role="region" aria-label="醒目留言历史">
+        <div className="sc-history-drawer" style={panelStyle} role="region" aria-label="醒目留言历史">
           <div className="sc-drawer-header">
             <div className="sc-drawer-title">
               <Sparkles size={12} />

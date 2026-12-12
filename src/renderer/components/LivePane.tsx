@@ -3410,7 +3410,7 @@ export const LivePane = memo(function LivePane({
                       className="quick-channel-chip"
                       onClick={() => onSelectChannelId(pane.slotIndex, ch.id)}
                     >
-                      <span style={{ color: meta.color, fontWeight: 700 }}>{meta.shortName}</span>
+                      <span style={{ color: meta.color }}>{meta.shortName}</span>
                       <span>{ch.name}</span>
                     </button>
                   );
@@ -3448,7 +3448,7 @@ export const LivePane = memo(function LivePane({
                 }
                 title="打开小红书直播广场（登录后可看关注开播列表，进房可一键切纯净直连）"
               >
-                <span style={{ color: PLATFORMS.xiaohongshu.color, fontWeight: 700 }}>小红书</span>
+                <span style={{ color: PLATFORMS.xiaohongshu.color }}>小红书</span>
                 <span>直播广场</span>
               </button>
             </div>

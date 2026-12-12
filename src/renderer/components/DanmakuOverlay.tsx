@@ -114,8 +114,13 @@ const MAX_CHAT_MESSAGES = 45;
 const MAX_SPRITE_CACHE = 192;
 const MAX_CANVAS_POOL = 48;
 const SELF_DANMAKU_BORDER = '#c2c0ff';
-const FONT_FAMILY =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif';
+
+// Canvas doesn't inherit CSS fonts. Read the UI stack once for both measurement and drawing.
+let danmakuFontFamily: string | undefined;
+function canvasFont(size: number): string {
+  danmakuFontFamily ??= getComputedStyle(document.documentElement).fontFamily;
+  return `600 ${size}px ${danmakuFontFamily}`;
+}
 
 // Shared recycled offscreen canvas pool (zeroed to 0x0 while idle so Skia GPU textures are freed immediately)
 const recycledCanvasPool: HTMLCanvasElement[] = [];
@@ -213,7 +218,7 @@ function renderSpriteToCanvas(
   if (!octx) return null;
 
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  octx.font = `600 ${effFont}px ${FONT_FAMILY}`;
+  octx.font = canvasFont(effFont);
   octx.textBaseline = 'top';
   octx.lineJoin = 'round';
   octx.lineWidth = lineWidth;
@@ -349,7 +354,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     const textWidth =
       knownTextWidth ??
       (() => {
-        measureCtx.font = `600 ${effFont}px ${FONT_FAMILY}`;
+        measureCtx.font = canvasFont(effFont);
         return Math.ceil(measureCtx.measureText(text).width);
       })();
 
@@ -498,7 +503,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           const nextEffFont = computeEffectiveFontSize(w, cfg.baseFont, cfg.explicitFontScale);
           const measureCtx = canvas.getContext('2d');
           if (measureCtx) {
-            measureCtx.font = `600 ${nextEffFont}px ${FONT_FAMILY}`;
+            measureCtx.font = canvasFont(nextEffFont);
           }
           const { kept, dropped } = reflowBulletsOnResize(
             bulletsRef.current,
@@ -793,7 +798,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
       const effFont = computeEffectiveFontSize(w, cfg.baseFont, cfg.explicitFontScale);
       const maxLanes = computeDanmakuMaxLanes(h, effFont);
-      ctx.font = `600 ${effFont}px ${FONT_FAMILY}`;
+      ctx.font = canvasFont(effFont);
 
       const existing = bulletsRef.current;
       // Prioritize SC projections ahead of normal flood messages for both cap and lane allocation
