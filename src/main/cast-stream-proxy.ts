@@ -15,7 +15,7 @@ const MAX_MANIFEST_LINES = 8_000;
 const MAX_URIS_PER_MANIFEST = 400;
 const MAX_REWRITTEN_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_CHILD_TICKETS_PER_ROOT = 1024;
-const MAX_CONCURRENT_UPSTREAMS_PER_RECEIVER = 8;
+const MAX_CONCURRENT_UPSTREAMS_PER_RECEIVER = 12;
 const ROOT_TICKET_TTL_MS = 2 * 60 * 60 * 1000; // 2h, refreshed while active
 const CHILD_TICKET_TTL_MS = 6 * 60 * 1000; // 6m sliding window for HLS segments & retries
 const DNS_CACHE_TTL_MS = 20_000;
@@ -305,7 +305,10 @@ export class CastStreamProxy {
   }
 
   public registerRootTicket(input: RegisterRootTicketInput): string {
-    // Synchronously validate URL syntax before issuing any ticket
+    return this.registerRootTicketWithId(input).proxyUrl;
+  }
+
+  public registerRootTicketWithId(input: RegisterRootTicketInput): { ticketId: string; proxyUrl: string } {
     validateUrlSyntax(input.targetUrl, this.allowLoopbackForTest);
     this.pruneExpiredTickets();
 
@@ -329,7 +332,11 @@ export class CastStreamProxy {
       activeAborters: new Set(),
     };
     this.tickets.set(ticketId, root);
-    return this.buildMediaPath(ticketId, input.kind);
+    return { ticketId, proxyUrl: this.buildMediaPath(ticketId, input.kind) };
+  }
+
+  public revokeRootTickets(ticketIds: ReadonlyArray<string>): void {
+    for (const id of ticketIds) this.revokeRootTicket(id);
   }
 
   public buildMediaPath(ticketId: string, kind: ProxyTicketKind): string {
@@ -349,7 +356,7 @@ export class CastStreamProxy {
 
   public revokeRootTicket(rootTicketId: string): void {
     const root = this.tickets.get(rootTicketId);
-    if (!root) return;
+    if (!root || root.rootTicketId !== rootTicketId) return;
     root.revoked = true;
     this.tickets.delete(rootTicketId);
 
@@ -400,6 +407,7 @@ export class CastStreamProxy {
     for (const ticket of Array.from(this.tickets.values())) {
       if (ticket.expiresAt <= now) {
         if (ticket.ticketId === ticket.rootTicketId) {
+          if (ticket.activeAborters?.size) continue;
           this.revokeRootTicket(ticket.ticketId);
         } else {
           const root = this.tickets.get(ticket.rootTicketId);
@@ -816,8 +824,13 @@ export class CastStreamProxy {
   public async handleMediaRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    authenticatedReceiverId: string
+    authorizedReceiverId: string | ReadonlySet<string>
   ): Promise<void> {
+    if (typeof authorizedReceiverId === 'string' ? !authorizedReceiverId : !authorizedReceiverId.size) {
+      res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end('Unauthorized receiver');
+      return;
+    }
     const method = req.method === 'HEAD' ? 'HEAD' : req.method === 'GET' ? 'GET' : null;
     if (!method) {
       res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -849,7 +862,11 @@ export class CastStreamProxy {
       return;
     }
 
-    if (ticket.receiverId !== authenticatedReceiverId) {
+    const authenticatedReceiverId = ticket.receiverId;
+    const matches = typeof authorizedReceiverId === 'string'
+      ? authorizedReceiverId === authenticatedReceiverId
+      : authorizedReceiverId.has(authenticatedReceiverId);
+    if (!matches || root.receiverId !== authenticatedReceiverId) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end('Ticket bound to a different receiver');
       return;

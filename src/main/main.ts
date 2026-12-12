@@ -57,6 +57,7 @@ import type {
 } from '../shared/types';
 import { WatchStatsTracker } from '../shared/watch-stats-tracker';
 import { finishStateSaveForQuit, StatePersistence } from './state-persistence';
+import { projectPadAuthSummary } from './pad-projection';
 import { CastServer } from './cast-server';
 import { applyAuthoritativeLibraryOperation } from './library-operation';
 import { LiveStatusCoordinator } from './live-status-coordinator';
@@ -342,6 +343,7 @@ async function readPersistedState(): Promise<PersistedState | null> {
   latestWindowBounds = loaded.settings.windowBounds;
   liveStatuses.setChannels(loaded.channels, false);
   if (recovering) {
+    castServer?.notifyLibrarySynced(authority.getLibrarySnapshot());
     const settings = loaded.settings;
     registerBossShortcut(resolveBossKeyShortcut(settings.bossKeyShortcut));
     await castServer?.updateConfig({
@@ -669,6 +671,7 @@ function configureLiveSession(): void {
   });
 
   liveSession.cookies.on('changed', (_event, cookie, cause, removed) => {
+    castServer?.notifyAuthStatusChanged();
     // Ignore transient overwrite removals & non-auth tracking cookie rotations (e.g. Douyin msToken/ttwid)
     if (removed && cause === 'overwrite') return;
     const domain = (cookie.domain || '').toLowerCase();
@@ -1888,17 +1891,66 @@ app.whenReady().then(async () => {
   currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
   registerBossShortcut(currentBossShortcut);
 
+  const persistLibraryChange = (authority: VersionedStateAuthority, changed: boolean) =>
+    changed || statePersistence.hasFailed
+      ? writeAuthoritativeStateToDisk(authority.getState(), changed)
+      : statePersistence.waitForIdle();
+
+  async function applyLibraryOperation(op: ChannelLibraryOperation) {
+    const authority = stateAuthority;
+    if (!authority || statePersistence.isReadOnlyRecovery) throw new Error('状态文件处于只读恢复模式');
+    if (op.type === 'enrich-channel-meta' && op.expectedTargetVersion !== undefined &&
+        !liveStatuses.isCurrentTargetVersion(op.channelId, op.expectedTargetVersion)) {
+      return { ok: false, snapshot: authority.getLibrarySnapshot(), error: '频道直播目标已变更' };
+    }
+    return applyAuthoritativeLibraryOperation(authority, op, (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('livehub:library-sync', snapshot);
+      }
+      liveStatuses.setChannels(snapshot.channels);
+      castServer?.notifyLibrarySynced(snapshot);
+    }, changed => persistLibraryChange(authority, changed));
+  }
+
+  const refreshLiveStatuses = (ids?: string[]) => liveStatuses.refresh(
+    ids ?? stateAuthority?.getState().channels.map(ch => ch.id) ?? []
+  );
+  let padRefreshTimer: NodeJS.Timeout | undefined;
   castServer = new CastServer({
+    resolveLiveInputRestricted: resolveShortLiveInputRestricted,
+    applyLibraryOperation,
+    replayLibraryOperation: async opId => {
+      const authority = stateAuthority;
+      if (!authority || statePersistence.isReadOnlyRecovery) return;
+      const result = authority.getLibraryOperationReplay(opId);
+      if (!result?.ok) return result;
+      const persisted = await persistLibraryChange(authority, false).catch(() => false);
+      return { ...result, persisted };
+    },
+    refreshLiveStatuses,
+    getAuthSummary: async () => projectPadAuthSummary(await computeAuthStatus()),
     distDir: path.join(__dirname, '../../dist'),
     getDevServerUrl: () => (app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL),
     getPersistedState: () => stateAuthority?.getState() ?? lastSavedState ?? initialState,
     resolveStream: async (req) => {
       const liveSession = session.fromPartition(LIVEHUB_PARTITION);
-      return resolveDirectStream({ ...req, enforcePublicStreamProbe: true }, liveSession);
+      return resolveDirectStream({ ...req, enforcePublicStreamProbe: true }, liveSession, {
+        transportPolicy: req.transportPolicy,
+      });
     },
     danmakuManager,
     watchStatsTracker: mainWatchStatsTracker,
     onStatusChanged: (status) => {
+      const online = status.listening && status.pairedDevices.some(d => d.role === 'pad' && d.connected);
+      if (online && !padRefreshTimer) {
+        padRefreshTimer = setInterval(() => {
+          void liveStatuses.refreshStale(60_000);
+        }, 5_000);
+        padRefreshTimer.unref();
+      } else if (!online) {
+        clearInterval(padRefreshTimer);
+        padRefreshTimer = undefined;
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('livehub:cast-status', status);
       }
@@ -1926,22 +1978,7 @@ app.whenReady().then(async () => {
     }
     return loaded;
   });
-  ipcMain.handle('livehub:apply-library-op', (_event, op: ChannelLibraryOperation) => {
-    const authority = stateAuthority;
-    if (!authority || statePersistence.isReadOnlyRecovery) throw new Error('状态文件处于只读恢复模式');
-    if (op.type === 'enrich-channel-meta' && op.expectedTargetVersion !== undefined &&
-        !liveStatuses.isCurrentTargetVersion(op.channelId, op.expectedTargetVersion)) {
-      return { ok: false, snapshot: authority.getLibrarySnapshot(), error: '频道直播目标已变更' };
-    }
-    return applyAuthoritativeLibraryOperation(authority, op, (snapshot) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('livehub:library-sync', snapshot);
-      }
-      liveStatuses.setChannels(snapshot.channels);
-    }, (changed) => changed || statePersistence.hasFailed
-      ? writeAuthoritativeStateToDisk(authority.getState(), changed)
-      : statePersistence.waitForIdle());
-  });
+  ipcMain.handle('livehub:apply-library-op', (_event, op: ChannelLibraryOperation) => applyLibraryOperation(op));
   ipcMain.handle('livehub:save-state', async (_event, state: PersistedState) =>
     savePersistedStateFromDesktop(state)
   );
@@ -2586,7 +2623,7 @@ async function resolveShortLiveInputRestricted(
   });
   ipcMain.handle('livehub:cast-refresh-pad-qr', () => {
     if (!castServer) throw new Error('Cast server not initialized');
-    return castServer.getStatus();
+    return castServer.refreshPadPairingQr();
   });
   ipcMain.handle('livehub:cast-refresh-remote-qr', () => {
     if (!castServer) {

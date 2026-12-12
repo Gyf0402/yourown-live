@@ -6,6 +6,7 @@ type StatusTarget = LiveStatusCheckItem & {
   channelUrl: string;
   channelRoomId: string;
   lastPlayerRequestSeq?: number;
+  lastProbeAt?: number;
 };
 type PlayerTargetBinding = Pick<PlayerLiveStatusReport, 'channelId' | 'platform' | 'roomId' | 'expectedUrl'>;
 type StatusProbe = (targets: StatusTarget[]) => Promise<Record<string, LiveRoomStatus>>;
@@ -120,6 +121,14 @@ export class LiveStatusCoordinator {
     ));
   }
 
+  public async refreshStale(maxAgeMs: number): Promise<void> {
+    const cutoff = Date.now() - maxAgeMs;
+    const ids = [...this.targets.values()]
+      .filter(target => target.lastProbeAt === undefined || target.lastProbeAt <= cutoff)
+      .map(target => target.id);
+    await this.refresh(ids);
+  }
+
   private start(): Promise<void> {
     this.running ??= Promise.resolve().then(() => this.drain()).finally(() => {
       this.running = null;
@@ -132,6 +141,8 @@ export class LiveStatusCoordinator {
     while (this.pending.size) {
       this.active = this.pending;
       this.pending = new Map();
+      const probeAt = Date.now();
+      for (const target of this.active.values()) target.lastProbeAt = probeAt;
       const results = await this.probe([...this.active.values()]).catch(() => ({}));
       let changed = false;
       for (const [id, status] of Object.entries(results)) {

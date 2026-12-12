@@ -5,6 +5,7 @@ import type { Session } from 'electron';
 import type {
   DirectStreamRequest,
   DirectStreamResult,
+  DirectStreamCodec,
   LiveRoomStatus,
   LiveStatusCheckItem,
   PlatformId,
@@ -536,13 +537,13 @@ async function extractHuya(
   // Mobile rateArray can omit the origin label (e.g. 蓝光30M, bitrate 0) and PC-only / 2K tiers.
   // Use the same Chromium session as platform login to read the desktop player's stream config.
   const desktopStream = await fetchHuyaDesktopStream(req.roomId, liveSession, hevcSupported);
-  const cdnList =
-    desktopStream?.cdnList ||
-    (data.stream?.baseSteamInfoList || []).filter(
-      (c) =>
-        Boolean(c.sFlvUrl && c.sFlvUrlSuffix && c.sFlvAntiCode) ||
-        Boolean(c.sHlsUrl && c.sHlsUrlSuffix && c.sHlsAntiCode)
-    );
+  const supportsFlv = req.supportedContainers?.flv !== false;
+  const supportsHls = req.supportedContainers?.hls !== false;
+  const hasFlv = (cdn: HuyaStreamInfo) => Boolean(supportsFlv && cdn.sFlvUrl && cdn.sFlvUrlSuffix && cdn.sFlvAntiCode);
+  const hasHls = (cdn: HuyaStreamInfo) => Boolean(supportsHls && cdn.sHlsUrl && cdn.sHlsUrlSuffix && cdn.sHlsAntiCode);
+  const desktopCdns = desktopStream?.cdnList.filter(cdn => hasFlv(cdn) || hasHls(cdn));
+  const cdnList = desktopCdns?.length ? desktopCdns
+    : (data.stream?.baseSteamInfoList || []).filter(cdn => hasFlv(cdn) || hasHls(cdn));
   if (cdnList.length === 0) {
     return {
       ok: false,
@@ -626,7 +627,7 @@ async function extractHuya(
       : selectedCdn.sStreamName;
 
   let h264FlvUrl: string | undefined;
-  if (selectedCdn.sFlvUrl && selectedCdn.sFlvUrlSuffix && selectedCdn.sFlvAntiCode) {
+  if (supportsFlv && selectedCdn.sFlvUrl && selectedCdn.sFlvUrlSuffix && selectedCdn.sFlvAntiCode) {
     const flvAnti = buildHuyaAntiCode(
       effectiveAvcStreamName,
       selectedCdn.sFlvAntiCode,
@@ -638,7 +639,7 @@ async function extractHuya(
 
   const hevcBitrate = selectedTier?.hevcBitrate;
   const useHevc = Boolean(
-    hevcSupported &&
+    supportsFlv && hevcSupported &&
       desktopStream &&
       selectedCdn.sFlvUrl &&
       selectedCdn.sFlvUrlSuffix &&
@@ -652,7 +653,7 @@ async function extractHuya(
     : h264FlvUrl;
 
   let hlsUrl: string | undefined;
-  if (selectedCdn.sHlsUrl && selectedCdn.sHlsUrlSuffix && selectedCdn.sHlsAntiCode) {
+  if (supportsHls && selectedCdn.sHlsUrl && selectedCdn.sHlsUrlSuffix && selectedCdn.sHlsAntiCode) {
     const hlsAnti = buildHuyaAntiCode(
       effectiveAvcStreamName,
       selectedCdn.sHlsAntiCode,
@@ -705,11 +706,13 @@ async function extractHuya(
     anchorName,
     category,
     flvUrl,
+    flvCodec: flvUrl ? (useHevc ? 'hevc' : 'avc') : undefined,
     ...(useHevc && h264FlvUrl ? { flvFallbackUrl: h264FlvUrl } : {}),
     ...(useHevc && h264FlvUrl && avcFallbackQualityId !== selectedQualityId
       ? { flvFallbackQualityId: avcFallbackQualityId }
       : {}),
     hlsUrl,
+    hlsCodec: hlsUrl ? 'avc' : undefined,
     referer,
     qualities,
     lines,
@@ -1033,11 +1036,11 @@ async function extractBilibili(
       `https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${encodeURIComponent(req.roomId)}`,
       2000
     )
-      .then((r) => r.json())
+      .then((r) => r.ok ? r.json() : null)
       .catch(() => null),
   ]);
 
-  const infoData = (infoResp as {
+  const infoEnvelope = infoResp as {
     code?: number;
     data?: {
       title?: string;
@@ -1048,7 +1051,8 @@ async function extractBilibili(
       parent_area_name?: string;
       tags?: string;
     };
-  } | null)?.data;
+  } | null;
+  const infoData = infoEnvelope?.code === undefined || infoEnvelope.code === 0 ? infoEnvelope?.data : undefined;
   const category = resolveBilibiliCategory(infoData);
 
   const cachedRid = bilibiliRealRidCache.get(transportKey(req.roomId));
@@ -1205,8 +1209,10 @@ async function extractBilibili(
 
     // Strictly exclude DRM and unsupported codecs across both protocols (never resurrect unplayable codecs).
     // In automatic mode, also exclude 10-bit PQ HDR / Dolby streams so 8-bit SDR displays never gray-wash or fail decode.
-    const codecCompatibleFlv = flvEntries.filter((e) => !e.drm && canPlayCodec(e.codecName));
-    const codecCompatibleHls = hlsEntries.filter((e) => !e.drm && canPlayCodec(e.codecName));
+    const codecCompatibleFlv = req.supportedContainers?.flv === false
+      ? [] : flvEntries.filter((e) => !e.drm && canPlayCodec(e.codecName));
+    const codecCompatibleHls = req.supportedContainers?.hls === false
+      ? [] : hlsEntries.filter((e) => !e.drm && canPlayCodec(e.codecName));
     const sdrFlv = codecCompatibleFlv.filter((e) => !e.isHdr);
     const sdrHls = codecCompatibleHls.filter((e) => !e.isHdr);
     const allowHdrExplicit =
@@ -1259,45 +1265,26 @@ async function extractBilibili(
 
   const title = infoData?.title;
   const uid = playData?.uid ?? infoData?.uid ?? cachedRid?.uid;
-  const liveStatus = playData?.live_status ?? infoData?.live_status;
+  const playFailed = !playData || (firstPlayEnvelope?.code !== undefined && firstPlayEnvelope.code !== 0);
+  const liveStatus = (playFailed ? undefined : playData?.live_status) ?? infoData?.live_status;
 
-  // Distinguish transient API error/rate-limit on a confirmed-live room (`infoData.live_status === 1`) from genuine offline!
-  if (!playData || (firstPlayEnvelope?.code !== undefined && firstPlayEnvelope.code !== 0)) {
+  // 只有可信的非直播状态才能结束正在播放的流，接口异常或状态缺失均可重试。
+  if (playFailed || liveStatus !== 1) {
     const anchorName = await getBilibiliAnchorName(uid);
-    const confirmedLive = infoData?.live_status === 1;
+    const offline = liveStatus === 0 || liveStatus === 2;
     return {
       ok: false,
       platform: 'bilibili',
       roomId: req.roomId,
       canonicalRoomId: String(playData?.room_id || realRid),
-      status: confirmedLive ? 'error' : 'offline',
+      status: offline ? 'offline' : 'error',
       title,
       anchorName,
       category,
       referer,
       qualities: [],
       lines: [],
-      error: confirmedLive
-        ? firstPlayEnvelope?.message || 'B站播放接口响应异常，正在重试'
-        : '主播暂未开播',
-    };
-  }
-
-  if (liveStatus !== 1) {
-    const anchorName = await getBilibiliAnchorName(uid);
-    return {
-      ok: false,
-      platform: 'bilibili',
-      roomId: req.roomId,
-      canonicalRoomId: String(playData?.room_id || realRid),
-      status: 'offline',
-      title,
-      anchorName,
-      category,
-      referer,
-      qualities: [],
-      lines: [],
-      error: '主播暂未开播',
+      error: offline ? '主播暂未开播' : firstPlayEnvelope?.message || 'B站播放接口响应异常，正在重试',
     };
   }
 
@@ -1463,9 +1450,11 @@ async function extractBilibili(
     anchorName,
     category,
     flvUrl,
+    flvCodec: flvUrl ? directStreamCodec(flvCodec?.codecName) : undefined,
     ...(flvFallbackUrl ? { flvFallbackUrl } : {}),
     ...(flvFallbackQualityId ? { flvFallbackQualityId } : {}),
     hlsUrl,
+    hlsCodec: hlsUrl ? directStreamCodec(secondaryHlsEntry?.codecName) : undefined,
     referer,
     qualities,
     lines,
@@ -1545,6 +1534,10 @@ async function extractDouyu(
   req: DirectStreamRequest,
   liveSession: Session
 ): Promise<DirectStreamResult> {
+  if (req.supportedContainers?.flv === false) {
+    return { ok: false, platform: 'douyu', roomId: req.roomId, status: 'error', qualities: [], lines: [],
+      referer: 'https://www.douyu.com/', error: '当前浏览器不支持斗鱼直连使用的 FLV 容器' };
+  }
   const restricted = Boolean(extractorTransport.getStore());
   const resolved = await resolveDouyuRealRidInternal(req.roomId);
   const rid = resolved.rid;
@@ -1806,6 +1799,7 @@ async function extractDouyu(
     anchorName,
     category,
     flvUrl,
+    flvCodec: 'avc',
     referer,
     qualities,
     lines,
@@ -1936,10 +1930,9 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   const levelMap = new Map<string, number>();
   const labelMap = new Map<string, string>();
   const nonAvcOnlySet = new Set<string>();
-  const flvMainNonAvcSet = new Set<string>();
-  const flvBackupNonAvcSet = new Set<string>();
-  const hlsMainNonAvcSet = new Set<string>();
-  const hlsBackupNonAvcSet = new Set<string>();
+  const supportsFlv = req.supportedContainers?.flv !== false;
+  const supportsHls = req.supportedContainers?.hls !== false;
+  const codecByUrl = new Map<string, DirectStreamCodec>();
   const confirmedAvcFlvMap = new Map<string, string>();
 
   const toHttps = (u?: string) => (u ? u.replace(/^http:\/\//i, 'https://') : undefined);
@@ -1954,6 +1947,12 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   const isHevcCodec = (vcodec?: string) => Boolean(vcodec && /265|hevc|bytevc1/i.test(vcodec));
   const isAv1Codec = (vcodec?: string) => Boolean(vcodec && /av1/i.test(vcodec));
   const isConfirmedAvcCodec = (vcodec?: string) => Boolean(vcodec && /264|avc/i.test(vcodec));
+  const rememberCodec = (url: string | undefined, value?: string) => {
+    if (!url) return;
+    if (isAv1Codec(value)) codecByUrl.set(url, 'av1');
+    else if (isHevcCodec(value)) codecByUrl.set(url, 'hevc');
+    else if (isConfirmedAvcCodec(value)) codecByUrl.set(url, 'avc');
+  };
   const canPlayNodeCodec = (vcodec?: string) => {
     if (isAv1Codec(vcodec)) return supportsAv1;
     if (isHevcCodec(vcodec)) return supportsHevc;
@@ -2007,12 +2006,14 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
         const mainPlayable = hasMain && canPlayNodeCodec(mainSp.VCodec);
         const bakPlayable = hasBak && canPlayNodeCodec(bakSp.VCodec);
 
-        let primaryFlv = toHttps(val?.main?.flv);
-        let secondaryFlv = toHttps(val?.backup?.flv);
-        let primaryHls = toHttps(val?.main?.hls);
-        let secondaryHls = toHttps(val?.backup?.hls);
-        let primaryIsNonAvc = mainNonAvc;
-        let secondaryIsNonAvc = bakNonAvc;
+        let primaryFlv = supportsFlv ? toHttps(val?.main?.flv) : undefined;
+        let secondaryFlv = supportsFlv ? toHttps(val?.backup?.flv) : undefined;
+        let primaryHls = supportsHls ? toHttps(val?.main?.hls) : undefined;
+        let secondaryHls = supportsHls ? toHttps(val?.backup?.hls) : undefined;
+        rememberCodec(primaryFlv, mainSp.VCodec);
+        rememberCodec(primaryHls, mainSp.VCodec);
+        rememberCodec(secondaryFlv, bakSp.VCodec);
+        rememberCodec(secondaryHls, bakSp.VCodec);
 
         // Record any explicitly declared H.264 FLV on this tier for decode-failure fallback
         if (primaryFlv && isConfirmedAvcCodec(mainSp.VCodec)) {
@@ -2032,12 +2033,9 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
           secondaryFlv = undefined;
           primaryHls = secondaryHls;
           secondaryHls = undefined;
-          primaryIsNonAvc = secondaryIsNonAvc;
-          secondaryIsNonAvc = false;
         } else if (mainPlayable && !bakPlayable) {
           secondaryFlv = undefined;
           secondaryHls = undefined;
-          secondaryIsNonAvc = false;
         } else if (!mainPlayable && !bakPlayable) {
           // Neither main nor backup is supported by MSE; never leak unplayable codecs into FLV or HLS maps
           primaryFlv = undefined;
@@ -2048,9 +2046,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
 
         if (!primaryFlv && secondaryFlv) {
           primaryFlv = secondaryFlv;
-          primaryIsNonAvc = secondaryIsNonAvc;
           secondaryFlv = undefined;
-          secondaryIsNonAvc = false;
         }
         if (!primaryHls && secondaryHls) {
           primaryHls = secondaryHls;
@@ -2059,19 +2055,15 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
 
         if (primaryFlv) {
           flvMainMap.set(key, primaryFlv);
-          if (primaryIsNonAvc) flvMainNonAvcSet.add(key);
         }
         if (secondaryFlv && secondaryFlv !== primaryFlv) {
           flvBackupMap.set(key, secondaryFlv);
-          if (secondaryIsNonAvc) flvBackupNonAvcSet.add(key);
         }
         if (primaryHls) {
           hlsMainMap.set(key, primaryHls);
-          if (primaryIsNonAvc) hlsMainNonAvcSet.add(key);
         }
         if (secondaryHls && secondaryHls !== primaryHls) {
           hlsBackupMap.set(key, secondaryHls);
-          if (secondaryIsNonAvc) hlsBackupNonAvcSet.add(key);
         }
 
         if (
@@ -2089,10 +2081,10 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
 
   if (!sawSdkStreamEntries && flvMainMap.size === 0 && hlsMainMap.size === 0) {
     for (const [k, v] of Object.entries(room.stream_url?.flv_pull_url || {})) {
-      if (v && !disabledKeys.has(k)) flvMainMap.set(k, toHttps(v) || v);
+      if (supportsFlv && v && !disabledKeys.has(k)) flvMainMap.set(k, toHttps(v) || v);
     }
     for (const [k, v] of Object.entries(room.stream_url?.hls_pull_url_map || {})) {
-      if (v && !disabledKeys.has(k)) hlsMainMap.set(k, toHttps(v) || v);
+      if (supportsHls && v && !disabledKeys.has(k)) hlsMainMap.set(k, toHttps(v) || v);
     }
   }
 
@@ -2177,13 +2169,10 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   }
 
   // Provide a confirmed H.264 FLV fallback whenever the chosen primary stream (FLV or HLS) uses HEVC/AV1
-  const activeStreamNonAvc = preferHls
-    ? preferBackupHls
-      ? hlsBackupNonAvcSet.has(selectedKey)
-      : hlsMainNonAvcSet.has(selectedKey)
-    : preferBackupFlv || !rawFlvMain
-      ? flvBackupNonAvcSet.has(selectedKey)
-      : flvMainNonAvcSet.has(selectedKey);
+  const flvCodec = selectedFlv ? codecByUrl.get(selectedFlv) : undefined;
+  const hlsCodec = selectedHls ? codecByUrl.get(selectedHls) : undefined;
+  const primaryCodec = selectedFlv ? flvCodec : hlsCodec;
+  const activeStreamNonAvc = primaryCodec === 'hevc' || primaryCodec === 'av1';
 
   let flvFallbackUrl: string | undefined;
   let flvFallbackQualityId: string | undefined;
@@ -2240,9 +2229,11 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     anchorName,
     category,
     flvUrl: selectedFlv,
+    flvCodec,
     ...(flvFallbackUrl ? { flvFallbackUrl } : {}),
     ...(flvFallbackQualityId ? { flvFallbackQualityId } : {}),
     hlsUrl: selectedHls,
+    hlsCodec,
     referer: 'https://live.douyin.com/',
     qualities,
     lines,
@@ -2733,7 +2724,8 @@ async function fetchXiaohongshuRoomMeta(
   const cleanId = roomId.trim();
   const now = Date.now();
   const pageUrl = sanitizeXiaohongshuLiveRoomUrl(options.roomUrl, cleanId);
-  const roomKey = JSON.stringify([cleanId, pageUrl]);
+  const pageUrlHash = crypto.createHash('sha256').update(pageUrl).digest('hex');
+  const roomKey = JSON.stringify([cleanId, pageUrlHash]);
   const cacheKey = transportKey(JSON.stringify([roomKey, options.targetVersion]));
 
   if (options.allowEndedFastPath) {
@@ -2930,6 +2922,9 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
     hlsUrls: string[];
   }
 
+  const supportsFlv = req.supportedContainers?.flv !== false;
+  const supportsHls = req.supportedContainers?.hls !== false;
+  let usedProbedFlv = false;
   const buckets = new Map<string, XhsQualityBucket>();
 
   const ensureBucket = (rawQType?: string, rawQName?: string): XhsQualityBucket => {
@@ -2966,8 +2961,8 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       } catch {
         continue;
       }
-      const isFlv = pathname.endsWith('.flv');
-      const isHls = pathname.endsWith('.m3u8');
+      const isFlv = supportsFlv && pathname.endsWith('.flv');
+      const isHls = supportsHls && pathname.endsWith('.m3u8');
       if ((!isFlv && !isHls) || isXiaohongshuHevcStreamPath(pathname)) continue;
 
       const bucket = ensureBucket(item.quality_type, item.quality_type_name);
@@ -2994,7 +2989,7 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
     }
   }
 
-  if (buckets.size === 0 && (meta.kind === 'live' || meta.kind === 'replay')) {
+  if (supportsFlv && buckets.size === 0 && (meta.kind === 'live' || meta.kind === 'replay')) {
     const fallbackCandidates = [
       meta.deeplinkFlvUrl,
       `https://live-source-play.xhscdn.com/live/${cleanId}.flv`,
@@ -3018,6 +3013,7 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
           allowLoopbackForTest: req.allowLoopbackProbeForTest,
         })
       ) {
+        usedProbedFlv = true;
         const bucket = ensureBucket('HD', '原画');
         const lineMeta = classifyXhsLineFromUrl(candidate);
         bucket.flvByLine.set(lineMeta.id, { ...lineMeta, url: candidate });
@@ -3124,11 +3120,17 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
     avatarUrl: meta.avatarUrl,
     coverUrl: meta.coverUrl,
     flvUrl: selectedFlv,
+    flvCodec: selectedFlv && !usedProbedFlv ? 'avc' : undefined,
     hlsUrl: selectedHls,
+    hlsCodec: selectedHls ? 'avc' : undefined,
     referer: XHS_WEB_REFERER,
     qualities,
     lines,
   };
+}
+
+function directStreamCodec(value?: string): DirectStreamCodec | undefined {
+  return value === 'avc' || value === 'hevc' || value === 'av1' ? value : undefined;
 }
 
 export function resolveDirectStream(
@@ -3153,6 +3155,12 @@ async function resolveDirectStreamInternal(
     if (extractorTransport.getStore()) {
       if (!target) throw new Error('请选择有效的直播间');
       req = { ...req, ...target };
+    }
+    const { lineId, supportedContainers } = req;
+    if (lineId && supportedContainers &&
+        ((!supportedContainers.hls && /^hls(?:-|$)/i.test(lineId)) ||
+         (!supportedContainers.flv && /^flv(?:-|$)/i.test(lineId)))) {
+      req = { ...req, lineId: undefined };
     }
     let result: DirectStreamResult;
     switch (req.platform) {

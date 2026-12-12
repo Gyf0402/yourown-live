@@ -20,6 +20,17 @@ import {
 const VALID_AREAS = new Set<DanmakuArea>(['third', 'half', 'full']);
 const VALID_MODES = new Set<DanmakuMode>(['scroll', 'chat']);
 
+function hasSignedXiaohongshuRoomUrl(rawUrl: string, roomId: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (!url.searchParams.has('xsec_token')) return false;
+    const parsed = parseLiveInput(url.href);
+    return parsed.ok && parsed.platform === 'xiaohongshu' && parsed.roomId === roomId;
+  } catch {
+    return false;
+  }
+}
+
 export function applyCastRemoteCommandToSettings(
   prev: AppSettings,
   channels: ReadonlyArray<Channel>,
@@ -370,10 +381,15 @@ export class VersionedStateAuthority {
     };
   }
 
+  public getLibraryOperationReplay(opId: string): LibraryOperationResult | undefined {
+    const replay = this.libraryReplay.get(opId);
+    return replay && { ...replay, snapshot: this.getLibrarySnapshot() };
+  }
+
   public applyLibraryOperation(op: ChannelLibraryOperation): LibraryOperationResult {
     const opId = op.type === 'enrich-channel-meta' || op.type === 'enrich-channels-meta-batch' ? undefined : op.opId;
-    const replay = opId && this.libraryReplay.get(opId);
-    if (replay) return { ...replay, snapshot: this.getLibrarySnapshot() };
+    const replay = opId && this.getLibraryOperationReplay(opId);
+    if (replay) return replay;
 
     const before = this.getLibrarySnapshot();
     let { channels, customGroups, hiddenDefaultGroups } = before;
@@ -404,10 +420,13 @@ export class VersionedStateAuthority {
           ? getFallbackGroup(getVisibleGroups(customGroups, hiddenDefaultGroups, channels).filter((g) => g !== '全部'))
           : name;
         if (existing) {
+          const keepSignedUrl = existing.platform === 'xiaohongshu' && existing.roomId === incoming.roomId &&
+            hasSignedXiaohongshuRoomUrl(existing.url, incoming.roomId) &&
+            !hasSignedXiaohongshuRoomUrl(incoming.url, incoming.roomId);
           const merged = {
             ...existing,
             roomId: incoming.roomId,
-            url: incoming.url,
+            url: keepSignedUrl ? existing.url : incoming.url,
             hostId: hostId ?? existing.hostId,
             name: incoming.remarkLocked || (!existing.remarkLocked && !isPlaceholderChannelName(incoming))
               ? incoming.name : existing.name,

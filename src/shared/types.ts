@@ -216,6 +216,7 @@ export interface DirectStreamRequest {
   autoHighestQuality?: boolean;
   supportsHevc?: boolean;
   supportedCodecs?: ClientCodecCapabilities;
+  supportedContainers?: { flv: boolean; hls: boolean };
   /**
    * When true, any upstream CDN speed/fallback probes must pass hop-by-hop
    * public-unicast DNS validation and pinned IP connection before touching sockets.
@@ -223,6 +224,8 @@ export interface DirectStreamRequest {
   enforcePublicStreamProbe?: boolean;
   allowLoopbackProbeForTest?: boolean;
 }
+
+export type DirectStreamCodec = 'avc' | 'hevc' | 'av1';
 
 export interface DirectStreamResult {
   playerObservation?: PlayerLiveStatusObservation;
@@ -238,9 +241,11 @@ export interface DirectStreamResult {
   coverUrl?: string;
   category?: string;
   flvUrl?: string;
+  flvCodec?: DirectStreamCodec;
   flvFallbackUrl?: string;
   flvFallbackQualityId?: string;
   hlsUrl?: string;
+  hlsCodec?: DirectStreamCodec;
   referer: string;
   qualities: StreamOptionItem[];
   lines: StreamOptionItem[];
