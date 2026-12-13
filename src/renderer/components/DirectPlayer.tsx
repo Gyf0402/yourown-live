@@ -2257,6 +2257,7 @@ export function DirectPlayer({
 
       {!tvMode && (
         <SuperChatPanel
+          padMode={padMode}
           playerRef={containerRef}
           slotIndex={slotIndex}
           platform={platform}

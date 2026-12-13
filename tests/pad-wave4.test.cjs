@@ -283,15 +283,24 @@ test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言�
   const sc = { id: 'sc1', platform: 'bilibili', roomKey: 'bilibili:123', user: '观众', text: '你好',
     price: 30, priceLabel: '¥30', ts: now, expiresAt: now + 30_000 };
   const { SuperChatPanel } = loadSource('renderer/components/SuperChatPanel.tsx', {
+    '../player/useSuperChatPosition': loadSource('renderer/player/useSuperChatPosition.ts', { react: stubHooks }, { window: {} }),
     react: { ...stubHooks, useReducer: (_reduce, _initial, init) => {
       const before = init();
       return [{ ...before, drawerOpen: true, toastItem: sc, sc: { ...before.sc, items: [sc] } }, noOp];
     } },
   }, { window: {} });
-  const panelOpts = { platform: 'bilibili', enabled: true, showSuperChat: true, slotIndex: 0 };
+  const panelOpts = { platform: 'bilibili', enabled: true, showSuperChat: true, slotIndex: 0, playerRef: { current: null } };
   const drawer = node => node.props['aria-label'] === '醒目留言历史';
-  assert.equal(visit(SuperChatPanel(panelOpts), drawer).length, 1);
-  const lockedPanel = SuperChatPanel({ ...panelOpts, touchLocked: true });
+  const row = node => node.props.className === 'sc-bar-row';
+  const positionLock = node => node.props.className === 'sc-position-lock';
+  const desktopPanel = SuperChatPanel(panelOpts);
+  assert.ok(visit(desktopPanel, row)[0].props.style);
+  assert.equal(visit(desktopPanel, positionLock).length, 1);
+  const padPanel = SuperChatPanel({ ...panelOpts, padMode: true });
+  assert.equal(visit(padPanel, drawer).length, 1);
+  assert.equal(visit(padPanel, row)[0].props.style, undefined);
+  assert.equal(visit(padPanel, positionLock).length, 0);
+  const lockedPanel = SuperChatPanel({ ...panelOpts, padMode: true, touchLocked: true });
   assert.equal(visit(lockedPanel, drawer).length, 0);
   assert.equal(lockedPanel.props.inert, true);
   assert.equal(visit(lockedPanel, node => /展开醒目留言/.test(node.props['aria-label']))[0].props.disabled, true);

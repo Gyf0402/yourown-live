@@ -655,7 +655,8 @@ test('静态入口和精确静态白名单，pad.html 修改后重建 dist 依�
   assert.equal((await request('/pad')).text, 'dev HTML');
   assert.equal(upstream[0], '/pad.html');
   for (const module of ['/src/pad/app.tsx', '/src/shared/stage-layout.ts', '/src/shared/room-playback-delay.ts',
-    '/src/shared/playback-danmaku-queue.ts', '/src/shared/watch-stats.ts']) {
+    '/src/shared/playback-danmaku-queue.ts', '/src/shared/watch-stats.ts',
+    '/src/renderer/player/useSuperChatPosition.ts', '/src/shared/superchat-position.ts']) {
     assert.equal((await request(module)).text, 'dev module');
   }
   assert.equal((await request('/src/pad/missing.ts')).status, 404);

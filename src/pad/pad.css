@@ -274,9 +274,20 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
 .pad-app .direct-player-root[data-pad-controls='open'] .direct-controls-bar > * { pointer-events: auto; }
 .pad-app .sc-overlay-anchor {
   --pad-sc-top: max(var(--pad-sc-edge-top, 10px), var(--pad-sc-head-offset, 0px));
-  top: var(--pad-sc-top);
+  inset: var(--pad-sc-top) 10px auto auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: min(332px, calc(100% - 20px));
   max-height: max(0px, calc(100% - var(--pad-sc-top) - 52px));
 }
+.pad-app .sc-overlay-anchor > *, .pad-app .sc-active-pills { position: static; }
+.pad-app .sc-bar-row { flex-shrink: 0; justify-content: flex-end; max-width: 100%; }
+.pad-app .sc-active-pills { width: auto; min-width: 0; }
+.pad-app .sc-toggle-capsule { flex: none; height: 40px; padding-inline: 9px; touch-action: manipulation; }
+.pad-app .sc-toast-card { flex-shrink: 0; width: min(286px, 100%); }
+.pad-app .sc-history-drawer { flex: 0 1 auto; width: min(320px, 100%); max-height: 360px; }
 .pad-app .direct-player-root[data-touch-locked] :is(.danmaku-chat-panel, .sc-overlay-anchor, .sc-overlay-anchor *) { pointer-events: none; }
 .pad-floating-composer {
   position: fixed;

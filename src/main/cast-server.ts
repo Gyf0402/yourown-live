@@ -97,6 +97,7 @@ const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/shared/danmaku-layout',
   '/src/shared/platforms',
   '/src/shared/superchat',
+  '/src/shared/superchat-position',
   '/src/shared/types',
   '/node_modules/',
   '/@vite/',

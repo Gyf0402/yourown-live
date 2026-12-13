@@ -488,6 +488,7 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
     return { tag, props };
   };
   const document = {
+    documentElement: {},
     hidden: false,
     createElement() {
       const sprite = { width: 0, height: 0 };
@@ -524,6 +525,7 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
   const exports = {};
   runInNewContext(outputText, {
     exports, window, document, HTMLVideoElement: Video,
+    getComputedStyle: () => ({ fontFamily: 'system-ui, sans-serif' }),
     ResizeObserver: class { observe() {} disconnect() {} },
     require: id => deps[id] ?? require(id.replace('../../shared/', '../dist-electron/shared/') + '.js'),
   });
