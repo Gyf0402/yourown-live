@@ -103,6 +103,8 @@ interface DanmakuOverlayProps {
   subscribeBatch?: DanmakuBatchSubscriber;
   subscribeSuperChat?: (slotIndex: number, listener: (ev: SuperChatEvent) => void) => () => void;
   touchLocked?: boolean;
+  superChatResyncToken?: number;
+  loginHint?: string;
   delayQueue?: PlaybackDanmakuQueue;
   deliveryRoomKey?: string;
   sendState: DanmakuSendState;
@@ -254,6 +256,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   subscribeBatch,
   subscribeSuperChat,
   touchLocked = false,
+  superChatResyncToken,
+  loginHint,
   delayQueue,
   deliveryRoomKey,
   sendState,
@@ -282,6 +286,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const repeatPopoverRef = useRef<HTMLDivElement | null>(null);
   const canDirectSend = supportsDirectDanmakuSend(platform);
   const canRepeat = Boolean(canDirectSend && onSendDanmaku && !touchLocked);
+  const lastSuperChatResync = useRef(superChatResyncToken);
   const canSubscribeSuperChat = Boolean(subscribeSuperChat || !subscribeBatch);
   const scBindingKey = deliveryRoomKey ?? streamKey;
   const maxLength = getDirectDanmakuMaxLength(platform);
@@ -959,6 +964,10 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         }
       }
     };
+    if (lastSuperChatResync.current !== superChatResyncToken && platform) {
+      lastSuperChatResync.current = superChatResyncToken;
+      removeSuperChats({ slotIndex, platform, roomKey: scBindingKey, leaseGeneration: 0, revision: 0, resyncRequired: true });
+    }
     const unsubscribe = (subscribeSuperChat ?? subscribeSlotSuperChat)(slotIndex, (ev) => {
       const resyncProjection = Boolean(subscribeSuperChat && ev.resyncRequired);
       if ((!ev.deletedIds?.length && !resyncProjection) ||
@@ -974,7 +983,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       active = false;
       unsubscribe();
     };
-  }, [enabled, slotIndex, canSubscribeSuperChat, subscribeSuperChat, streamKey, delayQueue, deliveryRoomKey]);
+  }, [enabled, slotIndex, canSubscribeSuperChat, subscribeSuperChat, streamKey, delayQueue, deliveryRoomKey, superChatResyncToken, platform, scBindingKey]);
 
   // Auto-scroll mini chat stream unless hovered
   useEffect(() => {
@@ -1091,7 +1100,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
   const handleSubmitChatInput = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onSendDanmaku || sendState !== 'idle' || !chatInput.trim()) return;
+    if (touchLocked || !onSendDanmaku || sendState !== 'idle' || !chatInput.trim()) return;
     const res = await onSendDanmaku(chatInput);
     if (res.ok) setChatInput('');
     window.setTimeout(() => chatInputRef.current?.focus(), 0);
@@ -1143,6 +1152,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           >
             {sendState === 'sending' ? '发送中' : '+1'}
           </button>
+        ) : loginHint ? (
+          <span className="danmaku-repeat-status">{loginHint}</span>
         ) : (
           <button type="button" className="danmaku-repeat-action" onClick={() => onLoginPlatform?.(platform)}>
             登录{PLATFORMS[platform].shortName}
@@ -1213,7 +1224,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           )}
         </div>
 
-        {platform && onSendDanmaku && (
+        {!touchLocked && platform && onSendDanmaku && (
           <div className="danmaku-chat-composer">
             {canDirectSend ? (
               isPlatformLoggedIn ? (
@@ -1239,6 +1250,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
                     <Send size={12} />
                   </button>
                 </form>
+              ) : loginHint ? (
+                <span className="danmaku-chat-helper-row">{loginHint}</span>
               ) : (
                 <button
                   type="button"

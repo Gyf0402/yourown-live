@@ -503,6 +503,7 @@ export const SuperChatPanel = memo(function SuperChatPanel({
     <div
       ref={panelRef}
       className={`sc-overlay-anchor ${effectiveDrawerOpen ? 'is-open' : ''}`}
+      inert={touchLocked}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
@@ -592,6 +593,7 @@ export const SuperChatPanel = memo(function SuperChatPanel({
               type="button"
               className="sc-toast-close"
               aria-label="关闭醒目留言提示"
+              disabled={touchLocked}
               onClick={(e) => {
                 e.stopPropagation();
                 dispatch({ type: 'dismiss-toast' });

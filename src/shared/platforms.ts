@@ -276,7 +276,7 @@ export function formatBossKeyShortcut(shortcut: unknown, platform?: NodeJS.Platf
 export function getVisibleGroups(
   customGroups: string[] = [],
   hiddenDefaultGroups: string[] = [],
-  channels: Channel[] = []
+  channels: ReadonlyArray<Pick<Channel, 'group'>> = []
 ): string[] {
   const hiddenSet = new Set(hiddenDefaultGroups.filter((g) => g && g !== '全部'));
   const set = new Set<string>(['全部']);

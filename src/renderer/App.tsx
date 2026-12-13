@@ -1395,6 +1395,11 @@ export function App() {
     setCastStatus(next);
   }, []);
 
+  const handleRefreshPadQr = useCallback(async () => {
+    if (typeof window.livehub?.refreshPadPairingQr !== 'function') return;
+    setCastStatus(await window.livehub.refreshPadPairingQr());
+  }, []);
+
   const handleRespondCastPairing = useCallback(async (requestId: string, approve: boolean) => {
     if (typeof window.livehub?.respondCastPairing !== 'function') return;
     const next = await window.livehub.respondCastPairing(requestId, approve);
@@ -1790,7 +1795,8 @@ export function App() {
           <Tv size={18} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
           <div className="cast-floating-pairing-text">
             <strong>
-              {castStatus!.pendingPairings[0].role === 'tv' ? '电视大屏' : '手机遥控器'}请求接入 ·
+              {castStatus!.pendingPairings[0].role === 'tv' ? '电视大屏请求接入'
+                : castStatus!.pendingPairings[0].role === 'pad' ? '平板端请求配对' : '手机遥控器请求接入'} ·
               配对码 {castStatus!.pendingPairings[0].code}
             </strong>
             <span>
@@ -1821,6 +1827,7 @@ export function App() {
           onClose={() => setCastModalOpen(false)}
           onUpdateConfig={handleUpdateCastConfig}
           onRefreshRemoteQr={handleRefreshRemoteQr}
+          onRefreshPadQr={handleRefreshPadQr}
           onRespondPairing={handleRespondCastPairing}
           onRevokeDevice={handleRevokeCastDevice}
           onStopAll={handleStopAllCasting}
