@@ -150,6 +150,47 @@ const stubHooks = {
 };
 const noOp = () => {};
 
+test('Pad 添加主播期间改选其他主播或关闭抽屉，迟到的响应不会抢占画面', async () => {
+  for (const action of ['select', 'close', 'wait']) {
+    const plays = [];
+    const cleanups = [];
+    const unmount = () => cleanups.splice(0).forEach(cleanup => cleanup?.());
+    const effect = setup => cleanups.push(setup());
+    let finishAdd;
+    const values = [];
+    let cursor = 0;
+    const { PadSidebarDrawer } = loadSource('pad/PadSidebarDrawer.tsx', {
+      react: {
+        ...stubHooks, useEffect: effect, useLayoutEffect: effect,
+        useState(initial) {
+          const index = cursor++;
+          return [values[index] ?? initial, value => { values[index] = value; }];
+        },
+      },
+      './pad-api': {
+        makePadCommandId: () => 'add',
+        padFetch: () => new Promise(resolve => { finishAdd = resolve; }),
+      },
+    }, { window: { addEventListener: noOp, removeEventListener: noOp } });
+    const channel = { id: 'B', platform: 'douyin', roomId: '1002', name: 'B', group: '综合' };
+    const render = () => PadSidebarDrawer({
+      connection: { library: { channels: [channel], customGroups: [], hiddenDefaultGroups: [] }, statuses: {} },
+      activeSlot: 0, visibleCount: 1, onClose: unmount,
+      onPlay: (slot, item) => { plays.push([slot, item.id]); unmount(); },
+    });
+    const form = tree => visit(tree, node => node.type === 'form')[0];
+    visit(form(render()), node => node.type === 'input')[0].props.onChange({ target: { value: '1001' } });
+    cursor = 0;
+    const drawer = render();
+    form(drawer).props.onSubmit({ preventDefault: noOp });
+    if (action === 'select') visit(drawer, node => node.props.className === 'pad-channel-main')[0].props.onClick();
+    if (action === 'close') visit(drawer, node => node.props['aria-label'] === '关闭主播库')[0].props.onClick();
+    finishAdd({ ok: true, channel: { ...channel, id: 'A', roomId: '1001', name: 'A' } });
+    await new Promise(setImmediate);
+    assert.deepEqual(plays, action === 'select' ? [[0, 'B']] : action === 'close' ? [] : [[0, 'A']]);
+  }
+});
+
 test('未配对的 Pad 在同一标签页收到扫码片段时发起配对', async () => {
   const handlers = new Map();
   const location = { hash: '', pathname: '/pad', search: '' };

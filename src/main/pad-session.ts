@@ -32,7 +32,7 @@ type Selection = {
   qualityId?: string;
   lineId?: string;
   disableHevc?: boolean;
-  preferHls?: boolean;
+  hlsOnly?: boolean;
 };
 export const padDanmakuLeaseId = (deviceId: string, slotIndex: number) => `pad:${deviceId}:slot-${slotIndex}`;
 
@@ -665,7 +665,7 @@ export class PadSessionController {
         case 'PAD_SELECT_LINE':
           if (!optionId(msg.lineId)) return ack('无效的线路');
           selection.lineId = msg.lineId;
-          selection.preferHls = false;
+          selection.hlsOnly = false;
           break;
         case 'PAD_RECONNECT_SLOT': {
           if (!safePadText(msg.reason)) return ack('无效的重连原因');
@@ -677,8 +677,9 @@ export class PadSessionController {
             if (msg.reason === 'hevc-decode-error') selection.disableHevc = true;
             else {
               if (!dev.pipeline.hls) return ack('当前浏览器不支持 HLS 播放');
-              selection.preferHls = true;
               const hlsLine = view.lines.find(line => line.id === 'hls' || line.id === 'hls-backup');
+              // 有独立 HLS 线路时由提取器选线，保留 FLV 备选。共用线路的平台才需要按容器降级。
+              selection.hlsOnly = !hlsLine;
               if (hlsLine) selection.lineId = hlsLine.id;
             }
           } else if (view.lines.length > 1) {
@@ -706,8 +707,7 @@ export class PadSessionController {
     const current = () => currentOwner() && intent === slot.slotIntentToken;
     const { platform, roomId, internalRoomUrl, playRef } = target;
     const { pipeline } = dev;
-    const prefersHls = pipeline.hls && (selection.preferHls || selection.lineId === 'hls' || selection.lineId === 'hls-backup');
-    const negotiateFlv = pipeline.flvMse && !prefersHls;
+    const negotiateFlv = pipeline.flvMse && !(pipeline.hls && selection.hlsOnly);
     const hevcFlv = negotiateFlv && pipeline.mseHevc && !selection.disableHevc;
     const av1Flv = negotiateFlv && pipeline.mseAv1;
     this.globalExtractions++;

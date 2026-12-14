@@ -1223,6 +1223,51 @@ test('抖音主备线路按实际 URL 标记编码，清除客户端不支持的
 });
 
 
+async function connectDouyinPad(t, withHls = true) {
+  const main = {
+    flv: 'https://cdn.example.org/live.flv',
+    ...(withHls ? { hls: 'https://cdn.example.org/live.m3u8' } : {}),
+    sdk_params: JSON.stringify({ VCodec: 'h264' }),
+  };
+  const restrictedFetcher = async input => {
+    if (!String(input).includes('/webcast/room/web/enter/')) return new Response('');
+    const stream_data = JSON.stringify({ data: { origin: { main } } });
+    return Response.json({ data: { data: [{
+      status: 2, stream_url: { live_core_sdk_data: { pull_data: { stream_data } } },
+    }] } });
+  };
+  const { connect } = fixture(t, {
+    resolveStream: req => resolveDirectStream(req, {}, { transportPolicy: 'restricted', restrictedFetcher }),
+  });
+  return connect();
+}
+
+const douyinRoom = { kind: 'room', platform: 'douyin', roomId: '1001' };
+
+test('Pad 手选或自动切到抖音 HLS 后仍可切回 FLV', async t => {
+  const pad = await connectDouyinPad(t);
+  await pad.command(open(0, douyinRoom));
+  for (const command of [
+    { type: 'PAD_SELECT_LINE', lineId: 'hls' },
+    { type: 'PAD_RECONNECT_SLOT', reason: 'prefer-hls' },
+  ]) {
+    assert.equal(pad.stream.container, 'flv');
+    await pad.command({ ...command, slotIndex: 0, expectedEpoch: pad.stream.mediaEpoch });
+    assert.equal(pad.stream.container, 'hls');
+    assert.deepEqual(pad.stream.lines.map(line => [line.id, line.active]), [['flv', false], ['hls', true]]);
+    await pad.command({ type: 'PAD_SELECT_LINE', lineId: 'flv', slotIndex: 0, expectedEpoch: pad.stream.mediaEpoch });
+    assert.equal(pad.stream.container, 'flv');
+  }
+});
+
+test('Pad 恢复抖音房间时已保存的 HLS 线路失效，仍可使用 FLV', async t => {
+  const pad = await connectDouyinPad(t, false);
+  await pad.command({ ...open(0, douyinRoom), preferredLineId: 'hls' });
+  assert.equal(pad.stream.container, 'flv');
+  assert.ok(pad.stream.flvProxyUrl);
+  assert.deepEqual(pad.stream.lines.map(line => [line.id, line.active]), [['flv', true]]);
+});
+
 test('prefer-hls 让 B 站真实提取器先按 HLS 筛选档位和线路', async t => {
   const { source, resolveStream } = mockBilibiliExtractor();
   source.streams = [

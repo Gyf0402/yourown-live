@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pin, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { getVisibleGroups, PLATFORMS } from '../shared/platforms';
 import type { PadChannelItem, PlatformId } from '../shared/types';
@@ -25,6 +25,11 @@ export function PadSidebarDrawer({ connection, activeSlot, visibleCount, onClose
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [confirmId, setConfirmId] = useState<string>();
+  const drawerOpen = useRef(false);
+  useLayoutEffect(() => {
+    drawerOpen.current = true;
+    return () => { drawerOpen.current = false; };
+  }, []);
   const groups = useMemo(() => getVisibleGroups(customGroups, hiddenDefaultGroups, channels),
     [customGroups, hiddenDefaultGroups, channels]);
   const currentGroup = groups.includes(group) ? group : '全部';
@@ -57,6 +62,8 @@ export function PadSidebarDrawer({ connection, activeSlot, visibleCount, onClose
           group: currentGroup === '全部' ? undefined : currentGroup,
         },
       );
+      // 添加操作仍可写入共享库，关闭抽屉或改选主播后不再自动切台。
+      if (!drawerOpen.current) return;
       if (result.httpStatus === 401) return onExpired();
       if (result.needsPlatform) {
         setNeedsPlatform(true);
