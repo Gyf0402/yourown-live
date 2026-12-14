@@ -16,13 +16,17 @@ import {
   supportsDirectDanmaku,
   supportsDirectDanmakuSend,
 } from '../../shared/platforms';
-import { buildSuperChatProjectionText, resolveSuperChatPalette } from '../../shared/superchat';
+import {
+  buildSuperChatProjectionText, canDisplaySuperChatProjection, resolveSuperChatPalette,
+  updateSuperChatProjectionState, type SuperChatProjectionState,
+} from '../../shared/superchat';
 import type {
   DanmakuArea,
   DanmakuMessage,
   DanmakuMode,
   PlatformId,
   SendDanmakuResult,
+  SuperChatEvent,
 } from '../../shared/types';
 import { subscribeSlotSuperChat } from './SuperChatPanel';
 import type { PlaybackDanmakuQueue } from '../../shared/playback-danmaku-queue';
@@ -55,6 +59,7 @@ interface CanvasBullet {
 
 interface DanmakuHit {
   text: string;
+  scId?: string;
   left: number;
   right: number;
   top: number;
@@ -63,6 +68,7 @@ interface DanmakuHit {
 
 interface DanmakuSelection {
   text: string;
+  scId?: string;
   x: number;
   y: number;
   chatRight?: number;
@@ -95,6 +101,10 @@ interface DanmakuOverlayProps {
   blockKeywords?: string[];
   showSuperChat?: boolean;
   subscribeBatch?: DanmakuBatchSubscriber;
+  subscribeSuperChat?: (slotIndex: number, listener: (ev: SuperChatEvent) => void) => () => void;
+  touchLocked?: boolean;
+  superChatResyncToken?: number;
+  loginHint?: string;
   delayQueue?: PlaybackDanmakuQueue;
   deliveryRoomKey?: string;
   sendState: DanmakuSendState;
@@ -249,6 +259,10 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   blockKeywords = [],
   showSuperChat = true,
   subscribeBatch,
+  subscribeSuperChat,
+  touchLocked = false,
+  superChatResyncToken,
+  loginHint,
   delayQueue,
   deliveryRoomKey,
   sendState,
@@ -261,7 +275,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const drawnHitsRef = useRef<DanmakuHit[]>([]);
   const spriteCacheRef = useRef<Map<string, CachedSprite>>(new Map());
   const seenIdsRef = useRef<Set<string>>(new Set());
-  const revokedSuperChatIdsRef = useRef<Set<string>>(new Set());
+  const scProjectionRef = useRef<SuperChatProjectionState>({ revokedIds: new Set(), resyncVersion: 0 });
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<number>(0);
   const needsRedrawRef = useRef<boolean>(false);
@@ -276,7 +290,10 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const [repeatFailure, setRepeatFailure] = useState<{ selection: DanmakuSelection; message: string } | null>(null);
   const repeatPopoverRef = useRef<HTMLDivElement | null>(null);
   const canDirectSend = supportsDirectDanmakuSend(platform);
-  const canRepeat = Boolean(canDirectSend && onSendDanmaku);
+  const canRepeat = Boolean(canDirectSend && onSendDanmaku && !touchLocked);
+  const lastSuperChatResync = useRef(superChatResyncToken);
+  const canSubscribeSuperChat = Boolean(subscribeSuperChat || !subscribeBatch);
+  const scBindingKey = deliveryRoomKey ?? streamKey;
   const maxLength = getDirectDanmakuMaxLength(platform);
 
   const safeOpacity = Math.max(0.15, Math.min(1, Number.isFinite(opacity) ? opacity : 0.85));
@@ -423,9 +440,12 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
   // Clear stale bullets, cached sprites, mini-chat & seen IDs when switching to a different room/stream
   useEffect(() => {
+    scProjectionRef.current = { revokedIds: new Set(), resyncVersion: 0 };
+  }, [slotIndex, scBindingKey]);
+
+  useEffect(() => {
     clearAllBulletsAndSprites();
     seenIdsRef.current.clear();
-    revokedSuperChatIdsRef.current.clear();
     setChatMessages([]);
     setChatInput('');
     const canvas = canvasRef.current;
@@ -433,7 +453,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       const ctx = canvas.getContext('2d');
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
-  }, [streamKey, delayQueue]);
+  }, [slotIndex, streamKey, delayQueue, deliveryRoomKey]);
 
   useEffect(() => {
     return () => clearAllBulletsAndSprites();
@@ -560,6 +580,16 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
       const list = bulletsRef.current;
       if (list.length === 0) {
+        drawnHitsRef.current.length = 0;
+        if (needsRedrawRef.current) {
+          const { w, h, dpr } = sizeRef.current;
+          const ctx = canvas.getContext('2d');
+          if (ctx && w > 0 && h > 0) {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, w, h);
+            needsRedrawRef.current = false;
+          }
+        }
         rafRef.current = null;
         return;
       }
@@ -682,6 +712,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
             const hit = hits[hitCount] ??= { text: '', left: 0, right: 0, top: 0, bottom: 0 };
             hitCount += 1;
             hit.text = b.repeatText ?? b.text;
+            hit.scId = b.scId;
             hit.left = textX;
             hit.right = hit.left + b.width;
             hit.top = textY;
@@ -689,7 +720,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           }
         }
       }
-      if (hits) hits.length = hitCount;
+      drawnHitsRef.current.length = hitCount;
 
       bulletsRef.current = alive;
       if (alive.length > 0 && !cfg.paused) {
@@ -718,12 +749,12 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           window.cancelAnimationFrame(rafRef.current);
           rafRef.current = null;
         }
-      } else if (bulletsRef.current.length > 0 && !styleRef.current.paused && !styleRef.current.isObscured) {
+      } else if (needsRedrawRef.current || (bulletsRef.current.length > 0 && !styleRef.current.paused)) {
         ensureLoop.current();
       }
     };
 
-    if (!document.hidden && bulletsRef.current.length > 0) {
+    if (!document.hidden && (bulletsRef.current.length > 0 || needsRedrawRef.current)) {
       needsRedrawRef.current = true;
       ensureLoop.current();
     }
@@ -746,6 +777,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     safeFontSize,
     safeSpeed,
     area,
+    canRepeat,
   ]);
 
   // Subscribe via singleton O(1) slot dispatcher (or custom WebSocket subscriber on TV receiver)
@@ -754,7 +786,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
     const subscribeFn = subscribeBatch ?? subscribeSlotDanmaku;
     let active = true;
-    const displayBatch = (slotBatch: DanmakuMessage[]) => {
+    const displayBatch = (slotBatch: DanmakuMessage[], scVersion: number) => {
       if (!active) return;
       const cfg = styleRef.current;
       if (!cfg.enabled || cfg.paused) return;
@@ -765,7 +797,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         const msg = slotBatch[i];
         if (!msg.text || seenIdsRef.current.has(msg.id)) continue;
         seenIdsRef.current.add(msg.id);
-        if (msg.superChat && (!cfg.showSuperChat || revokedSuperChatIdsRef.current.has(msg.superChat.id))) continue;
+        if (msg.superChat && (!cfg.showSuperChat ||
+            !canDisplaySuperChatProjection(scProjectionRef.current, msg.superChat.id, scVersion))) continue;
         if (activeMatchers.length > 0 && activeMatchers.some((fn) => fn(msg.text))) {
           continue;
         }
@@ -882,10 +915,11 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         ? batch.filter((msg) => !msg.deliveryRoomKey || msg.deliveryRoomKey === deliveryRoomKey)
         : batch;
       if (currentBatch.length === 0) return;
+      const scVersion = scProjectionRef.current.resyncVersion;
       if (delayQueue) {
-        delayQueue.enqueue(() => displayBatch(currentBatch), true);
+        delayQueue.enqueue(() => displayBatch(currentBatch, scVersion), true);
       } else {
-        displayBatch(currentBatch);
+        displayBatch(currentBatch, scVersion);
       }
     });
 
@@ -897,27 +931,28 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
   // Remove revoked SCs from both chatMessages and active scrolling Canvas bullets
   useEffect(() => {
-    if (!enabled || subscribeBatch) return;
+    if (!enabled || !canSubscribeSuperChat) return;
     let active = true;
-    const removeSuperChats = (ids: string[]) => {
+    const removeSuperChats = (event: SuperChatEvent) => {
       if (!active) return;
-      const delSet = new Set(ids);
-      if (delayQueue) {
-        const revoked = revokedSuperChatIdsRef.current;
-        for (const id of delSet) revoked.add(id);
-        if (revoked.size > 500) revokedSuperChatIdsRef.current = new Set(Array.from(revoked).slice(-250));
-      }
+      const previous = scProjectionRef.current;
+      const nextState = updateSuperChatProjectionState(previous, event);
+      scProjectionRef.current = nextState;
+      const deletedIds = new Set(event.deletedIds);
+      const keep = (id?: string) => !id || (!deletedIds.has(id) &&
+        canDisplaySuperChatProjection(nextState, id, previous.resyncVersion));
       setChatMessages((prev) => {
-        const next = prev.filter((m) => !m.superChat || !delSet.has(m.superChat.id));
+        const next = prev.filter(m => keep(m.superChat?.id));
         return next.length === prev.length ? prev : next;
       });
+      setSelection(current => keep(current?.scId) ? current : null);
       const bullets = bulletsRef.current;
       if (bullets.length > 0) {
         let removedAny = false;
         const kept: CanvasBullet[] = [];
         for (let i = 0; i < bullets.length; i++) {
           const b = bullets[i];
-          if (b.scId && delSet.has(b.scId)) {
+          if (!keep(b.scId)) {
             const sp = b.sprite;
             b.sprite = null;
             releaseSpriteRef(sp);
@@ -928,25 +963,32 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         }
         if (removedAny) {
           bulletsRef.current = kept;
+          drawnHitsRef.current.length = 0;
           needsRedrawRef.current = true;
           ensureLoop.current();
         }
       }
     };
-    const unsubscribe = subscribeSlotSuperChat(slotIndex, (ev) => {
-      const ids = ev.deletedIds;
-      if (!ids?.length || (deliveryRoomKey && ev.deliveryRoomKey && ev.deliveryRoomKey !== deliveryRoomKey)) return;
-      if (delayQueue) {
-        delayQueue.enqueue(() => removeSuperChats(ids));
+    if (lastSuperChatResync.current !== superChatResyncToken && platform) {
+      lastSuperChatResync.current = superChatResyncToken;
+      removeSuperChats({ slotIndex, platform, roomKey: scBindingKey, leaseGeneration: 0, revision: 0, resyncRequired: true });
+    }
+    const unsubscribe = (subscribeSuperChat ?? subscribeSlotSuperChat)(slotIndex, (ev) => {
+      const resyncProjection = Boolean(subscribeSuperChat && ev.resyncRequired);
+      if ((!ev.deletedIds?.length && !resyncProjection) ||
+          (deliveryRoomKey && ev.deliveryRoomKey && ev.deliveryRoomKey !== deliveryRoomKey)) return;
+      const projectionEvent = { ...ev, resyncRequired: resyncProjection };
+      if (delayQueue && !resyncProjection) {
+        delayQueue.enqueue(() => removeSuperChats(projectionEvent));
       } else {
-        removeSuperChats(ids);
+        removeSuperChats(projectionEvent);
       }
     });
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [enabled, slotIndex, subscribeBatch, streamKey, delayQueue, deliveryRoomKey]);
+  }, [enabled, slotIndex, canSubscribeSuperChat, subscribeSuperChat, streamKey, delayQueue, deliveryRoomKey, superChatResyncToken, platform, scBindingKey]);
 
   // Auto-scroll mini chat stream unless hovered
   useEffect(() => {
@@ -957,9 +999,9 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     }
   }, [chatMessages, mode, chatHovered]);
 
-  const selectDanmaku = useCallback((text: string, clientX: number, clientY: number, row?: HTMLElement, keyboard = false) => {
+  const selectDanmaku = useCallback((text: string, scId: string | undefined, clientX: number, clientY: number, row?: HTMLElement, keyboard = false) => {
     const player = playerRef.current;
-    if (!player) return;
+    if (!player || !canRepeat) return;
     const rect = player.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const scaleX = player.clientWidth / rect.width;
@@ -967,14 +1009,16 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     setRepeatFailure(null);
     setSelection({
       text,
+      scId,
       x: (clientX - rect.left) * scaleX,
       y: (clientY - rect.top) * player.clientHeight / rect.height,
       chatRight: chatRight === undefined ? undefined : (chatRight - rect.left) * scaleX,
       keyboard,
     });
-  }, [playerRef]);
+  }, [playerRef, canRepeat]);
 
   useLayoutEffect(() => {
+    if (!canRepeat) drawnHitsRef.current.length = 0;
     setSelection(null);
     setRepeatFailure(null);
   }, [streamKey, mode, enabled, isObscured, canRepeat]);
@@ -983,7 +1027,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     const player = playerRef.current;
     if (!player || !enabled || isObscured || !canRepeat || mode !== 'scroll') return;
     const selectFromFrame = (event: MouseEvent) => {
-      if (!(event.target instanceof HTMLVideoElement) || event.button !== 0) return;
+      if (!styleRef.current.canRepeat || !(event.target instanceof HTMLVideoElement) || event.button !== 0) return;
       const canvas = canvasRef.current;
       const rect = canvas?.getBoundingClientRect();
       if (!rect?.width || !rect.height || event.detail > 1) {
@@ -998,7 +1042,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         for (let i = hits.length - 1; i >= 0; i -= 1) {
           const hit = hits[i];
           if (x >= hit.left && x < hit.right && y >= hit.top && y < hit.bottom) {
-            selectDanmaku(hit.text, event.clientX, event.clientY);
+            selectDanmaku(hit.text, hit.scId, event.clientX, event.clientY);
             return;
           }
         }
@@ -1061,14 +1105,14 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
 
   const handleSubmitChatInput = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onSendDanmaku || sendState !== 'idle' || !chatInput.trim()) return;
+    if (touchLocked || !onSendDanmaku || sendState !== 'idle' || !chatInput.trim()) return;
     const res = await onSendDanmaku(chatInput);
     if (res.ok) setChatInput('');
     window.setTimeout(() => chatInputRef.current?.focus(), 0);
   };
 
   const handleRepeat = async () => {
-    if (!selection || !onSendDanmaku || !isPlatformLoggedIn || sendState !== 'idle' || selection.text.length > maxLength) return;
+    if (!canRepeat || !selection || !onSendDanmaku || !isPlatformLoggedIn || sendState !== 'idle' || selection.text.length > maxLength) return;
     setRepeatFailure(null);
     const res = await onSendDanmaku(selection.text);
     if (res.ok) {
@@ -1113,6 +1157,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           >
             {sendState === 'sending' ? '发送中' : '+1'}
           </button>
+        ) : loginHint ? (
+          <span className="danmaku-repeat-status">{loginHint}</span>
         ) : (
           <button type="button" className="danmaku-repeat-action" onClick={() => onLoginPlatform?.(platform)}>
             登录{PLATFORMS[platform].shortName}
@@ -1166,9 +1212,9 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
                     const row = event.currentTarget;
                     if (event.detail === 0) {
                       const rect = row.getBoundingClientRect();
-                      selectDanmaku(m.text, rect.left + rect.width / 2, rect.top + rect.height / 2, row, true);
+                      selectDanmaku(m.text, sc?.id, rect.left + rect.width / 2, rect.top + rect.height / 2, row, true);
                     } else {
-                      selectDanmaku(m.text, event.clientX, event.clientY, row);
+                      selectDanmaku(m.text, sc?.id, event.clientX, event.clientY, row);
                     }
                   } : undefined}
                 >
@@ -1183,7 +1229,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
           )}
         </div>
 
-        {platform && onSendDanmaku && (
+        {!touchLocked && platform && onSendDanmaku && (
           <div className="danmaku-chat-composer">
             {canDirectSend ? (
               isPlatformLoggedIn ? (
@@ -1209,6 +1255,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
                     <Send size={12} />
                   </button>
                 </form>
+              ) : loginHint ? (
+                <span className="danmaku-chat-helper-row">{loginHint}</span>
               ) : (
                 <button
                   type="button"

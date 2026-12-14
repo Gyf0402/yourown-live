@@ -26,7 +26,7 @@
 }
 
 .modal-card.cast-modal-card {
-  width: min(760px, 100%);
+  width: min(1100px, 100%);
   max-height: min(88vh, 780px);
   overflow-y: auto;
   gap: 14px;
@@ -243,16 +243,25 @@
   outline: none;
 }
 
-/* Dual cards: TV receiver + Mobile remote */
-.cast-dual-grid {
+.cast-triple-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
 
-@media (max-width: 680px) {
-  .cast-dual-grid {
-    grid-template-columns: 1fr;
+.cast-qr-guide p {
+  margin: 0 0 6px;
+}
+
+@media (max-width: 960px) {
+  .cast-triple-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .cast-triple-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

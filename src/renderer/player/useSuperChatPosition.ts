@@ -14,10 +14,11 @@ function loadPosition(key: string) {
 export function useSuperChatPosition(
   playerRef: RefObject<HTMLDivElement | null>,
   slotIndex: number,
-  visible: boolean
+  visible: boolean,
+  draggable = true,
 ) {
   const key = `yourownlive:sc-position:${slotIndex}`;
-  const [position, setPosition] = useState(() => loadPosition(key));
+  const [position, setPosition] = useState(() => draggable ? loadPosition(key) : parseSuperChatPosition(null));
   const [size, setSize] = useState({ width: 0, height: 0 });
   const layout = layoutSuperChat(position, size.width, size.height);
   const drag = useRef<{
