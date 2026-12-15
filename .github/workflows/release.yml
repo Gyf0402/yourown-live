@@ -5,12 +5,26 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing tag (e.g. v0.1.23) to publish using prebuilt run artifacts'
+        required: false
+        type: string
+      windows_run_id:
+        description: 'Optional workflow run ID containing release-windows-x64 artifact'
+        required: false
+        type: string
+      macos_run_id:
+        description: 'Optional workflow run ID containing release-macos-arm64 or YourOwn-Live-mac-arm64 artifact'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build-windows:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_run_id != '') }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -50,6 +64,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_run_id != '') }}
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -83,18 +98,38 @@ jobs:
           if-no-files-found: error
 
   publish-release:
+    if: ${{ always() && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     needs:
       - build-windows
       - build-macos
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
-      - name: Download all release artifacts
+      - name: Download built artifacts from current run
+        if: ${{ needs.build-windows.result == 'success' || needs.build-macos.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           path: release
           merge-multiple: true
+
+      - name: Download prebuilt Windows artifact from specified run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release
+          gh run download "${{ inputs.windows_run_id }}" --repo "${{ github.repository }}" -n release-windows-x64 -D release
+
+      - name: Download prebuilt macOS artifact from specified run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release
+          gh run download "${{ inputs.macos_run_id }}" --repo "${{ github.repository }}" -n release-macos-arm64 -D release \
+            || gh run download "${{ inputs.macos_run_id }}" --repo "${{ github.repository }}" -n YourOwn-Live-mac-arm64 -D release
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -111,10 +146,11 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v')) }}
         uses: softprops/action-gh-release@v2
         with:
-          name: YourOwn Live ${{ github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: YourOwn Live ${{ inputs.release_tag || github.ref_name }}
           body: |
             ## 📦 下载说明（Windows x64 & macOS Apple Silicon）
 
