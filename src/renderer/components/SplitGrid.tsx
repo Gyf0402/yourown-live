@@ -1,6 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { detectPlatformFromUrl, isLivePlatform } from '../../shared/platforms';
+import {
+  resolveMiniAudioState,
+  resolveMiniPaneState,
+  type MiniAudioOverride,
+} from '../../shared/mini-window';
 import { DEFAULT_STAGE_ROW_RATIO, clampStageRowRatio, getVisibleSlotCount } from '../../shared/stage-layout';
 import type {
   AppSettings,
@@ -17,6 +22,7 @@ import type {
   SplitRatios,
 } from '../../shared/types';
 import { LivePane, type BookmarkFromPane, type PaneRoomBinding } from './LivePane';
+import type { MiniSwitchablePaneItem } from './MiniWindowControls';
 import type { RoomPlaybackDelayUpdate } from '../../shared/room-playback-delay';
 
 interface SplitGridProps {
@@ -32,6 +38,15 @@ interface SplitGridProps {
   activeSlotIndex: number;
   maximizedSlotIndex: number | null;
   fullscreenSlotIndex: number | null;
+  miniSlotIndex: number | null;
+  miniAlwaysOnTop: boolean;
+  miniAudioOverride: MiniAudioOverride | null;
+  onEnterMiniMode: (slotIndex: number) => void;
+  onExitMiniMode: () => void;
+  onToggleMiniAlwaysOnTop: () => void;
+  onSwitchMiniSlot: (slotIndex: number) => void;
+  onMiniToggleMute: () => void;
+  onMiniChangeVolume: (volume: number) => void;
   webviewPreloadPath: string;
   onSelectPane: (slotIndex: number) => void;
   onToggleMaximize: (slotIndex: number) => void;
@@ -118,6 +133,15 @@ export function SplitGrid({
   activeSlotIndex,
   maximizedSlotIndex,
   fullscreenSlotIndex,
+  miniSlotIndex,
+  miniAlwaysOnTop,
+  miniAudioOverride,
+  onEnterMiniMode,
+  onExitMiniMode,
+  onToggleMiniAlwaysOnTop,
+  onSwitchMiniSlot,
+  onMiniToggleMute,
+  onMiniChangeVolume,
   webviewPreloadPath,
   onSelectPane,
   onToggleMaximize,
@@ -164,9 +188,27 @@ export function SplitGrid({
   const visibleCount = getVisibleSlotCount(settings);
   const dockCount = visibleCount - 1;
   const visiblePanes = settings.panes.slice(0, visibleCount);
+  const isMiniActive = miniSlotIndex !== null;
+  const isFullscreenActive = fullscreenSlotIndex !== null && fullscreenSlotIndex < visibleCount;
   const effectiveMaxSlot =
-    maximizedSlotIndex !== null && maximizedSlotIndex < visibleCount ? maximizedSlotIndex : null;
+    !isMiniActive &&
+    !isFullscreenActive &&
+    maximizedSlotIndex !== null &&
+    maximizedSlotIndex < visibleCount
+      ? maximizedSlotIndex
+      : null;
   const canMaximize = visibleCount > 1;
+
+  const miniSwitchablePanes = useMemo<ReadonlyArray<MiniSwitchablePaneItem>>(() => {
+    if (!isMiniActive) return [];
+    return visiblePanes
+      .filter((p) => Boolean(p.url) && castSuspendedSlotIndex !== p.slotIndex)
+      .map((p) => ({
+        slotIndex: p.slotIndex,
+        title: p.title,
+        platform: p.platform,
+      }));
+  }, [isMiniActive, visiblePanes, castSuspendedSlotIndex]);
 
   const colRatio = Math.max(20, Math.min(80, settings.splitRatios?.col ?? (settings.layout === '1+2' ? 64 : 50)));
   const rowRatio = isStageLayout
@@ -305,9 +347,11 @@ export function SplitGrid({
   }
 
   const showColHandle =
+    !isMiniActive &&
     effectiveMaxSlot === null &&
     (settings.layout === '1x2' || settings.layout === '1+2' || settings.layout === '2x2');
   const showRowHandle =
+    !isMiniActive &&
     effectiveMaxSlot === null &&
     (isStageLayout || settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2');
   const rowDividerTop = getRowDividerTop(rowRatio, isStageLayout ? stageTrackInset : null);
@@ -324,11 +368,6 @@ export function SplitGrid({
         {/* 主副角色仅改变 CSS 位置，播放器始终按槽位顺序挂在同一父节点。 */}
         {visiblePanes.map((pane) => {
           const isSolo = settings.soloSlotIndex === pane.slotIndex;
-          const effectiveMuted =
-            settings.globalMuted ||
-            (settings.soloSlotIndex !== null
-              ? settings.soloSlotIndex !== pane.slotIndex
-              : pane.muted);
           const authPlatform = isLivePlatform(pane.platform)
             ? pane.platform
             : pane.url
@@ -344,8 +383,20 @@ export function SplitGrid({
           const isPlayerFullscreen = fullscreenSlotIndex === pane.slotIndex;
           const isHiddenByFullscreen =
             fullscreenSlotIndex !== null && fullscreenSlotIndex !== pane.slotIndex;
-          const isObscured = bossHidden || isHiddenByMaximize || isHiddenByFullscreen;
           const stageRole = isStageLayout ? (pane.slotIndex === stageMainSlotIndex ? 'main' : 'dock') : undefined;
+          const miniPaneState = resolveMiniPaneState(pane.slotIndex, miniSlotIndex, {
+            isMaximized,
+            isHiddenByMaximize,
+            isPlayerFullscreen,
+            isHiddenByFullscreen,
+            bossHidden,
+            stageRole,
+          });
+          const audioState = resolveMiniAudioState(pane.slotIndex, settings, {
+            miniSlotIndex,
+            miniOverride: miniAudioOverride,
+            bossHidden,
+          });
 
           return (
             <LivePane
@@ -359,10 +410,21 @@ export function SplitGrid({
               isMaximized={isMaximized}
               canMaximize={canMaximize}
               isHiddenByMaximize={isHiddenByMaximize}
-              isObscured={isObscured}
+              isMiniTarget={miniPaneState.isMiniTarget}
+              isHiddenByMini={miniPaneState.isHiddenByMini}
+              miniAlwaysOnTop={miniAlwaysOnTop}
+              miniVolumeOverride={miniPaneState.isMiniTarget ? audioState.effectiveVolume : null}
+              miniSwitchablePanes={miniPaneState.isMiniTarget ? miniSwitchablePanes : undefined}
+              onEnterMiniMode={onEnterMiniMode}
+              onExitMiniMode={onExitMiniMode}
+              onToggleMiniAlwaysOnTop={onToggleMiniAlwaysOnTop}
+              onSwitchMiniSlot={onSwitchMiniSlot}
+              onMiniToggleMute={onMiniToggleMute}
+              onMiniChangeVolume={onMiniChangeVolume}
+              isObscured={miniPaneState.isObscured}
               bossHidden={bossHidden}
               isPlayerFullscreen={isPlayerFullscreen}
-              effectiveMuted={effectiveMuted}
+              effectiveMuted={audioState.effectiveMuted}
               isPlatformLoggedIn={isPlatformLoggedIn}
               platformReloadEpoch={platformReloadEpoch}
               authStatus={authStatus}

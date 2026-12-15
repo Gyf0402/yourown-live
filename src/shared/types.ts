@@ -31,6 +31,23 @@ export interface WindowBounds {
   isMaximized?: boolean;
 }
 
+export interface MiniWindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+}
+
+export type MiniWindowPhase = 'normal' | 'entering' | 'mini' | 'leaving';
+
+export interface MiniWindowState {
+  active: boolean;
+  phase: MiniWindowPhase;
+  slotIndex: number | null;
+  alwaysOnTop: boolean;
+  error?: string;
+}
+
 export interface DanmakuStatusEvent {
   slotIndex: number;
   state: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
@@ -112,6 +129,7 @@ export interface AppSettings {
   ignoredUpdateVersion?: string;
   splitRatios?: SplitRatios;
   windowBounds?: WindowBounds;
+  miniWindowBounds?: MiniWindowBounds;
   bossKeyShortcut: string;
   castBindAddress?: string;
   castPort?: number;
@@ -553,7 +571,7 @@ export interface WatchStatsStore {
   daily: Record<string, DailyWatchBucket>;
 }
 
-export type TrayAction = 'toggle-mute' | 'open-settings' | 'open-watch-stats' | 'open-cast';
+export type TrayAction = 'toggle-mute' | 'toggle-mini-window' | 'open-settings' | 'open-watch-stats' | 'open-cast';
 
 export interface ActiveWatchPanePayload {
   slotIndex: number;
@@ -765,6 +783,10 @@ export interface LiveHubAPI {
   ackBeforeClose: () => Promise<void>;
   setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
   setPlayerWindowFullScreen: (flag: boolean) => Promise<void>;
+  setMiniMode: (enabled: boolean, slotIndex?: number) => Promise<MiniWindowState>;
+  getMiniModeState: () => Promise<MiniWindowState>;
+  setMiniAlwaysOnTop: (flag: boolean) => Promise<MiniWindowState>;
+  getWindowVisibility: () => Promise<{ hidden: boolean; bossHidden: boolean }>;
   toggleBossHide: () => Promise<boolean>;
   setBossKeyShortcut: (shortcut: string) => Promise<{ ok: boolean; error?: string }>;
   openPlatformLogin: (platform: PlatformId) => Promise<void>;
@@ -840,6 +862,7 @@ export interface LiveHubAPI {
   onTrayAction: (callback: (action: TrayAction) => void) => () => void;
   onBeforeWindowClose: (callback: () => void) => () => void;
   onWindowFullScreenChanged: (callback: (isFullScreen: boolean) => void) => () => void;
+  onMiniModeChanged: (callback: (state: MiniWindowState) => void) => () => void;
   onUpdateDownloadProgress: (callback: (progress: UpdateDownloadProgress) => void) => () => void;
   onWatchStatsUpdated: (callback: (snapshot: WatchStatsSyncSnapshot) => void) => () => void;
   onCastStatusChanged: (callback: (status: CastServerStatus) => void) => () => void;
