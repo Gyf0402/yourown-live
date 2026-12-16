@@ -144,6 +144,16 @@
   background: rgba(14, 14, 18, 0.86);
 }
 
+.danmaku-chat-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: calc(var(--r-md) - 1px);
+}
+
 .danmaku-chat-head {
   display: flex;
   flex: none;
@@ -190,6 +200,7 @@
 .danmaku-chat-panel.is-adjusting {
   z-index: 24;
   max-height: max(44%, min(100%, 104px));
+  overflow: visible;
   border-color: var(--hud-accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--hud-accent) 26%, transparent),
     0 8px 24px rgba(0, 0, 0, 0.32);
@@ -232,7 +243,19 @@
   color: var(--hud-accent);
 }
 
+.danmaku-chat-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .danmaku-chat-adjust-actions {
+  position: relative;
+  z-index: 4;
   max-width: 100%;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -256,6 +279,91 @@
   color: #fff;
   background: var(--accent);
 }
+
+.danmaku-chat-resize-handle {
+  --edge-size: 10px;
+  --edge-offset: -5px;
+  --corner-size: 16px;
+  --corner-offset: -6px;
+  position: absolute;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  touch-action: none;
+}
+
+.danmaku-chat-resize-handle::after {
+  content: '';
+  pointer-events: none;
+}
+
+.danmaku-chat-resize-handle:is(.is-n, .is-s) {
+  inset-inline: 10px;
+  height: var(--edge-size);
+}
+
+.danmaku-chat-resize-handle:is(.is-e, .is-w) {
+  inset-block: 10px;
+  width: var(--edge-size);
+}
+
+.danmaku-chat-resize-handle.is-n { top: var(--edge-offset-top, var(--edge-offset)); }
+.danmaku-chat-resize-handle.is-s { bottom: var(--edge-offset); }
+.danmaku-chat-resize-handle.is-e { right: var(--edge-offset); }
+.danmaku-chat-resize-handle.is-w { left: var(--edge-offset); }
+
+.danmaku-chat-resize-handle:is(.is-n, .is-s, .is-e, .is-w)::after {
+  border-radius: var(--r-pill);
+  background: var(--hud-accent);
+  opacity: var(--edge-opacity, 0);
+}
+
+.danmaku-chat-resize-handle:is(.is-n, .is-s)::after { width: 24px; height: 3px; }
+.danmaku-chat-resize-handle:is(.is-e, .is-w)::after { width: 3px; height: 24px; }
+
+.danmaku-chat-resize-handle:is(.is-nw, .is-ne, .is-sw, .is-se) {
+  z-index: 3;
+  width: var(--corner-size);
+  height: var(--corner-size);
+}
+
+.danmaku-chat-resize-handle:is(.is-nw, .is-ne, .is-sw, .is-se)::after {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border: 0 solid var(--hud-accent);
+  opacity: var(--corner-opacity, 0.78);
+}
+
+.danmaku-chat-resize-handle:is(.is-nw, .is-ne) { top: var(--corner-offset); }
+.danmaku-chat-resize-handle:is(.is-sw, .is-se) { bottom: var(--corner-offset); }
+.danmaku-chat-resize-handle:is(.is-nw, .is-sw) { left: var(--corner-offset); }
+.danmaku-chat-resize-handle:is(.is-ne, .is-se) { right: var(--corner-offset); }
+.danmaku-chat-resize-handle:is(.is-nw, .is-ne)::after { top: calc(-1 * var(--corner-offset)); border-top-width: 2px; }
+.danmaku-chat-resize-handle:is(.is-sw, .is-se)::after { bottom: calc(-1 * var(--corner-offset)); border-bottom-width: 2px; }
+.danmaku-chat-resize-handle:is(.is-nw, .is-sw)::after { left: calc(-1 * var(--corner-offset)); border-left-width: 2px; }
+.danmaku-chat-resize-handle:is(.is-ne, .is-se)::after { right: calc(-1 * var(--corner-offset)); border-right-width: 2px; }
+
+.danmaku-chat-resize-handle:hover::after,
+.danmaku-chat-panel[data-resize-edge="n"] .is-n::after,
+.danmaku-chat-panel[data-resize-edge="s"] .is-s::after,
+.danmaku-chat-panel[data-resize-edge="e"] .is-e::after,
+.danmaku-chat-panel[data-resize-edge="w"] .is-w::after,
+.danmaku-chat-panel[data-resize-edge="nw"] .is-nw::after,
+.danmaku-chat-panel[data-resize-edge="ne"] .is-ne::after,
+.danmaku-chat-panel[data-resize-edge="sw"] .is-sw::after,
+.danmaku-chat-panel[data-resize-edge="se"] .is-se::after {
+  opacity: 1;
+}
+
+.danmaku-chat-resize-handle:is(.is-n, .is-s),
+.danmaku-chat-panel.is-resizing:is([data-resize-edge="n"], [data-resize-edge="s"]) { cursor: ns-resize; }
+.danmaku-chat-resize-handle:is(.is-e, .is-w),
+.danmaku-chat-panel.is-resizing:is([data-resize-edge="e"], [data-resize-edge="w"]) { cursor: ew-resize; }
+.danmaku-chat-resize-handle:is(.is-nw, .is-se),
+.danmaku-chat-panel.is-resizing:is([data-resize-edge="nw"], [data-resize-edge="se"]) { cursor: nwse-resize; }
+.danmaku-chat-resize-handle:is(.is-ne, .is-sw),
+.danmaku-chat-panel.is-resizing:is([data-resize-edge="ne"], [data-resize-edge="sw"]) { cursor: nesw-resize; }
 
 .danmaku-chat-scroll {
   flex: 1;
@@ -409,6 +517,7 @@ button.danmaku-chat-row:focus-visible {
 
 .danmaku-chat-helper-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;

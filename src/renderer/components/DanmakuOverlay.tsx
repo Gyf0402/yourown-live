@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Globe, KeyRound, Move, Send } from 'lucide-react';
 import {
   clampDanmakuFontSize,
@@ -11,6 +11,7 @@ import {
   stabilizeDanmakuLanes,
 } from '../../shared/danmaku-layout';
 import { resolveMiniDanmakuArea } from '../../shared/mini-window';
+import { MINI_CHAT_RESIZE_EDGES } from '../../shared/mini-chat-position';
 import {
   PLATFORMS,
   getDirectDanmakuMaxLength,
@@ -309,6 +310,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const [repeatFailure, setRepeatFailure] = useState<{ selection: DanmakuSelection; message: string } | null>(null);
   const repeatPopoverRef = useRef<HTMLDivElement | null>(null);
   const chatAdjustDoneRef = useRef<HTMLButtonElement>(null);
+  const chatAdjustHintId = useId();
   const chatPosition = useMiniChatPosition({
     playerRef,
     roomKey: positionRoomKey,
@@ -1163,7 +1165,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       document.removeEventListener('pointerdown', dismissOutside, true);
       document.removeEventListener('keydown', handlePopupKeys, true);
     };
-  }, [playerRef, selection, mode, chatPanelRef, chatPosition.style?.left, chatPosition.style?.top]);
+  }, [playerRef, selection, mode, chatPanelRef, chatPosition.style?.left, chatPosition.style?.top,
+    chatPosition.style?.width, chatPosition.style?.height]);
 
   useLayoutEffect(() => {
     if (selection?.keyboard) {
@@ -1248,7 +1251,8 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     const chatPanel = (
       <div
         ref={chatPanelRef}
-        className={`danmaku-chat-panel${miniMode ? ' is-mini' : ''}${adjusting ? ' is-adjusting' : ''}${chatPosition.dragging ? ' is-dragging' : ''}`}
+        className={`danmaku-chat-panel${miniMode ? ' is-mini' : ''}${adjusting ? ' is-adjusting' : ''}${chatPosition.dragging ? ' is-dragging' : ''}${chatPosition.resizingEdge ? ' is-resizing' : ''}`}
+        data-resize-edge={chatPosition.resizingEdge}
         style={{ opacity: Math.min(1, safeOpacity + 0.08), ...chatPosition.style }}
         {...chatPosition.handlers}
         onMouseEnter={() => setChatHovered(true)}
@@ -1258,127 +1262,140 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         onWheel={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
       >
-        {canAdjust && !adjusting && (
-          <div className={`danmaku-chat-head${padMode ? ' is-pad' : ''}`}>
-            <button
-              type="button"
-              className="danmaku-chat-move-trigger"
-              aria-label="调整迷你聊天流位置"
-              title="调整位置"
-              onClick={adjustChatPosition}
-            >
-              <Move size={12} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-        {adjusting && (
-          <div className="danmaku-chat-adjust-bar">
-            <span className="danmaku-chat-adjust-label">
-              <Move size={13} aria-hidden="true" />拖动调整位置
-            </span>
-            <div className="danmaku-chat-adjust-actions">
-              <button type="button" disabled={chatPosition.isDefault} onClick={chatPosition.reset}>重置</button>
-              <button type="button" ref={chatAdjustDoneRef} className="danmaku-chat-adjust-done" onClick={chatPosition.finish}>完成</button>
+        <div className="danmaku-chat-body">
+          {canAdjust && !adjusting && (
+            <div className={`danmaku-chat-head${padMode ? ' is-pad' : ''}`}>
+              <button
+                type="button"
+                className="danmaku-chat-move-trigger"
+                aria-label="调整迷你聊天流位置和大小"
+                title="调整位置和大小"
+                onClick={adjustChatPosition}
+              >
+                <Move size={12} aria-hidden="true" />
+              </button>
             </div>
-          </div>
-        )}
-        <div className="danmaku-chat-scroll" ref={chatScrollRef} inert={adjusting}>
-          {visibleChatMessages.length === 0 ? (
-            <div className="danmaku-chat-empty">
-              {canReceiveDirect
-                ? '等待弹幕流入...'
-                : '小红书暂不支持直连弹幕，切网页模式可看/发评论'}
-            </div>
-          ) : (
-            visibleChatMessages.map((m) => {
-              const sc = m.superChat;
-              const palette = sc ? resolveSuperChatPalette(sc.price, sc.bgColor, sc.headerColor) : undefined;
-              const rowStyle = {
-                fontSize: Math.max(11, Math.min(15, safeFontSize - 5)),
-                ...(palette ? { '--sc-header': palette.headerColor, '--sc-bg': palette.bgColor } : {}),
-              };
-              return (
-                <ChatRow
-                  key={m.id}
-                  type={canRepeat ? 'button' : undefined}
-                  className={`danmaku-chat-row${m.isSelf ? ' is-self' : ''}${sc ? ' is-superchat' : ''}`}
-                  style={rowStyle}
-                  onClick={canRepeat ? (event) => {
-                    const row = event.currentTarget;
-                    if (event.detail === 0) {
-                      const rect = row.getBoundingClientRect();
-                      selectDanmaku(m.text, sc?.id, rect.left + rect.width / 2, rect.top + rect.height / 2, row, true);
-                    } else {
-                      selectDanmaku(m.text, sc?.id, event.clientX, event.clientY, row);
-                    }
-                  } : undefined}
-                >
-                  {sc && <span className="danmaku-chat-sc-badge">{sc.priceLabel}</span>}
-                  {m.user && <span className="danmaku-chat-user">{m.user}：</span>}
-                  <span className="danmaku-chat-text" style={!sc && m.color ? { color: m.color } : undefined}>
-                    {m.text}
-                  </span>
-                </ChatRow>
-              );
-            })
           )}
-        </div>
-
-        {!touchLocked && !miniMode && platform && onSendDanmaku && (
-          <div className="danmaku-chat-composer" inert={adjusting}>
-            {canDirectSend ? (
-              isPlatformLoggedIn ? (
-                <form
-                  className="danmaku-chat-composer-form"
-                  onSubmit={(e) => void handleSubmitChatInput(e)}
-                >
-                  <input
-                    ref={chatInputRef}
-                    className="danmaku-chat-input"
-                    value={chatInput}
-                    maxLength={maxLength}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    placeholder={sendState === 'cooldown' ? '稍候再发弹幕' : '发条弹幕 (Enter)...'}
-                    disabled={sendState === 'sending'}
-                  />
-                  <button
-                    type="submit"
-                    className="danmaku-chat-send-btn"
-                    disabled={sendState !== 'idle' || !chatInput.trim()}
-                    title={`发送${PLATFORMS[platform].shortName}弹幕`}
-                  >
-                    <Send size={12} />
-                  </button>
-                </form>
-              ) : loginHint ? (
-                <span className="danmaku-chat-helper-row">{loginHint}</span>
-              ) : (
-                <button
-                  type="button"
-                  className="danmaku-chat-helper-btn"
-                  onClick={() => onLoginPlatform?.(platform)}
-                >
-                  <KeyRound size={11} />
-                  <span>登录{PLATFORMS[platform].shortName}后可发弹幕</span>
-                </button>
-              )
-            ) : (
-              <div className="danmaku-chat-helper-row">
-                <span>当前平台支持网页发弹幕</span>
-                {onSwitchToWebMode && (
-                  <button
-                    type="button"
-                    className="danmaku-chat-switch-btn"
-                    onClick={onSwitchToWebMode}
-                  >
-                    <Globe size={10} />
-                    <span>切网页发</span>
-                  </button>
-                )}
+          {adjusting && (
+            <div className="danmaku-chat-adjust-bar">
+              <span className="danmaku-chat-adjust-label">
+                <Move size={13} aria-hidden="true" />拖动调位置/大小
+              </span>
+              <span className="danmaku-chat-sr-only" id={chatAdjustHintId}>
+                方向键移动，Alt 加方向键缩放，按住 Shift 微调，回车或 Esc 完成
+              </span>
+              <div className="danmaku-chat-adjust-actions">
+                <button type="button" disabled={chatPosition.isDefault} onClick={chatPosition.reset}>重置</button>
+                <button type="button" ref={chatAdjustDoneRef} className="danmaku-chat-adjust-done" aria-describedby={chatAdjustHintId} onClick={chatPosition.finish}>完成</button>
               </div>
+            </div>
+          )}
+          <div className="danmaku-chat-scroll" ref={chatScrollRef} inert={adjusting}>
+            {visibleChatMessages.length === 0 ? (
+              <div className="danmaku-chat-empty">
+                {canReceiveDirect
+                  ? '等待弹幕流入...'
+                  : '小红书暂不支持直连弹幕，切网页模式可看/发评论'}
+              </div>
+            ) : (
+              visibleChatMessages.map((m) => {
+                const sc = m.superChat;
+                const palette = sc ? resolveSuperChatPalette(sc.price, sc.bgColor, sc.headerColor) : undefined;
+                const rowStyle = {
+                  fontSize: Math.max(11, Math.min(15, safeFontSize - 5)),
+                  ...(palette ? { '--sc-header': palette.headerColor, '--sc-bg': palette.bgColor } : {}),
+                };
+                return (
+                  <ChatRow
+                    key={m.id}
+                    type={canRepeat ? 'button' : undefined}
+                    className={`danmaku-chat-row${m.isSelf ? ' is-self' : ''}${sc ? ' is-superchat' : ''}`}
+                    style={rowStyle}
+                    onClick={canRepeat ? (event) => {
+                      const row = event.currentTarget;
+                      if (event.detail === 0) {
+                        const rect = row.getBoundingClientRect();
+                        selectDanmaku(m.text, sc?.id, rect.left + rect.width / 2, rect.top + rect.height / 2, row, true);
+                      } else {
+                        selectDanmaku(m.text, sc?.id, event.clientX, event.clientY, row);
+                      }
+                    } : undefined}
+                  >
+                    {sc && <span className="danmaku-chat-sc-badge">{sc.priceLabel}</span>}
+                    {m.user && <span className="danmaku-chat-user">{m.user}：</span>}
+                    <span className="danmaku-chat-text" style={!sc && m.color ? { color: m.color } : undefined}>
+                      {m.text}
+                    </span>
+                  </ChatRow>
+                );
+              })
             )}
           </div>
-        )}
+
+          {!touchLocked && !miniMode && platform && onSendDanmaku && (
+            <div className="danmaku-chat-composer" inert={adjusting}>
+              {canDirectSend ? (
+                isPlatformLoggedIn ? (
+                  <form
+                    className="danmaku-chat-composer-form"
+                    onSubmit={(e) => void handleSubmitChatInput(e)}
+                  >
+                    <input
+                      ref={chatInputRef}
+                      className="danmaku-chat-input"
+                      value={chatInput}
+                      maxLength={maxLength}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      placeholder={sendState === 'cooldown' ? '稍候再发弹幕' : '发条弹幕 (Enter)...'}
+                      disabled={sendState === 'sending'}
+                    />
+                    <button
+                      type="submit"
+                      className="danmaku-chat-send-btn"
+                      disabled={sendState !== 'idle' || !chatInput.trim()}
+                      title={`发送${PLATFORMS[platform].shortName}弹幕`}
+                    >
+                      <Send size={12} />
+                    </button>
+                  </form>
+                ) : loginHint ? (
+                  <span className="danmaku-chat-helper-row">{loginHint}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="danmaku-chat-helper-btn"
+                    onClick={() => onLoginPlatform?.(platform)}
+                  >
+                    <KeyRound size={11} />
+                    <span>登录{PLATFORMS[platform].shortName}后可发弹幕</span>
+                  </button>
+                )
+              ) : (
+                <div className="danmaku-chat-helper-row">
+                  <span>当前平台支持网页发弹幕</span>
+                  {onSwitchToWebMode && (
+                    <button
+                      type="button"
+                      className="danmaku-chat-switch-btn"
+                      onClick={onSwitchToWebMode}
+                    >
+                      <Globe size={10} />
+                      <span>切网页发</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+        {adjusting && MINI_CHAT_RESIZE_EDGES.map((edge) => (
+          <div
+            key={edge}
+            className={`danmaku-chat-resize-handle is-${edge}`}
+            data-resize-edge={edge}
+            aria-hidden="true"
+          />
+        ))}
       </div>
     );
     return (

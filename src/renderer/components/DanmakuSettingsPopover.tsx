@@ -104,7 +104,7 @@ export function DanmakuSettingsPopover({
         <div className="dm-style-row">
           <div className="dm-area-segment">
             <button type="button" className="dm-area-btn" onClick={onAdjustChatPosition}>
-              调整迷你聊天流位置
+              调整迷你聊天流位置和大小
             </button>
           </div>
         </div>
