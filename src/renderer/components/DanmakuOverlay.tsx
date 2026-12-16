@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Globe, KeyRound, Send } from 'lucide-react';
+import { Globe, KeyRound, Move, Send } from 'lucide-react';
 import {
   clampDanmakuFontSize,
   clampDanmakuSpeed,
@@ -31,6 +31,7 @@ import type {
 } from '../../shared/types';
 import { subscribeSlotSuperChat } from './SuperChatPanel';
 import type { PlaybackDanmakuQueue } from '../../shared/playback-danmaku-queue';
+import { useMiniChatPosition } from '../player/useMiniChatPosition';
 
 interface CachedSprite {
   key: string;
@@ -72,6 +73,7 @@ interface DanmakuSelection {
   scId?: string;
   x: number;
   y: number;
+  chatLeft?: number;
   chatRight?: number;
   keyboard: boolean;
 }
@@ -105,6 +107,13 @@ interface DanmakuOverlayProps {
   subscribeSuperChat?: (slotIndex: number, listener: (ev: SuperChatEvent) => void) => () => void;
   touchLocked?: boolean;
   miniMode?: boolean;
+  padMode?: boolean;
+  tvMode?: boolean;
+  stageInert?: boolean;
+  adjustRequestToken?: number;
+  positionRoomKey?: string;
+  positionRoomAliasKey?: string;
+  onChatAdjustingChange?: (adjusting: boolean) => void;
   superChatResyncToken?: number;
   loginHint?: string;
   delayQueue?: PlaybackDanmakuQueue;
@@ -264,6 +273,13 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   subscribeSuperChat,
   touchLocked = false,
   miniMode = false,
+  padMode = false,
+  tvMode = false,
+  stageInert = false,
+  adjustRequestToken,
+  positionRoomKey,
+  positionRoomAliasKey,
+  onChatAdjustingChange,
   superChatResyncToken,
   loginHint,
   delayQueue,
@@ -292,8 +308,32 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
   const [selection, setSelection] = useState<DanmakuSelection | null>(null);
   const [repeatFailure, setRepeatFailure] = useState<{ selection: DanmakuSelection; message: string } | null>(null);
   const repeatPopoverRef = useRef<HTMLDivElement | null>(null);
+  const chatAdjustDoneRef = useRef<HTMLButtonElement>(null);
+  const chatPosition = useMiniChatPosition({
+    playerRef,
+    roomKey: positionRoomKey,
+    aliasKey: positionRoomAliasKey,
+    positionEnabled: !tvMode && !miniMode,
+    chatVisible: enabled && mode === 'chat',
+    touchLocked,
+    isObscured,
+    stageInert,
+    onAdjustingChange: onChatAdjustingChange,
+  });
+  const { adjusting, canAdjust, start: startAdjusting, panelRef: chatPanelRef } = chatPosition;
+  const handledAdjustRequest = useRef(adjustRequestToken);
+  const adjustChatPosition = useCallback(() => {
+    if (!canAdjust) return;
+    setSelection(null);
+    startAdjusting();
+  }, [canAdjust, startAdjusting]);
+  useLayoutEffect(() => {
+    if (handledAdjustRequest.current === adjustRequestToken) return;
+    handledAdjustRequest.current = adjustRequestToken;
+    adjustChatPosition();
+  }, [adjustRequestToken, adjustChatPosition]);
   const canDirectSend = supportsDirectDanmakuSend(platform);
-  const canRepeat = Boolean(canDirectSend && onSendDanmaku && !touchLocked && !miniMode);
+  const canRepeat = Boolean(canDirectSend && onSendDanmaku && !touchLocked && !miniMode && !adjusting);
   const lastSuperChatResync = useRef(superChatResyncToken);
   const canSubscribeSuperChat = Boolean(subscribeSuperChat || !subscribeBatch);
   const scBindingKey = deliveryRoomKey ?? streamKey;
@@ -994,14 +1034,18 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     };
   }, [enabled, slotIndex, canSubscribeSuperChat, subscribeSuperChat, streamKey, delayQueue, deliveryRoomKey, superChatResyncToken, platform, scBindingKey]);
 
-  // Auto-scroll mini chat stream unless hovered
+  useLayoutEffect(() => {
+    if (adjusting) chatAdjustDoneRef.current?.focus({ preventScroll: true });
+  }, [adjusting]);
+
+  // 悬停或调整位置期间保留当前阅读位置。
   useEffect(() => {
-    if (mode !== 'chat' || chatHovered) return;
+    if (mode !== 'chat' || chatHovered || adjusting) return;
     const el = chatScrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [chatMessages, mode, chatHovered]);
+  }, [chatMessages, mode, chatHovered, adjusting]);
 
   const selectDanmaku = useCallback((text: string, scId: string | undefined, clientX: number, clientY: number, row?: HTMLElement, keyboard = false) => {
     const player = playerRef.current;
@@ -1009,14 +1053,15 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     const rect = player.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const scaleX = player.clientWidth / rect.width;
-    const chatRight = row?.closest('.danmaku-chat-panel')?.getBoundingClientRect().right;
+    const chatRect = row?.closest('.danmaku-chat-panel')?.getBoundingClientRect();
     setRepeatFailure(null);
     setSelection({
       text,
       scId,
       x: (clientX - rect.left) * scaleX,
       y: (clientY - rect.top) * player.clientHeight / rect.height,
-      chatRight: chatRight === undefined ? undefined : (chatRight - rect.left) * scaleX,
+      chatLeft: chatRect ? (chatRect.left - rect.left) * scaleX : undefined,
+      chatRight: chatRect ? (chatRect.right - rect.left) * scaleX : undefined,
       keyboard,
     });
   }, [playerRef, canRepeat]);
@@ -1061,11 +1106,25 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     const player = playerRef.current;
     const popup = repeatPopoverRef.current;
     if (!selection || !player || !popup) return;
+    const chatPanel = mode === 'chat' ? chatPanelRef.current : null;
     const place = () => {
       const gap = 8;
       const y = Math.max(0, Math.min(player.clientHeight, selection.y));
-      const side = (selection.chatRight ?? player.clientWidth) + gap;
-      if (side + popup.offsetWidth + gap <= player.clientWidth) {
+      let { chatLeft, chatRight } = selection;
+      if (chatPanel) {
+        const playerRect = player.getBoundingClientRect();
+        const panelRect = chatPanel.getBoundingClientRect();
+        if (playerRect.width > 0 && panelRect.right > panelRect.left) {
+          const scale = player.clientWidth / playerRect.width;
+          chatLeft = (panelRect.left - playerRect.left) * scale;
+          chatRight = (panelRect.right - playerRect.left) * scale;
+        }
+      }
+      const maxLeft = player.clientWidth - popup.offsetWidth - gap;
+      const right = (chatRight ?? player.clientWidth) + gap;
+      const leftOfChat = (chatLeft ?? 0) - gap - popup.offsetWidth;
+      const side = [right, leftOfChat].find(left => left >= gap && left <= maxLeft);
+      if (side !== undefined) {
         popup.style.maxHeight = `${Math.max(0, player.clientHeight - gap * 2)}px`;
         popup.style.left = `${side}px`;
         const top = Math.min(y - popup.offsetHeight / 2, player.clientHeight - popup.offsetHeight - gap);
@@ -1077,15 +1136,14 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       const popupHeight = popup.scrollHeight + popup.offsetHeight - popup.clientHeight;
       const placeBelow = popupHeight <= below || below >= above;
       popup.style.maxHeight = `${placeBelow ? below : above}px`;
-      const left = Math.min(selection.x, player.clientWidth - popup.offsetWidth - gap);
-      popup.style.left = `${Math.max(gap, left)}px`;
+      popup.style.left = `${Math.max(gap, Math.min(selection.x, maxLeft))}px`;
       popup.style.top = `${placeBelow ? y + gap : y - popup.offsetHeight - gap}px`;
     };
     place();
-    if (selection.keyboard) popup.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     const observer = new ResizeObserver(place);
     observer.observe(player);
     observer.observe(popup);
+    if (chatPanel) observer.observe(chatPanel);
     const dismissOutside = (event: PointerEvent) => {
       if (event.target instanceof Node && !popup.contains(event.target)) setSelection(null);
     };
@@ -1105,11 +1163,17 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
       document.removeEventListener('pointerdown', dismissOutside, true);
       document.removeEventListener('keydown', handlePopupKeys, true);
     };
-  }, [playerRef, selection]);
+  }, [playerRef, selection, mode, chatPanelRef, chatPosition.style?.left, chatPosition.style?.top]);
+
+  useLayoutEffect(() => {
+    if (selection?.keyboard) {
+      repeatPopoverRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
+    }
+  }, [selection]);
 
   const handleSubmitChatInput = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (touchLocked || !onSendDanmaku || sendState !== 'idle' || !chatInput.trim()) return;
+    if (touchLocked || adjusting || !onSendDanmaku || sendState !== 'idle' || !chatInput.trim()) return;
     const res = await onSendDanmaku(chatInput);
     if (res.ok) setChatInput('');
     window.setTimeout(() => chatInputRef.current?.focus(), 0);
@@ -1183,8 +1247,10 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     const ChatRow = canRepeat ? 'button' : 'div';
     const chatPanel = (
       <div
-        className={`danmaku-chat-panel ${miniMode ? 'is-mini' : ''}`}
-        style={{ opacity: Math.min(1, safeOpacity + 0.08) }}
+        ref={chatPanelRef}
+        className={`danmaku-chat-panel${miniMode ? ' is-mini' : ''}${adjusting ? ' is-adjusting' : ''}${chatPosition.dragging ? ' is-dragging' : ''}`}
+        style={{ opacity: Math.min(1, safeOpacity + 0.08), ...chatPosition.style }}
+        {...chatPosition.handlers}
         onMouseEnter={() => setChatHovered(true)}
         onMouseLeave={() => setChatHovered(false)}
         onClick={(e) => e.stopPropagation()}
@@ -1192,7 +1258,31 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         onWheel={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
       >
-        <div className="danmaku-chat-scroll" ref={chatScrollRef}>
+        {canAdjust && !adjusting && (
+          <div className={`danmaku-chat-head${padMode ? ' is-pad' : ''}`}>
+            <button
+              type="button"
+              className="danmaku-chat-move-trigger"
+              aria-label="调整迷你聊天流位置"
+              title="调整位置"
+              onClick={adjustChatPosition}
+            >
+              <Move size={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {adjusting && (
+          <div className="danmaku-chat-adjust-bar">
+            <span className="danmaku-chat-adjust-label">
+              <Move size={13} aria-hidden="true" />拖动调整位置
+            </span>
+            <div className="danmaku-chat-adjust-actions">
+              <button type="button" disabled={chatPosition.isDefault} onClick={chatPosition.reset}>重置</button>
+              <button type="button" ref={chatAdjustDoneRef} className="danmaku-chat-adjust-done" onClick={chatPosition.finish}>完成</button>
+            </div>
+          </div>
+        )}
+        <div className="danmaku-chat-scroll" ref={chatScrollRef} inert={adjusting}>
           {visibleChatMessages.length === 0 ? (
             <div className="danmaku-chat-empty">
               {canReceiveDirect
@@ -1235,7 +1325,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         </div>
 
         {!touchLocked && !miniMode && platform && onSendDanmaku && (
-          <div className="danmaku-chat-composer">
+          <div className="danmaku-chat-composer" inert={adjusting}>
             {canDirectSend ? (
               isPlatformLoggedIn ? (
                 <form

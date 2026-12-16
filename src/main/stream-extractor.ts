@@ -1808,6 +1808,7 @@ async function extractDouyu(
     ok: true,
     platform: 'douyu',
     roomId: req.roomId,
+    canonicalRoomId: String(rid),
     status: 'live',
     title,
     anchorName,

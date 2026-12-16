@@ -31,6 +31,7 @@ import {
 } from '../../shared/room-playback-delay';
 import { PlaybackDanmakuQueue } from '../../shared/playback-danmaku-queue';
 import { getStreamerWatchKey } from '../../shared/watch-stats';
+import { normalizeMiniChatRoomKey } from '../../shared/mini-chat-position';
 import {
   PLATFORMS,
   getChannelPlatformMeta,
@@ -179,9 +180,12 @@ interface DirectPlayerProps {
   flvFallbackUrl?: string;
   hlsUrl?: string;
   playbackDelaySeconds?: number;
+  positionRoomKey?: string;
+  positionRoomAliasKey?: string;
   loaderType?: 'auto' | CastStreamLoaderType;
   tvMode?: boolean;
   padMode?: boolean;
+  stageInert?: boolean;
   touchLocked?: boolean;
   onToggleTouchLock?: () => void;
   canControlVolume?: boolean;
@@ -281,9 +285,12 @@ export function DirectPlayer({
   flvFallbackUrl,
   hlsUrl,
   playbackDelaySeconds = 0,
+  positionRoomKey,
+  positionRoomAliasKey,
   loaderType = 'auto',
   tvMode = false,
   padMode = false,
+  stageInert = false,
   touchLocked = false,
   onToggleTouchLock,
   canControlVolume = true,
@@ -366,6 +373,8 @@ export function DirectPlayer({
   const [localPaused, setIsPaused] = useState(false);
   const isPaused = externalPaused ?? localPaused;
   const [padControlsOpen, setPadControlsOpen] = useState(false);
+  const [chatAdjusting, setChatAdjusting] = useState(false);
+  const [adjustRequestToken, setAdjustRequestToken] = useState(0);
   const [pauseSuspended, setPauseSuspended] = useState(false);
   const pauseSuspendedRef = useRef(false);
   pauseSuspendedRef.current = pauseSuspended;
@@ -394,6 +403,10 @@ export function DirectPlayer({
   const deliveryRoomKey = padMode ? danmakuDeliveryRoomKey : (
     !tvMode && platform && roomId ? getStreamerWatchKey(platform, roomId) : undefined
   );
+  const chatPositionFallback = platform && roomId ? getStreamerWatchKey(platform, roomId) : streamKey;
+  const chatPositionRoomKey = positionRoomKey ?? danmakuDeliveryRoomKey ?? chatPositionFallback;
+  const chatPositionAliasKey = positionRoomAliasKey ??
+    (chatPositionFallback !== chatPositionRoomKey ? chatPositionFallback : undefined);
   const sendDanmakuFn = onSendDanmaku ?? window.livehub?.sendDanmaku;
   const loginHint = '请在电脑端登录该平台后即可在平板直连发弹幕';
   const blankProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -574,7 +587,7 @@ export function DirectPlayer({
       window.clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
     }
-    if ((!isFullscreen && !miniMode) || padMode) {
+    if ((!isFullscreen && !miniMode) || padMode || chatAdjusting) {
       setControlsIdle(false);
       return;
     }
@@ -584,7 +597,7 @@ export function DirectPlayer({
         setControlsIdle(true);
       }
     }, miniMode ? 1800 : 2200);
-  }, [isFullscreen, miniMode, padMode]);
+  }, [isFullscreen, miniMode, padMode, chatAdjusting]);
 
   const wakeControls = useCallback(() => {
     setControlsIdle(false);
@@ -602,7 +615,7 @@ export function DirectPlayer({
       return;
     }
     controlsHoveredRef.current = false;
-    if (isPaused || dmPanelOpen || composerOpen || miniMoreOpen) {
+    if (isPaused || dmPanelOpen || composerOpen || miniMoreOpen || chatAdjusting) {
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
@@ -617,7 +630,7 @@ export function DirectPlayer({
         idleTimerRef.current = null;
       }
     };
-  }, [isFullscreen, miniMode, padMode, isPaused, dmPanelOpen, composerOpen, miniMoreOpen, scheduleIdleHide]);
+  }, [isFullscreen, miniMode, padMode, isPaused, dmPanelOpen, composerOpen, miniMoreOpen, chatAdjusting, scheduleIdleHide]);
 
   useEffect(() => {
     if (miniMode) {
@@ -662,16 +675,17 @@ export function DirectPlayer({
     setScDrawerOpen(false);
   }, [touchLocked]);
 
-  const padControlsVisible = padMode && !touchLocked && (padControlsOpen || isPaused || dmPanelOpen || composerOpen || scDrawerOpen);
+  const padControlsVisible = padMode && !touchLocked &&
+    (padControlsOpen || isPaused || dmPanelOpen || composerOpen || scDrawerOpen || chatAdjusting);
   useEffect(() => {
     onPadControlsChange?.(padControlsVisible);
   }, [onPadControlsChange, padControlsVisible]);
 
   useEffect(() => {
-    if (!padControlsOpen || touchLocked || isPaused || dmPanelOpen || composerOpen || scDrawerOpen) return;
+    if (!padControlsOpen || touchLocked || isPaused || dmPanelOpen || composerOpen || scDrawerOpen || chatAdjusting) return;
     const timer = window.setTimeout(() => setPadControlsOpen(false), 4500);
     return () => window.clearTimeout(timer);
-  }, [padControlsOpen, touchLocked, isPaused, dmPanelOpen, composerOpen, scDrawerOpen]);
+  }, [padControlsOpen, touchLocked, isPaused, dmPanelOpen, composerOpen, scDrawerOpen, chatAdjusting]);
 
   useEffect(() => {
     return () => {
@@ -2093,6 +2107,7 @@ export function DirectPlayer({
     !dmPanelOpen &&
     !composerOpen &&
     !scDrawerOpen &&
+    !chatAdjusting &&
     !miniMoreOpen;
   const miniDensity = resolveMiniControlDensity(miniWidth);
   const canDirectSend = supportsDirectDanmakuSend(platform) && Boolean(sendDanmakuFn);
@@ -2101,6 +2116,10 @@ export function DirectPlayer({
     ? createPortal(composer, document.fullscreenElement ?? document.body)
     : composer;
 
+  const danmakuVisible = danmakuEnabled && (padMode || !suspended) && (delaySeconds === 0 || !pauseSuspended);
+  const danmakuObscured = Boolean(isObscured || compactDock);
+  const canAdjustChatPosition = danmakuVisible && danmakuMode === 'chat' && !danmakuObscured &&
+    !touchLocked && !miniMode && !tvMode && !stageInert && Boolean(normalizeMiniChatRoomKey(chatPositionRoomKey));
   const dmSettings = dmPanelOpen && !touchLocked && !compactDock &&
     onChangeDanmakuArea && onChangeDanmakuOpacity && onChangeDanmakuFontSize &&
     onChangeDanmakuSpeed && onChangeDanmakuMode && onChangeDanmakuBlockKeywords ? (
@@ -2120,6 +2139,10 @@ export function DirectPlayer({
       onChangeMode={onChangeDanmakuMode}
       onChangeBlockKeywords={onChangeDanmakuBlockKeywords}
       onChangeShowSuperChat={onChangeDanmakuShowSuperChat}
+      onAdjustChatPosition={canAdjustChatPosition ? () => {
+        setDmPanelOpen(false);
+        setAdjustRequestToken(token => token + 1);
+      } : undefined}
     />
   ) : null;
 
@@ -2403,9 +2426,9 @@ export function DirectPlayer({
         platform={platform}
         isPlatformLoggedIn={canSendWithLogin}
         streamKey={streamKey}
-        enabled={danmakuEnabled && (padMode || !suspended) && (delaySeconds === 0 || !pauseSuspended)}
+        enabled={danmakuVisible}
         paused={isPaused || (delaySeconds > 0 && isDelayPlaybackHeld)}
-        isObscured={Boolean(isObscured || compactDock)}
+        isObscured={danmakuObscured}
         isPriorityPane={isPriorityPane}
         area={danmakuArea}
         opacity={danmakuOpacity}
@@ -2420,6 +2443,13 @@ export function DirectPlayer({
         superChatResyncToken={superChatResyncToken}
         touchLocked={touchLocked}
         miniMode={miniMode}
+        padMode={padMode}
+        tvMode={tvMode}
+        stageInert={stageInert}
+        adjustRequestToken={adjustRequestToken}
+        positionRoomKey={chatPositionRoomKey}
+        positionRoomAliasKey={chatPositionAliasKey}
+        onChatAdjustingChange={setChatAdjusting}
         loginHint={padMode ? loginHint : undefined}
         delayQueue={danmakuDelayQueue}
         deliveryRoomKey={deliveryRoomKey}

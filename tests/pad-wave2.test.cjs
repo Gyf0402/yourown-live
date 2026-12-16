@@ -188,6 +188,22 @@ test('三槽独立切清晰度、切线路、循环容灾、收发弹幕与休�
   assert.deepEqual(next.welcome.slots.map(s => s.mediaEpoch), [1, 8, 1]);
 });
 
+test('Pad 播放快照为规范房号和短房号保存同一解析结果', async t => {
+  const { connect, saved } = fixture(t, {
+    resolveStream: async req => ({
+      ...live(req), canonicalRoomId: req.roomId === '100' ? '123456' : req.roomId,
+    }),
+  });
+  saved.channels = [{ ...channel, platform: 'bilibili', roomId: '100', url: 'https://live.bilibili.com/100' }];
+  const pad = await connect();
+  await pad.command(open(0, fav));
+  assert.equal(pad.stream.roomId, '123456');
+  assert.equal(pad.stream.roomAliasId, '100');
+  await pad.command(open(0, room('789')));
+  assert.equal(pad.stream.roomId, '789');
+  assert.equal(pad.stream.roomAliasId, undefined);
+});
+
 test('单主控原子接管、旧令牌与重复握手无效，断网恢复只接受宽限期内的当前令牌', async t => {
   const { connect, requests, proxy } = fixture(t);
   const a = await connect('p', { restoreSlots: [open(2)] });
@@ -656,7 +672,7 @@ test('静态入口和精确静态白名单，pad.html 修改后重建 dist 依�
   assert.equal(upstream[0], '/pad.html');
   for (const module of ['/src/pad/app.tsx', '/src/shared/stage-layout.ts', '/src/shared/room-playback-delay.ts',
     '/src/shared/playback-danmaku-queue.ts', '/src/shared/watch-stats.ts',
-    '/src/renderer/player/useSuperChatPosition.ts', '/src/shared/superchat-position.ts']) {
+    '/src/renderer/player/useSuperChatPosition.ts', '/src/shared/superchat-position.ts', '/src/shared/mini-chat-position.ts']) {
     assert.equal((await request(module)).text, 'dev module');
   }
   assert.equal((await request('/src/pad/missing.ts')).status, 404);

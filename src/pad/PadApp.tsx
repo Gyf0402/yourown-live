@@ -284,7 +284,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
             ? { gridColumn: dock ? String(dockPosition + 1) : '1 / -1', gridRow: dock ? 2 : 1 } : undefined;
           return (
             <PadPaneCard key={slotIndex} slotIndex={slotIndex} style={style} connection={connection}
-              visible={visible} obscured={!visible || documentHidden}
+              visible={visible} obscured={!visible || documentHidden} stageInert={nowInert}
               priority={slotIndex === (zoomedSlotIndex ?? (isStage ? stageMain : activeSlot))}
               dock={dock} prefs={workspace.slots[slotIndex]} danmaku={workspace}
               muted={!visible || computePadEffectiveMuted(workspace, slotIndex)}
