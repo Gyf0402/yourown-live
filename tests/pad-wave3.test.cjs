@@ -463,6 +463,10 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
     },
     useMemo: memoize,
     useCallback: (callback, deps) => memoize(() => callback, deps),
+    useId: () => {
+      const hook = nextHook();
+      return hook.id ??= `id-${cursor}`;
+    },
     useEffect,
     useLayoutEffect: useEffect,
   };

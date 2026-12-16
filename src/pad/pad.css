@@ -238,6 +238,10 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
 }
 .pad-divider[data-vertical='true'] { top: 50%; left: var(--pad-split); width: var(--pad-touch); height: 88px; cursor: col-resize; }
 .pad-divider[data-vertical='true'] span { width: 6px; height: 52px; }
+.pad-stage:has(.danmaku-chat-panel.is-adjusting) .pad-divider {
+  pointer-events: none;
+  opacity: 0.35;
+}
 
 .pad-app .direct-player-root { touch-action: manipulation; }
 .pad-app .direct-controls-bar {
@@ -287,6 +291,15 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
   opacity: 1;
 }
 .pad-app .danmaku-chat-adjust-actions button { min-height: 36px; }
+.pad-app .danmaku-chat-resize-handle {
+  --edge-size: 18px;
+  --edge-offset: -9px;
+  --edge-offset-top: -10px;
+  --edge-opacity: 0.48;
+  --corner-size: 26px;
+  --corner-offset: -10px;
+  --corner-opacity: 0.92;
+}
 .pad-app .sc-overlay-anchor {
   --pad-sc-top: max(var(--pad-sc-edge-top, 10px), var(--pad-sc-head-offset, 0px));
   inset: var(--pad-sc-top) 10px auto auto;

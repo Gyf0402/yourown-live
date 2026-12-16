@@ -319,7 +319,7 @@ test('桌面和 Pad 的弹幕设置可关闭弹窗并请求调整迷你聊天流
     visit(tree, node => node.props.title?.startsWith('弹幕样式'))[0].props.onClick();
     const open = render({ padMode });
     const menu = findSettings(open);
-    const entry = visit(menu.type(menu.props), node => node.props.children === '调整迷你聊天流位置')[0];
+    const entry = visit(menu.type(menu.props), node => node.props.children === '调整迷你聊天流位置和大小')[0];
     const token = visit(open, node => node.type === Overlay)[0].props.adjustRequestToken;
     for (const unavailable of [{ danmakuMode: 'scroll' }, { tvMode: true }, { touchLocked: true }, { miniMode: true }, { stageInert: true }]) {
       assert.equal(findSettings(render({ padMode, ...unavailable }))?.props.onAdjustChatPosition, undefined);
@@ -329,6 +329,13 @@ test('桌面和 Pad 的弹幕设置可关闭弹窗并请求调整迷你聊天流
     assert.equal(findSettings(closed), undefined);
     assert.equal(visit(closed, node => node.type === Overlay)[0].props.adjustRequestToken, token + 1);
   }
+});
+
+test('Pad 仅在舞台内有聊天面板正在调整时禁用分隔条点击', () => {
+  const css = fs.readFileSync(path.join(root, 'src/pad/pad.css'), 'utf8');
+  const [, divider] = css.match(/\.pad-stage:has\(\.danmaku-chat-panel\.is-adjusting\) \.pad-divider\s*\{([^}]+)\}/);
+  assert.match(divider, /pointer-events:\s*none/);
+  assert.match(divider, /opacity:\s*0\.35/);
 });
 
 test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言抽屉', () => {
@@ -365,11 +372,13 @@ test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言�
   assert.equal(player.props.isObscured, false);
   assert.equal(player.props.suspended, false);
 
-  const savedChatStyle = { left: 305, top: 62, bottom: 'auto' };
+  const savedChatStyle = { left: 305, top: 62, bottom: 'auto', width: 240, height: 144, maxHeight: 'none' };
   let seedSelection = true;
+  let adjustingChat = false;
   const { DanmakuOverlay } = loadSource('renderer/components/DanmakuOverlay.tsx', {
     react: {
       ...stubHooks,
+      useId: () => 'pad-chat-shortcuts',
       useState: initial => {
         if (initial !== null || !seedSelection) return stubHooks.useState(initial);
         seedSelection = false;
@@ -380,6 +389,7 @@ test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言�
     '../player/useMiniChatPosition': {
       useMiniChatPosition: ({ touchLocked, positionEnabled, roomKey }) => ({
         canAdjust: positionEnabled && !touchLocked && Boolean(roomKey),
+        adjusting: adjustingChat && positionEnabled && !touchLocked,
         style: positionEnabled ? savedChatStyle : undefined,
       }),
     },
@@ -387,17 +397,25 @@ test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言�
   const overlayOpts = { enabled: true, mode: 'chat', slotIndex: 0, platform: 'bilibili',
     padMode: true, positionRoomKey: 'bilibili:123', isPlatformLoggedIn: true, onSendDanmaku: noOp, sendState: 'idle' };
   const unlockedChat = DanmakuOverlay(overlayOpts);
+  adjustingChat = true;
+  const adjustedChat = DanmakuOverlay(overlayOpts);
   seedSelection = true;
   const lockedChat = DanmakuOverlay({ ...overlayOpts, touchLocked: true });
   const interactive = node => node.props['aria-label'] === '弹幕 +1' || node.props.className === 'danmaku-chat-composer';
-  const trigger = node => node.props['aria-label'] === '调整迷你聊天流位置';
-  const chatPanel = node => node.props.className === 'danmaku-chat-panel';
+  const trigger = node => node.props['aria-label'] === '调整迷你聊天流位置和大小';
+  const handle = node => node.props.className?.includes('danmaku-chat-resize-handle');
+  const chatPanel = node => node.props.className?.split(' ').includes('danmaku-chat-panel');
   assert.equal(visit(unlockedChat, interactive).length, 2);
   assert.equal(visit(lockedChat, interactive).length, 0);
-  assert.equal(visit(unlockedChat, trigger).length, 1);
+  const triggers = visit(unlockedChat, trigger);
+  assert.equal(triggers.length, 1);
+  assert.equal(triggers[0].props.title, '调整位置和大小');
   assert.equal(visit(lockedChat, trigger).length, 0);
-  assert.deepEqual(visit(lockedChat, chatPanel)[0].props.style, visit(unlockedChat, chatPanel)[0].props.style);
-  assert.equal(visit(lockedChat, chatPanel)[0].props.style.left, savedChatStyle.left);
+  assert.equal(visit(adjustedChat, handle).length, 8);
+  assert.equal(visit(lockedChat, handle).length, 0);
+  const lockedStyle = visit(lockedChat, chatPanel)[0].props.style;
+  assert.deepEqual(lockedStyle, visit(adjustedChat, chatPanel)[0].props.style);
+  for (const [property, value] of Object.entries(savedChatStyle)) assert.equal(lockedStyle[property], value);
 
   const now = Date.now();
   const sc = { id: 'sc1', platform: 'bilibili', roomKey: 'bilibili:123', user: '观众', text: '你好',
