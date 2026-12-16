@@ -317,8 +317,23 @@ export function useMiniChatPosition({
     if (drag.kind === 'resize') {
       const result = resizeMiniChat(drag.start, drag.startRect, drag.edge, drag.containerW, drag.containerH,
         dx * drag.scaleX, dy * drag.scaleY, ending);
-      if (!ending) setDraft({ kind: 'resize', edge: drag.edge, ...result });
-      else if (!isSameMiniChatPosition(result.position, drag.start)) save(result.position);
+      if (!ending) {
+        setDraft({ kind: 'resize', edge: drag.edge, ...result });
+      } else if (!isSameMiniChatPosition(result.position, drag.start)) {
+        const next: MiniChatPosition = { ...savedPosition };
+        const { x, y, w, h } = result.position;
+        if (x !== drag.start.x || w !== drag.start.w) {
+          next.x = x;
+          if (w !== undefined) next.w = w;
+          else delete next.w;
+        }
+        if (y !== drag.start.y || h !== drag.start.h) {
+          next.y = y;
+          if (h !== undefined) next.h = h;
+          else delete next.h;
+        }
+        save(next);
+      }
     } else {
       const next = moveMiniChat(drag.start, drag.bounds, dx * drag.scaleX, dy * drag.scaleY);
       if (!ending) {

@@ -694,7 +694,7 @@ test('调整模式裁切内容，保持手柄可伸出边框并让调整按钮�
   const css = readFileSync(path.join(__dirname, '../src/renderer/styles/player.css'), 'utf8');
   const [, body] = css.match(/\.danmaku-chat-body\s*\{([^}]+)\}/);
   const [, panel] = css.match(/\.danmaku-chat-panel\.is-adjusting\s*\{([^}]+)\}/);
-  const [, actions] = css.match(/\n\n\.danmaku-chat-adjust-actions\s*\{([^}]+)\}/);
+  const [, actions] = css.match(/\r?\n\r?\n\.danmaku-chat-adjust-actions\s*\{([^}]+)\}/);
   assert.match(body, /overflow:\s*hidden/);
   assert.match(body, /min-height:\s*0/);
   assert.match(body, /border-radius:/);
@@ -996,6 +996,40 @@ test('面板移动期间收到跨标签页尺寸更新时，落点和最新宽�
   assert.deepEqual(chat.dimensions(), { width: 400, height: 200, maxHeight: 'none' });
   assert.deepEqual(getMiniChatPositionForRoom(storage, 'bilibili:103', undefined, false), {
     x: 100 / 380, y: 158 / 198, w: 0.5, h: 0.4,
+  });
+});
+
+test('单边缩放期间收到跨标签页另一轴更新时，松手仅覆写本次改动轴', t => {
+  const storage = makeStorage();
+  const browser = makeBrowser(storage);
+  setMiniChatPositionForRoom(storage, 'bilibili:103', { ...defaultPosition, w: 0.25 });
+  const chat = mountChat({ browser });
+  t.after(() => chat.unmount());
+  chat.enter();
+
+  chat.pointer('Down', { target: chat.resizeHandle('e') });
+  chat.pointer('Move', { clientX: 220, clientY: 400 });
+  storage.setItem(storageKey, JSON.stringify({ 'bilibili:103': { x: 0, y: 0.5, w: 0.25, h: 0.4 } }));
+  browser.window.dispatchEvent(Object.assign(new Event('storage'), { key: storageKey }));
+  chat.render();
+  chat.pointer('Up', { clientX: 220, clientY: 400 });
+  assert.equal(chat.capture.size, 0);
+  assert.deepEqual(chat.dimensions(), { width: 320, height: 200, maxHeight: 'none' });
+  assert.deepEqual(chat.position(), { left: 10, top: 145, bottom: 'auto' });
+  assert.deepEqual(getMiniChatPositionForRoom(storage, 'bilibili:103', undefined, false), {
+    x: 0, y: 0.5, w: 0.4, h: 0.4,
+  });
+
+  chat.pointer('Down', { target: chat.resizeHandle('n') });
+  chat.pointer('Move', { clientX: 100, clientY: 360 });
+  storage.setItem(storageKey, JSON.stringify({ 'bilibili:103': { x: 1, y: 0.5, w: 0.3, h: 0.4 } }));
+  browser.window.dispatchEvent(Object.assign(new Event('storage'), { key: storageKey }));
+  chat.render();
+  chat.pointer('Up', { clientX: 100, clientY: 360 });
+  assert.equal(chat.capture.size, 0);
+  assert.deepEqual(chat.dimensions(), { width: 240, height: 240, maxHeight: 'none' });
+  assert.deepEqual(getMiniChatPositionForRoom(storage, 'bilibili:103', undefined, false), {
+    x: 1, y: 59 / 158, w: 0.3, h: 0.48,
   });
 });
 
