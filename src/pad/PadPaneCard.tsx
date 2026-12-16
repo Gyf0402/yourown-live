@@ -17,6 +17,7 @@ interface Props {
   connection: PadConnection;
   visible: boolean;
   obscured: boolean;
+  stageInert?: boolean;
   priority: boolean;
   dock: boolean;
   muted: boolean;
@@ -41,7 +42,7 @@ interface Props {
 type Picker = 'quality' | 'line';
 
 export function PadPaneCard({
-  slotIndex, style, prefs, danmaku, connection, visible, obscured, priority, dock, muted,
+  slotIndex, style, prefs, danmaku, connection, visible, obscured, stageInert, priority, dock, muted,
   solo, zoomed, touchLocked, canControlVolume, opening, notice, liveChannels,
   onLibrary, onPlay, onClose, onPromote, onSolo, onZoom, onMute, onLocalPref, onDanmaku,
 }: Props) {
@@ -153,6 +154,8 @@ export function PadPaneCard({
           anchorName={anchor ?? title}
           roomTitle={stream.title}
           streamKey={roomKey}
+          positionRoomKey={roomKey || undefined}
+          positionRoomAliasKey={platform && stream.roomAliasId ? `${platform}:${stream.roomAliasId}` : undefined}
           mediaEpoch={mediaEpoch}
           streamCodec={stream.codec}
           flvUrl={stream.flvProxyUrl}
@@ -166,6 +169,7 @@ export function PadPaneCard({
           canControlVolume={canControlVolume}
           touchLocked={touchLocked}
           isObscured={obscured}
+          stageInert={stageInert}
           isPriorityPane={priority}
           suspended={playback.suspended || connection.phase === 'taken-over' || connection.phase === 'connecting'}
           externalPaused={playback.userPaused}

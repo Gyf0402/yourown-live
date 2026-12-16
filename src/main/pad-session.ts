@@ -732,9 +732,13 @@ export class PadSessionController {
 
       const mediaEpoch = view.mediaEpoch + 1;
       const canonical = result?.canonicalRoomId;
+      const playbackRoomId = isValidLiveRoomId(platform, canonical) && normalizeLiveTarget(platform, canonical)
+        ? canonical
+        : roomId;
       const next: PadSnapshot = {
         slotIndex, mediaEpoch, platform, playRef, playbackIntent: 'active',
-        roomId: isValidLiveRoomId(platform, canonical) && normalizeLiveTarget(platform, canonical) ? canonical : roomId,
+        roomId: playbackRoomId,
+        roomAliasId: playbackRoomId !== roomId ? roomId : undefined,
         channelId: playRef.kind === 'channel' ? playRef.channelId : undefined,
         title: safePadText(result?.title) ? result.title : latest.title,
         danmakuEnabled: opening ? msg.danmakuEnabled !== false : view.danmakuEnabled,

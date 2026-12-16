@@ -672,6 +672,7 @@ export type PadSnapshot = Pick<CastStreamDescriptor,
   'qualities' | 'lines' | 'danmakuSupported'
 > & {
   mediaEpoch: number;
+  roomAliasId?: string;
   playRef?: PadSlotPlayRef;
   channelId?: string;
   danmakuEnabled: boolean;

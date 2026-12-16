@@ -458,7 +458,7 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
     },
     useState: initial => {
       const hook = nextHook();
-      if (!Object.hasOwn(hook, 'state')) hook.state = initial;
+      if (!Object.hasOwn(hook, 'state')) hook.state = typeof initial === 'function' ? initial() : initial;
       return [hook.state, value => { hook.state = typeof value === 'function' ? value(hook.state) : value; }];
     },
     useMemo: memoize,
@@ -521,6 +521,7 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
     react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: Symbol('Fragment') },
     'lucide-react': {},
     './SuperChatPanel': { subscribeSlotSuperChat: subscribeSc },
+    '../player/useMiniChatPosition': { useMiniChatPosition: () => ({}) },
   };
   const exports = {};
   runInNewContext(outputText, {

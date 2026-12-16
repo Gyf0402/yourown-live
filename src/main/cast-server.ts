@@ -99,6 +99,7 @@ const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/shared/platforms',
   '/src/shared/superchat',
   '/src/shared/superchat-position',
+  '/src/shared/mini-chat-position',
   '/src/shared/types',
   '/node_modules/',
   '/@vite/',

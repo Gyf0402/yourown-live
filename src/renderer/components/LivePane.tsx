@@ -3035,6 +3035,8 @@ export const LivePane = memo(function LivePane({
                 : undefined}
               streamKey={parsedTarget ? `${parsedTarget.platform}:${parsedTarget.roomId}` : pane.url || ''}
               playbackDelaySeconds={playbackDelaySeconds}
+              positionRoomKey={roomDelayKey ?? undefined}
+              positionRoomAliasKey={delayAliasKey}
               flvUrl={directStream.flvUrl}
               flvFallbackUrl={directStream.flvFallbackUrl}
               hlsUrl={directStream.hlsUrl}

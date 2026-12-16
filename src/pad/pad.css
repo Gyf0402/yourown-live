@@ -272,6 +272,21 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
 .pad-app .direct-player-root[data-pad-controls='closed'] .direct-controls-bar > * { pointer-events: none; }
 .pad-app .direct-player-root[data-pad-controls='open'] .direct-controls-bar { opacity: 1; transform: none; }
 .pad-app .direct-player-root[data-pad-controls='open'] .direct-controls-bar > * { pointer-events: auto; }
+.pad-app .direct-player-root[data-pad-controls='closed'] .danmaku-chat-head {
+  display: none;
+}
+.pad-app .direct-player-root[data-pad-controls='open'] .danmaku-chat-head {
+  display: flex;
+  height: auto;
+}
+.pad-app .danmaku-chat-move-trigger {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  opacity: 1;
+}
+.pad-app .danmaku-chat-adjust-actions button { min-height: 36px; }
 .pad-app .sc-overlay-anchor {
   --pad-sc-top: max(var(--pad-sc-edge-top, 10px), var(--pad-sc-head-offset, 0px));
   inset: var(--pad-sc-top) 10px auto auto;

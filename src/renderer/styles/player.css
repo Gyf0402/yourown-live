@@ -144,6 +144,119 @@
   background: rgba(14, 14, 18, 0.86);
 }
 
+.danmaku-chat-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-start;
+  height: 22px;
+  padding: 2px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.danmaku-chat-move-trigger {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--hud-text);
+  opacity: 0.5;
+  transition: opacity var(--dur) ease;
+}
+
+.danmaku-chat-panel:hover .danmaku-chat-move-trigger,
+.danmaku-chat-panel:focus-within .danmaku-chat-move-trigger {
+  opacity: 1;
+}
+
+.danmaku-chat-move-trigger:hover,
+.danmaku-chat-adjust-actions button:hover:not(:disabled) {
+  filter: brightness(1.15);
+}
+
+.danmaku-chat-move-trigger:focus-visible,
+.danmaku-chat-adjust-actions button:focus-visible {
+  outline: 2px solid var(--hud-accent);
+  outline-offset: 1px;
+}
+
+.danmaku-chat-move-trigger:focus-visible {
+  outline-offset: -1px;
+}
+
+.danmaku-chat-panel.is-adjusting {
+  z-index: 24;
+  max-height: max(44%, min(100%, 104px));
+  border-color: var(--hud-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hud-accent) 26%, transparent),
+    0 8px 24px rgba(0, 0, 0, 0.32);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.danmaku-chat-panel.is-adjusting.is-dragging {
+  cursor: grabbing;
+}
+
+.danmaku-chat-panel.is-adjusting :is(.danmaku-chat-scroll, .danmaku-chat-composer) {
+  pointer-events: none;
+}
+
+.danmaku-chat-adjust-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--hud-border);
+  background: color-mix(in srgb, var(--hud-accent) 15%, var(--hud-bg-solid));
+  color: var(--hud-text);
+  font-size: var(--text-caption);
+}
+
+.danmaku-chat-adjust-label,
+.danmaku-chat-adjust-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.danmaku-chat-adjust-label svg {
+  flex: none;
+  color: var(--hud-accent);
+}
+
+.danmaku-chat-adjust-actions {
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.danmaku-chat-adjust-actions button {
+  min-height: 24px;
+  padding-inline: 6px;
+  border-radius: var(--r-pill);
+  color: var(--hud-text);
+  background: rgba(255, 255, 255, 0.09);
+  white-space: nowrap;
+}
+
+.danmaku-chat-adjust-actions button:disabled {
+  opacity: 0.42;
+}
+
+.danmaku-chat-adjust-actions .danmaku-chat-adjust-done {
+  color: #fff;
+  background: var(--accent);
+}
+
 .danmaku-chat-scroll {
   flex: 1;
   min-height: 0;

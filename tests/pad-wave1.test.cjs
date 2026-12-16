@@ -740,6 +740,46 @@ test('受限斗鱼接口重试只读取目标 URL 的 Cookie', async () => {
   assert.ok(cookieQueries.every(({ url, domain }) => !domain && new URL(url).hostname === 'www.douyu.com'));
 });
 
+test('斗鱼短房号取流使用真实房号，并返回规范房号', async () => {
+  const urls = [];
+  const result = await resolveDirectStream({ platform: 'douyu', roomId: '728' }, {
+    cookies: { get: async () => [] },
+  }, {
+    transportPolicy: 'restricted',
+    restrictedFetcher: async (url, init) => {
+      const target = new URL(url);
+      urls.push(target.href);
+      switch (target.pathname) {
+        case '/betard/728':
+          return Response.json({});
+        case '/728':
+          return new Response('{"rid":12821}');
+        case '/betard/12821':
+          return Response.json({ room: { room_id: 12821, show_status: 1 } });
+        case '/swf_api/homeH5Enc':
+          return Response.json({ data: { room12821: 'function ub98484234(rid) { return "signedRid=" + rid; }' } });
+        case '/lapi/live/getH5Play/12821':
+          assert.equal(init.method, 'POST');
+          assert.equal(new URLSearchParams(init.body).get('signedRid'), '12821');
+          return Response.json({ error: 0, data: { rtmp_url: 'https://stream.example.test/live', rtmp_live: '12821.flv' } });
+        default:
+          assert.fail(`未预期的斗鱼请求 ${url}`);
+      }
+    },
+  });
+  assert.deepEqual(urls, [
+    'https://www.douyu.com/betard/728',
+    'https://m.douyu.com/728',
+    'https://www.douyu.com/betard/12821',
+    'https://www.douyu.com/swf_api/homeH5Enc?rids=12821',
+    'https://www.douyu.com/lapi/live/getH5Play/12821',
+  ]);
+  assert.equal(result.ok, true);
+  assert.equal(result.roomId, '728');
+  assert.equal(result.canonicalRoomId, '12821');
+  assert.equal(result.flvUrl, 'https://stream.example.test/live/12821.flv');
+});
+
 test('批量 enrich 跳过失效目标，一次提交和广播，后台请求不挤出用户重放记录', async () => {
   const a = channel('a', '100');
   const b = channel('b', '200');

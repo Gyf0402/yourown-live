@@ -283,15 +283,64 @@ test('触控锁让播放器只保留解锁入口，双击与空格均失效', ()
   assert.equal(visit(DirectPlayer({ ...props, canControlVolume: true }), node => node.props.className === 'direct-volume-slider').length, 1);
 });
 
+test('桌面和 Pad 的弹幕设置可关闭弹窗并请求调整迷你聊天流', () => {
+  const Overlay = () => null;
+  const SuperChat = () => null;
+  const settings = loadSource('renderer/components/DanmakuSettingsPopover.tsx', { react: stubHooks });
+  const states = [];
+  let cursor = 0;
+  const { DirectPlayer } = loadSource('renderer/components/DirectPlayer.tsx', {
+    react: { ...stubHooks, useState(initial) {
+      const index = cursor++;
+      if (!(index in states)) states[index] = stubHooks.useState(initial)[0];
+      return [states[index], update => {
+        states[index] = typeof update === 'function' ? update(states[index]) : update;
+      }];
+    } },
+    'react-dom': { createPortal: node => node },
+    'mpegts.js': {},
+    '../player/huya-hevc-loader': {},
+    './DanmakuOverlay': { DanmakuOverlay: Overlay },
+    './DanmakuSettingsPopover': settings,
+    './SuperChatPanel': { SuperChatPanel: SuperChat },
+  }, { window: {}, document: { body: {} } });
+  const render = props => {
+    cursor = 0;
+    return DirectPlayer({
+      platform: 'bilibili', roomId: '123', muted: false, danmakuEnabled: true, danmakuMode: 'chat',
+      onChangeDanmakuArea: noOp, onChangeDanmakuOpacity: noOp, onChangeDanmakuFontSize: noOp,
+      onChangeDanmakuSpeed: noOp, onChangeDanmakuMode: noOp, onChangeDanmakuBlockKeywords: noOp,
+      ...props,
+    });
+  };
+  const findSettings = tree => visit(tree, node => node.type === settings.DanmakuSettingsPopover)[0];
+  for (const padMode of [false, true]) {
+    const tree = render({ padMode });
+    visit(tree, node => node.props.title?.startsWith('弹幕样式'))[0].props.onClick();
+    const open = render({ padMode });
+    const menu = findSettings(open);
+    const entry = visit(menu.type(menu.props), node => node.props.children === '调整迷你聊天流位置')[0];
+    const token = visit(open, node => node.type === Overlay)[0].props.adjustRequestToken;
+    for (const unavailable of [{ danmakuMode: 'scroll' }, { tvMode: true }, { touchLocked: true }, { miniMode: true }, { stageInert: true }]) {
+      assert.equal(findSettings(render({ padMode, ...unavailable }))?.props.onAdjustChatPosition, undefined);
+    }
+    entry.props.onClick();
+    const closed = render({ padMode });
+    assert.equal(findSettings(closed), undefined);
+    assert.equal(visit(closed, node => node.type === Overlay)[0].props.adjustRequestToken, token + 1);
+  }
+});
+
 test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言抽屉', () => {
   class VideoTarget {
     closest(selector) { return selector.includes('.direct-video') ? this : null; }
   }
+  const Player = () => null;
   const { PadPaneCard } = loadSource('pad/PadPaneCard.tsx', {
     react: stubHooks,
-    '../renderer/components/DirectPlayer': {},
+    '../renderer/components/DirectPlayer': { DirectPlayer: Player },
     './pad-playback': loadSource('pad/pad-playback.ts'),
-    './usePadPlayback': { usePadPlayback: () => ({ suspended: false }) },
+    './usePadPlayback': { usePadPlayback: ({ obscured }) => ({ suspended: obscured }) },
   }, { Element: VideoTarget });
   const stream = { slotIndex: 1, status: 'offline', platform: 'bilibili', roomId: '123',
     playRef: { kind: 'channel', channelId: 'a' }, mediaEpoch: 3, qualities: [], lines: [] };
@@ -307,18 +356,48 @@ test('触控锁同时拦截导播升主屏、迷你聊天发送和醒目留言�
   PadPaneCard({ ...props, touchLocked: false }).props.onClickCapture(event);
   assert.equal(promoted, 1);
 
+  const inertPane = PadPaneCard({
+    ...props, stageInert: true, obscured: false, prefs: {},
+    connection: { ...props.connection, slots: [null, { ...stream, status: 'live' }], danmakuStatuses: [] },
+  });
+  const [player] = visit(inertPane, node => node.type === Player);
+  assert.equal(player.props.stageInert, true);
+  assert.equal(player.props.isObscured, false);
+  assert.equal(player.props.suspended, false);
+
+  const savedChatStyle = { left: 305, top: 62, bottom: 'auto' };
+  let seedSelection = true;
   const { DanmakuOverlay } = loadSource('renderer/components/DanmakuOverlay.tsx', {
     react: {
       ...stubHooks,
-      useState: initial => initial === null ? [{ text: '复读内容' }, noOp] : stubHooks.useState(initial),
+      useState: initial => {
+        if (initial !== null || !seedSelection) return stubHooks.useState(initial);
+        seedSelection = false;
+        return [{ text: '复读内容' }, noOp];
+      },
     },
     './SuperChatPanel': {},
+    '../player/useMiniChatPosition': {
+      useMiniChatPosition: ({ touchLocked, positionEnabled, roomKey }) => ({
+        canAdjust: positionEnabled && !touchLocked && Boolean(roomKey),
+        style: positionEnabled ? savedChatStyle : undefined,
+      }),
+    },
   }, { window: {} });
   const overlayOpts = { enabled: true, mode: 'chat', slotIndex: 0, platform: 'bilibili',
-    isPlatformLoggedIn: true, onSendDanmaku: noOp, sendState: 'idle' };
+    padMode: true, positionRoomKey: 'bilibili:123', isPlatformLoggedIn: true, onSendDanmaku: noOp, sendState: 'idle' };
+  const unlockedChat = DanmakuOverlay(overlayOpts);
+  seedSelection = true;
+  const lockedChat = DanmakuOverlay({ ...overlayOpts, touchLocked: true });
   const interactive = node => node.props['aria-label'] === '弹幕 +1' || node.props.className === 'danmaku-chat-composer';
-  assert.equal(visit(DanmakuOverlay(overlayOpts), interactive).length, 2);
-  assert.equal(visit(DanmakuOverlay({ ...overlayOpts, touchLocked: true }), interactive).length, 0);
+  const trigger = node => node.props['aria-label'] === '调整迷你聊天流位置';
+  const chatPanel = node => node.props.className === 'danmaku-chat-panel';
+  assert.equal(visit(unlockedChat, interactive).length, 2);
+  assert.equal(visit(lockedChat, interactive).length, 0);
+  assert.equal(visit(unlockedChat, trigger).length, 1);
+  assert.equal(visit(lockedChat, trigger).length, 0);
+  assert.deepEqual(visit(lockedChat, chatPanel)[0].props.style, visit(unlockedChat, chatPanel)[0].props.style);
+  assert.equal(visit(lockedChat, chatPanel)[0].props.style.left, savedChatStyle.left);
 
   const now = Date.now();
   const sc = { id: 'sc1', platform: 'bilibili', roomKey: 'bilibili:123', user: '观众', text: '你好',
