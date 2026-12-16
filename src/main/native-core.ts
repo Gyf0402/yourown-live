@@ -1,3 +1,4 @@
+import { getBuiltinAppPath } from './hot-update-runtime';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -107,6 +108,8 @@ function resolveCandidatePaths(): string[] {
   const baseDirs = [
     path.join(__dirname, '..', 'native'),
     path.join(__dirname, '..', '..', 'src', 'native'),
+    ...(process.resourcesPath ? [path.join(process.resourcesPath, 'app.asar.unpacked', 'dist-electron', 'native')] : []),
+    path.join(getBuiltinAppPath(), 'dist-electron', 'native'),
   ];
 
   const out: string[] = [];

@@ -545,6 +545,55 @@ html[data-theme='dark'] .modal-tab-btn.active {
   background: var(--bg-track);
 }
 
+.update-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.update-settings-toggle {
+  justify-content: flex-start;
+  color: var(--text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.update-settings-toggle input {
+  accent-color: var(--accent);
+}
+
+.update-hot-banner,
+.update-compat-note {
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.update-hot-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: var(--success-soft);
+}
+
+.update-hot-banner strong,
+.update-hot-banner svg {
+  color: var(--success);
+}
+
+.update-hot-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.update-compat-note {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border);
+}
+
 .update-modal-card {
   gap: 14px;
 }

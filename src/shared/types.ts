@@ -127,6 +127,7 @@ export interface AppSettings {
   customGroups?: string[];
   hiddenDefaultGroups?: string[];
   ignoredUpdateVersion?: string;
+  autoDownloadHotUpdate?: boolean;
   splitRatios?: SplitRatios;
   windowBounds?: WindowBounds;
   miniWindowBounds?: MiniWindowBounds;
@@ -465,6 +466,68 @@ export interface UpdateDownloadOptions {
   checksumsUrl?: string;
 }
 
+export interface AppInfo {
+  version: string;
+  electron: string;
+  chrome: string;
+  userDataPath: string;
+  rustCore: RustCoreStatus;
+  baseVersion?: string;
+  isHotUpdated?: boolean;
+  stagedHotUpdateVersion?: string;
+  lastHotUpdateRollback?: HotUpdateRollbackInfo;
+}
+
+export interface HotUpdateMetadata {
+  schemaVersion: 1;
+  version: string;
+  releaseTag: string;
+  builtAt: string;
+  minBaseVersion: string;
+  electronMajor: number;
+  nativeCoreHash: string;
+  mainDepsHash: string;
+  requireFullUpdate: boolean;
+  entry: string;
+}
+
+export interface HotUpdateManifest extends HotUpdateMetadata {
+  bundle: { name: string; size: number; sha256: string };
+}
+
+export interface HotUpdateAvailability {
+  eligible: boolean;
+  incompatibilityReason?: string;
+  bundle?: UpdateAssetInfo;
+  alreadyStaged?: boolean;
+  failedPreviously?: boolean;
+  suppressedAutoDownload?: boolean;
+  targetVersion?: string;
+}
+
+export interface HotUpdateRollbackInfo {
+  fromVersion: string;
+  toVersion: string;
+  reason: string;
+  at: string;
+}
+
+export interface HotUpdateDownloadOptions {
+  targetVersion: string;
+  bundleUrl: string;
+  expectedSha256: string;
+  mode: 'apply' | 'stage';
+  channel?: UpdateDownloadChannel;
+}
+
+export interface HotUpdateDownloadResult {
+  ok: boolean;
+  readyVersion?: string;
+  cancelled?: boolean;
+  busy?: boolean;
+  error?: string;
+}
+
 export interface AppUpdateCheckResult {
   ok: boolean;
   currentVersion: string;
@@ -476,13 +539,18 @@ export interface AppUpdateCheckResult {
   releaseUrl: string;
   installerAsset?: UpdateAssetInfo;
   portableAsset?: UpdateAssetInfo;
+  macDmgAsset?: UpdateAssetInfo;
+  hotUpdate?: HotUpdateAvailability;
   checksumsUrl?: string;
   isPortableInstall?: boolean;
   error?: string;
 }
 
 export interface UpdateDownloadProgress {
-  phase: 'idle' | 'downloading' | 'verifying' | 'completed' | 'cancelled' | 'error';
+  phase: 'idle' | 'downloading' | 'verifying' | 'extracting' | 'completed' | 'cancelled' | 'error';
+  mode?: 'hot' | 'full';
+  targetVersion?: string;
+  readyVersion?: string;
   percent: number;
   downloadedBytes: number;
   totalBytes: number;
@@ -819,13 +887,12 @@ export interface LiveHubAPI {
   copyScreenshot: (dataUrl: string) => Promise<boolean>;
   getDiagnostics: () => Promise<DiagnosticLogEntry[]>;
   clearDiagnostics: () => Promise<void>;
-  getAppInfo: () => Promise<{
-    version: string;
-    electron: string;
-    chrome: string;
-    userDataPath: string;
-    rustCore: RustCoreStatus;
-  }>;
+  getAppInfo: () => Promise<AppInfo>;
+  downloadHotUpdate: (options: HotUpdateDownloadOptions) => Promise<HotUpdateDownloadResult>;
+  applyHotUpdateAndRelaunch: (version: string) => Promise<{ ok: boolean; notReady?: boolean; error?: string }>;
+  rollbackHotUpdate: () => Promise<{ ok: boolean; error?: string }>;
+  confirmHotUpdateHealthy: () => Promise<void>;
+  onMenuCheckUpdates: (callback: () => void) => () => void;
   runCoreBenchmark: (iterations?: number) => Promise<CoreBenchmarkComparison>;
   checkForUpdates: () => Promise<AppUpdateCheckResult>;
   downloadUpdate: (
@@ -840,7 +907,7 @@ export interface LiveHubAPI {
     error?: string;
   }>;
   cancelUpdateDownload: () => Promise<void>;
-  installDownloadedUpdate: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  installDownloadedUpdate: (filePath: string) => Promise<{ ok: boolean; notReady?: boolean; error?: string }>;
   openExternalUrl: (url: string) => Promise<boolean>;
   openReleasePage: () => Promise<boolean>;
   getCastStatus: () => Promise<CastServerStatus>;

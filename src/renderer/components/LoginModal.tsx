@@ -19,13 +19,13 @@ import {
   parseBackupChannels,
 } from '../../shared/platforms';
 import type {
+  AppInfo,
   AppUpdateCheckResult,
   AuthStatusMap,
   Channel,
   CoreBenchmarkComparison,
   DiagnosticLogEntry,
   PlatformId,
-  RustCoreStatus,
 } from '../../shared/types';
 import { probeCodecCapabilities } from '../codec-probe';
 
@@ -36,6 +36,9 @@ interface LoginModalProps {
   customGroups: string[];
   updateInfo: AppUpdateCheckResult | null;
   checkingUpdate: boolean;
+  appInfo: AppInfo | null;
+  autoDownloadHotUpdate: boolean;
+  onAutoDownloadHotUpdateChange: (enabled: boolean) => void;
   onCheckUpdate: () => Promise<AppUpdateCheckResult | null>;
   onOpenUpdateModal: () => void;
   onClose: () => void;
@@ -61,6 +64,9 @@ export function LoginModal({
   customGroups,
   updateInfo,
   checkingUpdate,
+  appInfo,
+  autoDownloadHotUpdate,
+  onAutoDownloadHotUpdateChange,
   onCheckUpdate,
   onOpenUpdateModal,
   onClose,
@@ -81,20 +87,17 @@ export function LoginModal({
   }, [shortcutLabel]);
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [appInfo, setAppInfo] = useState<{
-    version: string;
-    electron: string;
-    chrome: string;
-    userDataPath: string;
-    rustCore?: RustCoreStatus;
-  } | null>(null);
+  const updateCheckMounted = useRef(false);
+  useEffect(() => {
+    updateCheckMounted.current = true;
+    return () => { updateCheckMounted.current = false; };
+  }, []);
   const [benchRunning, setBenchRunning] = useState(false);
   const [benchResult, setBenchResult] = useState<CoreBenchmarkComparison | null>(null);
 
   const codecInfo = useMemo(() => probeCodecCapabilities(), []);
 
   useEffect(() => {
-    void window.livehub.getAppInfo().then(setAppInfo);
     void onRefreshAuth();
     if (typeof window.livehub.getDiagnostics === 'function') {
       void window.livehub.getDiagnostics().then(setLogs);
@@ -335,8 +338,13 @@ export function LoginModal({
             <div className="update-settings-row">
               <div className="update-settings-info">
                 <span className="update-settings-ver">
-                  当前版本：<strong>v{appInfo?.version || updateInfo?.currentVersion || '0.1.6'}</strong>
+                  当前版本 <strong>{appInfo?.version || updateInfo?.currentVersion
+                    ? `v${appInfo?.version || updateInfo?.currentVersion}`
+                    : '读取中'}</strong>
                 </span>
+                {appInfo?.isHotUpdated && (
+                  <span className="update-settings-badge has-update">热更新 · 基座 v{appInfo.baseVersion}</span>
+                )}
                 {updateInfo?.hasUpdate && updateInfo.latestVersion ? (
                   <span className="update-settings-badge has-update">
                     发现新版本 v{updateInfo.latestVersion}
@@ -345,58 +353,64 @@ export function LoginModal({
                   <span className="update-settings-badge up-to-date">已是最新版</span>
                 ) : null}
               </div>
-              {platform === 'darwin' ? (
+              <div className="update-settings-actions">
+                {appInfo?.isHotUpdated && (
+                  <button type="button" className="icon-btn" onClick={async () => {
+                    if (!window.confirm('回退将重启应用并恢复内置版本，确定继续？')) return;
+                    const result = await window.livehub.rollbackHotUpdate().catch(() => null);
+                    if (!result?.ok) setStatusMsg(result?.error || '无法回退到内置版本');
+                  }}>
+                    回退内置版
+                  </button>
+                )}
+                {updateInfo?.hasUpdate && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    style={{ height: 29 }}
+                    onClick={onOpenUpdateModal}
+                  >
+                    <ArrowUpCircle size={13} />
+                    <span>查看更新</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="icon-btn"
                   style={{ height: 29 }}
-                  onClick={async () => {
-                    if (!(await window.livehub.openReleasePage())) {
-                      setStatusMsg('无法打开 GitHub Releases，请检查系统默认浏览器。');
-                    }
+                  disabled={checkingUpdate}
+                  onClick={() => {
+                    void onCheckUpdate().then((res) => {
+                      if (!res || !updateCheckMounted.current) return;
+                      if (!res.ok) {
+                        setStatusMsg(`检查更新失败：${res.error || '网络异常'}`);
+                      } else if (res.hasUpdate && res.latestVersion) {
+                        setStatusMsg(`发现新版本 v${res.latestVersion}！`);
+                        onOpenUpdateModal();
+                      } else {
+                        setStatusMsg(`当前 v${res.currentVersion} 已是最新版本。`);
+                      }
+                    });
                   }}
                 >
-                  <ExternalLink size={13} />
-                  <span>前往 GitHub Releases</span>
+                  <RefreshCw size={12} className={checkingUpdate ? 'spin-icon' : ''} />
+                  <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
                 </button>
-              ) : (
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {updateInfo?.hasUpdate && (
-                    <button
-                      type="button"
-                      className="primary-btn"
-                      style={{ height: 29 }}
-                      onClick={onOpenUpdateModal}
-                    >
-                      <ArrowUpCircle size={13} />
-                      <span>查看更新</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ height: 29 }}
-                    disabled={checkingUpdate}
-                    onClick={() => {
-                      void onCheckUpdate().then((res) => {
-                        if (!res) return;
-                        if (!res.ok) {
-                          setStatusMsg(`检查更新失败：${res.error || '网络异常'}`);
-                        } else if (res.hasUpdate && res.latestVersion) {
-                          setStatusMsg(`发现新版本 v${res.latestVersion}！`);
-                          onOpenUpdateModal();
-                        } else {
-                          setStatusMsg(`当前 v${res.currentVersion} 已是最新版本。`);
-                        }
-                      });
-                    }}
-                  >
-                    <RefreshCw size={12} className={checkingUpdate ? 'spin-icon' : ''} />
-                    <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
-                  </button>
-                </div>
-              )}
+              </div>
             </div>
+            <label className="update-settings-row update-settings-toggle">
+              <input type="checkbox" checked={autoDownloadHotUpdate}
+                onChange={(event) => onAutoDownloadHotUpdateChange(event.target.checked)} />
+              <span>发现热更新时后台静默下载（下次重启生效）</span>
+            </label>
+            {appInfo?.lastHotUpdateRollback && (
+              <div className="update-compat-note" role="status">
+                {appInfo.lastHotUpdateRollback.reason === '用户手动回退到内置版本'
+                  ? '已手动回退到内置版本。'
+                  : `热更新 v${appInfo.lastHotUpdateRollback.fromVersion} 已自动回退到${appInfo.lastHotUpdateRollback.toVersion === 'builtin'
+                    ? '内置版本' : ` v${appInfo.lastHotUpdateRollback.toVersion}`}（${appInfo.lastHotUpdateRollback.reason}）。`}
+              </div>
+            )}
 
             <div className="info-box">
               <div>• 快捷键：`1`~`4` 切对应分屏独听 · `M` 静音当前屏 · `R` 刷新当前屏 · `Tab` 切焦点 · `Esc` 还原临时放大 · 滚轮调音量。</div>
