@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📖 贡献指南（CONTRIBUTING）
+    url: https://github.com/Gyf0402/yourown-live/blob/main/CONTRIBUTING.md
+    about: 提交 Issue 或 Pull Request 前的简要说明与本地开发命令
+  - name: 📦 下载最新版本（Releases）
+    url: https://github.com/Gyf0402/yourown-live/releases/latest
+    about: 反馈问题前可以先确认是否已在最新版本修复

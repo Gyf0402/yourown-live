@@ -1,0 +1,35 @@
+name: 功能建议（Feature Request）
+description: 提出新功能想法、交互优化或大改动前的方案讨论
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出想法！如果你准备提交较大新功能或 UI/协议改动，也很适合先在这里对齐方案。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么场景或痛点？
+      description: 描述你平时看直播时遇到的不便，或为什么需要这个功能。
+      placeholder: 例如：同时看多路比赛时，希望能快速记住每个房间的音量比例……
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为或实现方案
+      description: 你希望交互长什么样？如果有具体思路也可以写在这里。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: pr-intent
+    attributes:
+      label: 后续计划
+      options:
+        - 只是提个建议，暂无开发计划
+        - 方案确认后，我愿意尝试提交 PR
+      default: 0

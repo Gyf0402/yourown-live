@@ -224,7 +224,7 @@ pnpm install --frozen-lockfile
 
 <a href="https://github.com/Gyf0402/yourown-live/graphs/contributors"><img src="https://contrib.rocks/image?repo=Gyf0402/yourown-live" alt="查看所有贡献者" /></a>
 
-感谢每一位提交代码、测试新版本和反馈问题的朋友。
+感谢每一位提交代码、测试新版本和反馈问题的朋友。欢迎查阅 [贡献指南](./CONTRIBUTING.md) 了解如何提交 Issue 和 Pull Request。
 
 - **[@zhexin233-ui](https://github.com/zhexin233-ui)**（[@zhexin233](https://github.com/zhexin233)）贡献了 Apple Silicon 适配与 DMG 打包、直播间播放延迟和平板工作台（[#9](https://github.com/Gyf0402/yourown-live/pull/9)、[#15](https://github.com/Gyf0402/yourown-live/pull/15)、[#16](https://github.com/Gyf0402/yourown-live/pull/16)）。
 - **[@XZX317568](https://github.com/XZX317568)** 改进了虎牙 HEVC 画质、Annex-B FLV 重封装和播放器交互（[#4](https://github.com/Gyf0402/yourown-live/pull/4)、[#5](https://github.com/Gyf0402/yourown-live/pull/5)、[#7](https://github.com/Gyf0402/yourown-live/pull/7)）。
@@ -237,5 +237,5 @@ pnpm install --frozen-lockfile
 <p align="center">
   <a href="#top"><img src="./src/renderer/assets/app-icon.png" alt="YourOwn Live 原版猫咪图标，点击回到顶部" width="50" height="50" /></a><br />
   <b>祝你看得开心。</b><br />
-  <a href="https://github.com/Gyf0402/yourown-live/issues">反馈问题</a> · <a href="https://github.com/Gyf0402/yourown-live/releases">所有版本</a> · <a href="#top">回到顶部 ↑</a>
+  <a href="https://github.com/Gyf0402/yourown-live/issues">反馈问题</a> · <a href="./CONTRIBUTING.md">参与贡献</a> · <a href="https://github.com/Gyf0402/yourown-live/releases">所有版本</a> · <a href="#top">回到顶部 ↑</a>
 </p>

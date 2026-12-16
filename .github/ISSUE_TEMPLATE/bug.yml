@@ -1,0 +1,90 @@
+name: 问题反馈（Bug Report）
+description: 反馈播放异常、崩溃、界面错位、投屏或弹幕等问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索是否已有相同 Issue，一个 Issue 尽量只反馈一个问题。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明说明遇到了什么问题，以及预期应该怎样。
+      placeholder: 例如：四分屏切换到桌面小窗后，按下 Esc 还原窗口时某个分屏黑屏。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序写出能触发该问题的操作步骤。
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 出现 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 运行环境
+      options:
+        - Windows 10 / 11（x64 安装版）
+        - Windows 10 / 11（x64 绿色便携版）
+        - macOS（Apple Silicon DMG）
+        - 从源码运行（pnpm dev / pnpm start）
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 例如 v0.1.23，或源码 commit hash。
+      placeholder: v0.1.23
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: 涉及直播平台
+      options:
+        - label: 虎牙
+        - label: 斗鱼
+        - label: B 站
+        - label: 抖音
+        - label: 小红书
+        - label: 通用 / 与具体平台无关
+
+  - type: checkboxes
+    id: modes
+    attributes:
+      label: 涉及功能或模式
+      options:
+        - label: 直连模式（画面 / 清晰度 / 线路 / 延迟）
+        - label: 网页模式 / 边看边刷
+        - label: 弹幕 / 醒目留言（SC）
+        - label: 多分屏 / 导播台 / 桌面小窗
+        - label: 局域网投屏（TV / Pad 工作台 / 手机遥控）
+        - label: 主播收藏 / 分组 / 开播检测 / 代理网络
+        - label: 其他
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错信息或连接诊断日志（选填）
+      description: |
+        可在「设置中心 → 连接诊断」查看。⚠️ 粘贴前请务必隐去个人 Cookie、Token 及带凭据的链接。
+      render: text
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图或录屏（选填）
+      description: 直接拖入或粘贴图片/视频链接，能大幅加快定位。
