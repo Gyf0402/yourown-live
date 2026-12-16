@@ -284,9 +284,15 @@ html[data-theme='dark'] .platform-mode-pill.active {
 }
 
 .group-tab-wrap {
+  position: relative;
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+}
+
+.group-tab-wrap:hover,
+.group-tab-wrap:has(:focus-visible) {
+  z-index: 2;
 }
 
 .group-tab {
@@ -307,7 +313,8 @@ html[data-theme='dark'] .platform-mode-pill.active {
     color var(--dur) var(--ease);
 }
 
-.group-tab:hover {
+.group-tab:hover,
+.group-tab-wrap:hover .group-tab:not(.active) {
   color: var(--text-1);
   background: var(--bg-hover);
 }
@@ -323,46 +330,53 @@ html[data-theme='dark'] .group-tab.active {
   background: #e8e8ec;
 }
 
-.group-tab.has-close {
-  padding-right: 9px;
-}
-
-.group-tab.has-close:hover {
-  padding-right: 5px;
-}
-
 .group-tab-del {
+  position: absolute;
+  top: -4px;
+  right: -4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 0;
-  height: 14px;
-  margin-left: -3px;
-  border-radius: 50%;
-  overflow: hidden;
-  opacity: 0;
-  transition:
-    width var(--dur) var(--ease),
-    margin var(--dur) var(--ease),
-    opacity var(--dur-fast) var(--ease),
-    background var(--dur-fast) var(--ease);
-}
-
-.group-tab.has-close:hover .group-tab-del {
   width: 14px;
-  margin-left: 0;
-  opacity: 0.6;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  box-shadow: 0 1px 3px rgba(17, 17, 26, 0.14);
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.8);
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
 }
 
-.group-tab.has-close .group-tab-del:hover {
+:where(html[data-theme='dark']) .group-tab-del {
+  background: var(--bg-surface-2);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.group-tab-wrap:hover .group-tab-del,
+.group-tab-wrap:has(:focus-visible) .group-tab-del {
   opacity: 1;
-  color: var(--danger);
-  background: var(--danger-soft);
+  pointer-events: auto;
+  transform: scale(1);
 }
 
-.group-tab.has-close.active .group-tab-del:hover {
-  color: inherit;
-  background: rgba(255, 255, 255, 0.22);
+.group-tab-del:hover,
+.group-tab-del:focus-visible {
+  color: #fff;
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+html[data-theme='dark'] .group-tab-del:hover,
+html[data-theme='dark'] .group-tab-del:focus-visible {
+  color: #111114;
 }
 
 .group-add-btn {

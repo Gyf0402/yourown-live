@@ -639,9 +639,7 @@ export function Sidebar({
               >
                 <button
                   type="button"
-                  className={`group-tab ${activeGroupFilter === g ? 'active' : ''} ${
-                    canEditOrDelete ? 'has-close' : ''
-                  }`}
+                  className={`group-tab ${activeGroupFilter === g ? 'active' : ''}`}
                   onClick={() => setActiveGroupFilter(g)}
                   onDoubleClick={(e) => {
                     if (!canEditOrDelete) return;
@@ -656,20 +654,18 @@ export function Sidebar({
                   }
                 >
                   <span>{g}</span>
-                  {canEditOrDelete && (
-                    <span
-                      className="group-tab-del"
-                      role="button"
-                      title={`删除分组「${g}」（该分组下主播将归入其他分组）`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPendingDeleteGroup(g);
-                      }}
-                    >
-                      <X size={10} />
-                    </span>
-                  )}
                 </button>
+                {canEditOrDelete && (
+                  <button
+                    type="button"
+                    className="group-tab-del"
+                    aria-label={`删除分组「${g}」`}
+                    title={`删除分组「${g}」（该分组下主播将归入其他分组）`}
+                    onClick={() => setPendingDeleteGroup(g)}
+                  >
+                    <X size={9} strokeWidth={2.4} />
+                  </button>
+                )}
               </div>
             );
           })}
