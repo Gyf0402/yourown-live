@@ -50,6 +50,8 @@ export interface DecodedSuperChatUpsert {
   bgColor?: string;
   headerColor?: string;
   isJpn?: boolean;
+  douyuSource?: 'comm_chatmsg' | 'voice_trlt';
+  douyuCid?: string;
 }
 
 export interface DecodedFrameBatch {
@@ -64,9 +66,17 @@ function createEmptyBatch(): DecodedFrameBatch {
 }
 
 function parsePositiveInt(raw: unknown): number | undefined {
-  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return Math.floor(n);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 1) return undefined;
+    return Math.floor(raw);
+  }
+  return undefined;
 }
 
 function parseTimestampMs(raw: unknown): number | undefined {
@@ -76,10 +86,34 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return n < 10_000_000_000 ? n * 1000 : n;
 }
 
-function parseFenToYuan(raw: unknown): number | undefined {
-  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return normalizeSuperChatPrice(n / 100);
+function firstNonEmpty(...values: Array<string | undefined>): string {
+  for (const val of values) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+}
+
+function resolveDouyuFenPrice(
+  candidates: Array<string | undefined>
+): { price?: number; explicitZero: boolean } {
+  let sawZero = false;
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) continue;
+    if (n > 0) {
+      return { price: normalizeSuperChatPrice(n / 100), explicitZero: false };
+    }
+    if (n === 0) {
+      sawZero = true;
+    }
+  }
+  return { price: undefined, explicitZero: sawZero };
 }
 
 // ==================== 1. Douyu Recursive STT Decoder ====================
@@ -120,7 +154,7 @@ export function parseDouyuSttArray(raw: string): string[] {
   return out;
 }
 
-export function decodeDouyuFrameWithSc(buf: Buffer, nowMs = Date.now()): DecodedFrameBatch {
+export function decodeDouyuFrameWithSc(buf: Buffer, _nowMs = Date.now()): DecodedFrameBatch {
   const batch = createEmptyBatch();
   let off = 0;
 
@@ -155,25 +189,41 @@ export function decodeDouyuFrameWithSc(buf: Buffer, nowMs = Date.now()): Decoded
 
     if (msgType === 'comm_chatmsg') {
       if (batch.superChats.length >= MAX_SUPER_CHATS_PER_PACKET) continue;
+      if (firstNonEmpty(obj.btype) === 'pandora') continue;
       const nested = obj.chatmsg ? parseDouyuSttObject(obj.chatmsg) : {};
       const text = normalizeSuperChatText(
-        nested.txt || nested.content || obj.txt || obj.content || ''
+        firstNonEmpty(nested.txt, nested.content, obj.txt, obj.content)
       );
       if (!text) continue;
-      const user = (nested.nn || obj.nn || '').trim();
-      const price = parseFenToYuan(obj.cprice || obj.price || nested.cprice);
-      const startMs = parseTimestampMs(obj.now) ?? nowMs;
-      const durationSec = parsePositiveInt(obj.cet) ?? DEFAULT_SUPER_CHAT_DURATION_SEC;
-      const rawId = obj.cid || nested.cid || obj.id || '';
+      const user = firstNonEmpty(nested.nn, obj.nn);
+      const { price, explicitZero } = resolveDouyuFenPrice([
+        obj.crealPrice,
+        obj.cprice,
+        obj.price,
+        nested.cprice,
+      ]);
+      if (price === undefined && explicitZero) {
+        continue;
+      }
+      const explicitTs = parseTimestampMs(obj.now);
+      const explicitDuration = parsePositiveInt(obj.cet);
+      const vrId = firstNonEmpty(obj.vrid, obj.vrId, nested.vrid, nested.vrId);
+      const rawId = firstNonEmpty(obj.cid, nested.cid, obj.id);
+      const scId = vrId ? `douyu:vr:${vrId}` : rawId ? `douyu:${rawId}` : undefined;
+      const uid = firstNonEmpty(nested.uid, obj.uid) || undefined;
       batch.superChats.push({
-        ...(rawId ? { id: `douyu:${rawId}` } : {}),
+        ...(scId ? { id: scId } : {}),
         user,
         text,
-        uid: nested.uid || obj.uid,
+        uid,
         price,
-        durationSec,
-        ts: startMs,
-        expiresAt: startMs + durationSec * 1000,
+        ...(explicitDuration !== undefined ? { durationSec: explicitDuration } : {}),
+        ...(explicitTs !== undefined ? { ts: explicitTs } : {}),
+        ...(explicitTs !== undefined && explicitDuration !== undefined
+          ? { expiresAt: explicitTs + explicitDuration * 1000 }
+          : {}),
+        douyuSource: 'comm_chatmsg',
+        ...(rawId ? { douyuCid: rawId } : {}),
       });
       continue;
     }
@@ -191,26 +241,38 @@ export function decodeDouyuFrameWithSc(buf: Buffer, nowMs = Date.now()): Decoded
             : [];
       for (const item of candidateObjects) {
         if (batch.superChats.length >= MAX_SUPER_CHATS_PER_PACKET) break;
-        const text = normalizeSuperChatText(item.content || item.txt || '');
+        const text = normalizeSuperChatText(firstNonEmpty(item.content, item.txt));
         if (!text) continue;
-        const user = (item.un || item.nn || '').trim();
-        const price = parseFenToYuan(item.realPrice || item.price);
-        const startMs = parseTimestampMs(item.acptime) ?? nowMs;
+        const user = firstNonEmpty(item.un, item.nn);
+        const { price } = resolveDouyuFenPrice([item.realPrice, item.price]);
+        const explicitTs = parseTimestampMs(item.acptime);
         const endMs = parseTimestampMs(item.etime);
+        const stimeSec = parsePositiveInt(item.stime);
         const durationSec =
-          endMs && endMs > startMs
-            ? Math.max(1, Math.round((endMs - startMs) / 1000))
-            : DEFAULT_SUPER_CHAT_DURATION_SEC;
-        const rawId = item.id || item.chatId || item.cid || '';
+          explicitTs !== undefined && endMs !== undefined && endMs > explicitTs
+            ? Math.max(1, Math.round((endMs - explicitTs) / 1000))
+            : stimeSec;
+        const expiresAt =
+          endMs !== undefined
+            ? endMs
+            : explicitTs !== undefined && durationSec !== undefined
+              ? explicitTs + durationSec * 1000
+              : undefined;
+        const ts = explicitTs;
+        const vrId = firstNonEmpty(item.vrId, item.vrid);
+        const rawId = firstNonEmpty(item.id, item.chatId, item.cid);
+        const scId = vrId ? `douyu:vr:${vrId}` : rawId ? `douyu:vt:${rawId}` : undefined;
+        const uid = firstNonEmpty(item.uid) || undefined;
         batch.superChats.push({
-          ...(rawId ? { id: `douyu:vt:${rawId}` } : {}),
+          ...(scId ? { id: scId } : {}),
           user,
           text,
-          uid: item.uid,
+          uid,
           price,
-          durationSec,
-          ts: startMs,
-          expiresAt: endMs && endMs > startMs ? endMs : startMs + durationSec * 1000,
+          ...(durationSec !== undefined ? { durationSec } : {}),
+          ...(ts !== undefined ? { ts } : {}),
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
+          douyuSource: 'voice_trlt',
         });
       }
     }

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import Hls, { type LevelDetails } from 'hls.js';
 import mpegts from 'mpegts.js';
+import { DOUYU_LIVE_RANGE_UNSUPPORTED, DouyuFlvLoader } from '../player/douyu-flv-loader';
 import { HuyaHevcLoader } from '../player/huya-hevc-loader';
 import {
   estimateFlvDefaultBufferSeconds,
@@ -370,6 +371,7 @@ export function DirectPlayer({
   const idleTimerRef = useRef<number | null>(null);
   const controlsHoveredRef = useRef(false);
   const controlsFocusedRef = useRef(false);
+  const controlsBarRef = useRef<HTMLDivElement | null>(null);
   const [useHlsFallback, setUseHlsFallback] = useState(false);
   const [useFlvFallback, setUseFlvFallback] = useState(false);
   const [disableFlvWorker, setDisableFlvWorker] = useState(false);
@@ -589,6 +591,35 @@ export function DirectPlayer({
     }, 1500);
   }, []);
 
+  const hasOpenSelectInControls = useCallback(() => {
+    const bar = controlsBarRef.current;
+    if (!bar) return false;
+    try {
+      return Boolean(bar.querySelector('select:open'));
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const hasVisibleControlFocus = useCallback(() => {
+    const bar = controlsBarRef.current;
+    if (bar && typeof document !== 'undefined') {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && bar.contains(active)) {
+        if (typeof active.matches === 'function') {
+          try {
+            return active.matches(':focus-visible, input, textarea');
+          } catch {
+            return true;
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+    return controlsFocusedRef.current;
+  }, []);
+
   const scheduleIdleHide = useCallback(() => {
     if (idleTimerRef.current !== null) {
       window.clearTimeout(idleTimerRef.current);
@@ -600,11 +631,15 @@ export function DirectPlayer({
     }
     idleTimerRef.current = window.setTimeout(() => {
       idleTimerRef.current = null;
-      if (!controlsHoveredRef.current && !controlsFocusedRef.current) {
+      if (hasOpenSelectInControls()) {
+        scheduleIdleHide();
+        return;
+      }
+      if (!controlsHoveredRef.current && !hasVisibleControlFocus()) {
         setControlsIdle(true);
       }
     }, miniMode ? 1800 : 2200);
-  }, [isFullscreen, miniMode, padMode, chatAdjusting]);
+  }, [isFullscreen, miniMode, padMode, chatAdjusting, hasOpenSelectInControls, hasVisibleControlFocus]);
 
   const wakeControls = useCallback(() => {
     setControlsIdle(false);
@@ -1652,9 +1687,19 @@ export function DirectPlayer({
           : loaderType === 'standard'
             ? false
             : Boolean(platform === 'huya' && flvUrl && flvFallbackUrl && !useFlvFallback);
+      const useDouyuFlvLoader =
+        platform === 'douyu' &&
+        !useHuyaHevcLoader &&
+        typeof DouyuFlvLoader?.isSupported === 'function' &&
+        DouyuFlvLoader.isSupported();
+      const customLoader = useHuyaHevcLoader
+        ? HuyaHevcLoader
+        : useDouyuFlvLoader
+          ? DouyuFlvLoader
+          : undefined;
       // mpegts.js Worker clones config over postMessage; keep customLoader inline on main thread
       const wantWorker =
-        typeof Worker !== 'undefined' && !disableFlvWorker && !useHuyaHevcLoader;
+        typeof Worker !== 'undefined' && !disableFlvWorker && !customLoader;
       try {
         flvPlayer = mpegts.createPlayer(
           {
@@ -1665,7 +1710,7 @@ export function DirectPlayer({
           },
           {
             enableWorker: wantWorker,
-            ...(useHuyaHevcLoader ? { customLoader: HuyaHevcLoader } : {}),
+            ...(customLoader ? { customLoader } : {}),
             enableStashBuffer: true,
             stashInitialSize: 128 * 1024,
             // Critical for continuous live FLV: prevent mpegts.js LoadingController from pausing/aborting HTTP stream
@@ -1699,24 +1744,35 @@ export function DirectPlayer({
           }
         });
 
-        flvPlayer.on(mpegts.Events.ERROR, (errType: string, errDetail: string) => {
-          if (!isCurrent() || reconnectTriggered) return;
-          if (healthyTicks < 4) {
-            const isCodecOrVariantFailure =
-              errType !== mpegts.ErrorTypes.NETWORK_ERROR ||
-              errDetail === mpegts.ErrorDetails.NETWORK_STATUS_CODE_INVALID ||
-              (useHuyaHevcLoader && errDetail === mpegts.ErrorDetails.NETWORK_EXCEPTION);
-            if (isCodecOrVariantFailure && (preferPadFallback(true) || tryFlvFallback())) return;
-            if (
-              !isCodecOrVariantFailure &&
-              !userPausedRef.current &&
-              (errDetail === mpegts.ErrorDetails.NETWORK_UNRECOVERABLE_EARLY_EOF ||
-                errDetail === mpegts.ErrorDetails.NETWORK_TIMEOUT)
-            ) {
-              triggerSeamlessReconnect('early-eof');
+        flvPlayer.on(
+          mpegts.Events.ERROR,
+          (errType: string, errDetail: string, errInfo?: { code?: number; msg?: string }) => {
+            if (!isCurrent() || reconnectTriggered) return;
+            const isDouyuRangeReset =
+              useDouyuFlvLoader &&
+              errDetail === mpegts.ErrorDetails.NETWORK_EXCEPTION &&
+              typeof errInfo?.msg === 'string' &&
+              errInfo.msg.includes(DOUYU_LIVE_RANGE_UNSUPPORTED);
+            if (isDouyuRangeReset && !userPausedRef.current) {
+              triggerSeamlessReconnect('flv-error');
               return;
             }
-          }
+            if (healthyTicks < 4) {
+              const isCodecOrVariantFailure =
+                errType !== mpegts.ErrorTypes.NETWORK_ERROR ||
+                errDetail === mpegts.ErrorDetails.NETWORK_STATUS_CODE_INVALID ||
+                (useHuyaHevcLoader && errDetail === mpegts.ErrorDetails.NETWORK_EXCEPTION);
+              if (isCodecOrVariantFailure && (preferPadFallback(true) || tryFlvFallback())) return;
+              if (
+                !isCodecOrVariantFailure &&
+                !userPausedRef.current &&
+                (errDetail === mpegts.ErrorDetails.NETWORK_UNRECOVERABLE_EARLY_EOF ||
+                  errDetail === mpegts.ErrorDetails.NETWORK_TIMEOUT)
+              ) {
+                triggerSeamlessReconnect('early-eof');
+                return;
+              }
+            }
           // After healthy long playback, an FLV error is usually a CDN edge reset or expired signed URL.
           // NEVER fall back to the stale hlsUrl captured 30-60 minutes ago (which is also expired -> 403 loop)!
           // Instead fetch a fresh signed FLV URL immediately for zero-black-screen seamless resume.
@@ -2639,6 +2695,7 @@ export function DirectPlayer({
         <button type="button" className="pad-unlock" onClick={onToggleTouchLock}>解除触控锁</button>
       )}
       {!touchLocked && <div
+        ref={controlsBarRef}
         className="direct-controls-bar"
         inert={padMode && !padControlsVisible}
         onMouseEnter={() => {
@@ -2653,13 +2710,24 @@ export function DirectPlayer({
           controlsHoveredRef.current = false;
           if (isFullscreen || miniMode) scheduleIdleHide();
         }}
-        onFocus={() => {
-          controlsFocusedRef.current = true;
-          if (idleTimerRef.current !== null) {
-            window.clearTimeout(idleTimerRef.current);
-            idleTimerRef.current = null;
+        onFocus={(e) => {
+          const target = e.target as HTMLElement | null;
+          let isKeyboardOrTextFocus = true;
+          if (target && typeof target.matches === 'function') {
+            try {
+              isKeyboardOrTextFocus = target.matches(':focus-visible, input, textarea');
+            } catch {
+              isKeyboardOrTextFocus = true;
+            }
           }
-          setControlsIdle(false);
+          controlsFocusedRef.current = isKeyboardOrTextFocus;
+          if (isKeyboardOrTextFocus) {
+            if (idleTimerRef.current !== null) {
+              window.clearTimeout(idleTimerRef.current);
+              idleTimerRef.current = null;
+            }
+            setControlsIdle(false);
+          }
         }}
         onBlur={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -2764,7 +2832,27 @@ export function DirectPlayer({
                   <select
                     className="mini-quality-select"
                     value={miniActiveQualityId ?? ''}
-                    onChange={(e) => onSelectMiniQuality(e.target.value)}
+                    onPointerDown={(e) => {
+                      e.currentTarget.dataset.blurOnChange = '1';
+                    }}
+                    onChange={(e) => {
+                      onSelectMiniQuality(e.target.value);
+                      if (e.currentTarget.dataset.blurOnChange === '1') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                        e.currentTarget.blur();
+                      } else if (e.key !== 'Enter') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                      }
+                    }}
+                    onBlur={(e) => {
+                      delete e.currentTarget.dataset.blurOnChange;
+                    }}
                     title="切换直播画质"
                   >
                     {miniQualities.map((q) => (

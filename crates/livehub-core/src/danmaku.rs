@@ -42,6 +42,8 @@ pub struct NativeSuperChatItem {
     pub expires_at: Option<f64>,
     pub header_color: Option<String>,
     pub is_jpn: Option<bool>,
+    pub douyu_source: Option<String>,
+    pub douyu_cid: Option<String>,
 }
 
 #[napi(object)]
@@ -190,12 +192,34 @@ fn parse_douyu_stt_map(raw: &str) -> HashMap<String, String> {
     map
 }
 
-fn parse_positive_f64_fen(raw: Option<&String>) -> Option<f64> {
-    let n = raw?.trim().parse::<f64>().ok()?;
-    if !n.is_finite() || n <= 0.0 {
-        return None;
+fn non_empty_field<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+    map.get(key).filter(|s| !s.trim().is_empty())
+}
+
+fn resolve_douyu_fen_price(candidates: &[Option<&String>]) -> (Option<f64>, bool) {
+    let mut saw_zero = false;
+    for raw in candidates {
+        let Some(s) = raw else {
+            continue;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(n) = trimmed.parse::<f64>() else {
+            continue;
+        };
+        if !n.is_finite() {
+            continue;
+        }
+        if n > 0.0 {
+            return (Some(n.round() / 100.0), false);
+        }
+        if n == 0.0 {
+            saw_zero = true;
+        }
     }
-    Some(n.round() / 100.0)
+    (None, saw_zero)
 }
 
 fn parse_ts_ms_str(raw: Option<&String>) -> Option<f64> {
@@ -386,45 +410,56 @@ pub fn decode_douyu_slice_v2(buf: &[u8]) -> NativeFrameDecodeResult {
                 if res.super_chats.len() >= MAX_SUPER_CHATS_PER_PACKET {
                     continue;
                 }
+                if non_empty_field(&obj, "btype").map(|s| s.trim()) == Some("pandora") {
+                    continue;
+                }
                 let nested = obj
                     .get("chatmsg")
                     .map(|s| parse_douyu_stt_map(s))
                     .unwrap_or_default();
-                let raw_text = nested
-                    .get("txt")
-                    .or_else(|| nested.get("content"))
-                    .or_else(|| obj.get("txt"))
-                    .or_else(|| obj.get("content"))
+                let raw_text = non_empty_field(&nested, "txt")
+                    .or_else(|| non_empty_field(&nested, "content"))
+                    .or_else(|| non_empty_field(&obj, "txt"))
+                    .or_else(|| non_empty_field(&obj, "content"))
                     .map(String::as_str)
                     .unwrap_or("");
                 let clean = normalize_sc_text(raw_text);
                 if clean.is_empty() {
                     continue;
                 }
-                let user = nested
-                    .get("nn")
-                    .or_else(|| obj.get("nn"))
+                let (price, explicit_zero) = resolve_douyu_fen_price(&[
+                    non_empty_field(&obj, "crealPrice"),
+                    non_empty_field(&obj, "cprice"),
+                    non_empty_field(&obj, "price"),
+                    non_empty_field(&nested, "cprice"),
+                ]);
+                if price.is_none() && explicit_zero {
+                    continue;
+                }
+                let user = non_empty_field(&nested, "nn")
+                    .or_else(|| non_empty_field(&obj, "nn"))
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
-                let price = parse_positive_f64_fen(
-                    obj.get("cprice")
-                        .or_else(|| obj.get("price"))
-                        .or_else(|| nested.get("cprice")),
-                );
                 let ts = parse_ts_ms_str(obj.get("now"));
-                let duration_sec = parse_positive_u32_str(obj.get("cet")).or(Some(60));
+                let duration_sec = parse_positive_u32_str(obj.get("cet"));
                 let expires_at = ts.and_then(|t| duration_sec.map(|d| t + (d as f64) * 1000.0));
-                let id = obj
-                    .get("cid")
-                    .or_else(|| nested.get("cid"))
-                    .or_else(|| obj.get("id"))
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| format!("douyu:{}", s.trim()));
+                let raw_cid = non_empty_field(&obj, "cid")
+                    .or_else(|| non_empty_field(&nested, "cid"))
+                    .or_else(|| non_empty_field(&obj, "id"))
+                    .map(|s| s.trim().to_string());
+                let id = non_empty_field(&obj, "vrid")
+                    .or_else(|| non_empty_field(&obj, "vrId"))
+                    .or_else(|| non_empty_field(&nested, "vrid"))
+                    .or_else(|| non_empty_field(&nested, "vrId"))
+                    .map(|s| format!("douyu:vr:{}", s.trim()))
+                    .or_else(|| raw_cid.as_ref().map(|s| format!("douyu:{}", s)));
                 res.super_chats.push(NativeSuperChatItem {
                     id,
                     user,
                     text: clean,
-                    uid: nested.get("uid").or_else(|| obj.get("uid")).cloned(),
+                    uid: non_empty_field(&nested, "uid")
+                        .or_else(|| non_empty_field(&obj, "uid"))
+                        .map(|s| s.trim().to_string()),
                     price,
                     duration_sec,
                     remain_sec: None,
@@ -432,6 +467,8 @@ pub fn decode_douyu_slice_v2(buf: &[u8]) -> NativeFrameDecodeResult {
                     expires_at,
                     header_color: None,
                     is_jpn: None,
+                    douyu_source: Some("comm_chatmsg".to_string()),
+                    douyu_cid: raw_cid,
                 });
             }
             Some("voice_trlt") => {
@@ -453,40 +490,49 @@ pub fn decode_douyu_slice_v2(buf: &[u8]) -> NativeFrameDecodeResult {
                         if res.super_chats.len() >= MAX_SUPER_CHATS_PER_PACKET {
                             break;
                         }
-                        let raw_text = item
-                            .get("content")
-                            .or_else(|| item.get("txt"))
+                        let raw_text = non_empty_field(&item, "content")
+                            .or_else(|| non_empty_field(&item, "txt"))
                             .map(String::as_str)
                             .unwrap_or("");
                         let clean = normalize_sc_text(raw_text);
                         if clean.is_empty() {
                             continue;
                         }
-                        let user = item
-                            .get("un")
-                            .or_else(|| item.get("nn"))
+                        let user = non_empty_field(&item, "un")
+                            .or_else(|| non_empty_field(&item, "nn"))
                             .map(|s| s.trim().to_string())
                             .unwrap_or_default();
-                        let price = parse_positive_f64_fen(
-                            item.get("realPrice").or_else(|| item.get("price")),
-                        );
+                        let (price, _) = resolve_douyu_fen_price(&[
+                            non_empty_field(&item, "realPrice"),
+                            non_empty_field(&item, "price"),
+                        ]);
                         let ts = parse_ts_ms_str(item.get("acptime"));
-                        let expires_at = parse_ts_ms_str(item.get("etime"));
-                        let duration_sec = match (ts, expires_at) {
-                            (Some(s), Some(e)) if e > s => Some(((e - s) / 1000.0).round().max(1.0) as u32),
-                            _ => Some(60),
+                        let raw_end = parse_ts_ms_str(item.get("etime"));
+                        let duration_sec = match (ts, raw_end) {
+                            (Some(s), Some(e)) if e > s => {
+                                Some(((e - s) / 1000.0).round().max(1.0) as u32)
+                            }
+                            _ => parse_positive_u32_str(item.get("stime")),
                         };
-                        let id = item
-                            .get("id")
-                            .or_else(|| item.get("chatId"))
-                            .or_else(|| item.get("cid"))
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| format!("douyu:vt:{}", s.trim()));
+                        let expires_at = match (ts, raw_end, duration_sec) {
+                            (_, Some(e), _) => Some(e),
+                            (Some(s), None, Some(d)) => Some(s + (d as f64) * 1000.0),
+                            _ => None,
+                        };
+                        let id = non_empty_field(&item, "vrId")
+                            .or_else(|| non_empty_field(&item, "vrid"))
+                            .map(|s| format!("douyu:vr:{}", s.trim()))
+                            .or_else(|| {
+                                non_empty_field(&item, "id")
+                                    .or_else(|| non_empty_field(&item, "chatId"))
+                                    .or_else(|| non_empty_field(&item, "cid"))
+                                    .map(|s| format!("douyu:vt:{}", s.trim()))
+                            });
                         res.super_chats.push(NativeSuperChatItem {
                             id,
                             user,
                             text: clean,
-                            uid: item.get("uid").cloned(),
+                            uid: non_empty_field(&item, "uid").map(|s| s.trim().to_string()),
                             price,
                             duration_sec,
                             remain_sec: None,
@@ -494,6 +540,8 @@ pub fn decode_douyu_slice_v2(buf: &[u8]) -> NativeFrameDecodeResult {
                             expires_at,
                             header_color: None,
                             is_jpn: None,
+                            douyu_source: Some("voice_trlt".to_string()),
+                            douyu_cid: None,
                         });
                     }
                 }
@@ -834,6 +882,8 @@ fn decode_bilibili_slice_v2_bounded(
                         expires_at: end_ms,
                         header_color,
                         is_jpn: Some(cmd == "SUPER_CHAT_MESSAGE_JPN"),
+                        douyu_source: None,
+                        douyu_cid: None,
                     });
                 }
             } else if cmd == "SUPER_CHAT_MESSAGE_DELETE" {
@@ -1573,6 +1623,8 @@ fn decode_huya_uri_v2(
                 expires_at: None,
                 header_color: None,
                 is_jpn: None,
+                douyu_source: None,
+                douyu_cid: None,
             });
         }
     }
@@ -2062,6 +2114,72 @@ mod tests {
         assert_eq!(res_dy.super_chats[0].uid.as_deref(), Some("456"));
         let chat_pkt = encode_douyu_stt_bytes("type@=chatmsg/nn@=路人/txt@=弹幕/uid@=123/");
         assert_eq!(decode_douyu_slice_v2(&chat_pkt).messages[0].uid.as_deref(), Some("123"));
+
+        // 1b. Douyu voice_trlt + comm_chatmsg sharing vrId/vrid unify to douyu:vr:<id>, and pandora is filtered
+        let vt_inner = "vrId@=2133241813819998208/un@=水友A/content@=一条SC/realPrice@=10000/acptime@=1700000010/stime@=300/";
+        let vt_esc = vt_inner.replace('@', "@A").replace('/', "@S");
+        let vt_list = format!("{}@S", vt_esc).replace('@', "@A").replace('/', "@S");
+        let vt_pkt = encode_douyu_stt_bytes(&format!("type@=voice_trlt/list@={}/", vt_list));
+        let res_vt = decode_douyu_slice_v2(&vt_pkt);
+        assert_eq!(res_vt.super_chats.len(), 1);
+        assert_eq!(
+            res_vt.super_chats[0].id.as_deref(),
+            Some("douyu:vr:2133241813819998208")
+        );
+        assert_eq!(res_vt.super_chats[0].duration_sec, Some(300));
+        assert_eq!(res_vt.super_chats[0].price, Some(100.0));
+
+        let nested_vr = "nn@A=水友A@Stxt@A=一条SC@Scid@A=8BEF2DA9@S";
+        let comm_vr_pkt = encode_douyu_stt_bytes(&format!(
+            "type@=comm_chatmsg/btype@=voiceDanmu/vrid@=2133241813819998208/now@=1700000010126/cet@=300/cprice@=10000/crealPrice@=10000/chatmsg@={}/",
+            nested_vr
+        ));
+        let res_comm_vr = decode_douyu_slice_v2(&comm_vr_pkt);
+        assert_eq!(res_comm_vr.super_chats.len(), 1);
+        assert_eq!(
+            res_comm_vr.super_chats[0].id.as_deref(),
+            Some("douyu:vr:2133241813819998208")
+        );
+
+        let pandora_pkt = encode_douyu_stt_bytes(
+            "type@=comm_chatmsg/btype@=pandora/cprice@=0/crealPrice@=0/cet@=0/chatmsg@=nn@A=宝箱@Stxt@A=-@S/",
+        );
+        assert!(decode_douyu_slice_v2(&pandora_pkt).super_chats.is_empty());
+
+        let zero_price_pkt = encode_douyu_stt_bytes(
+            "type@=comm_chatmsg/cprice@=0/crealPrice@=0/chatmsg@=nn@A=系统@Stxt@A=-@S/",
+        );
+        assert!(decode_douyu_slice_v2(&zero_price_pkt).super_chats.is_empty());
+
+        // 1c. Float zero, nested zero, invalid crealPrice fallback, and expired etime without acptime
+        let float_zero_pkt = encode_douyu_stt_bytes(
+            "type@=comm_chatmsg/cprice@=0.0/chatmsg@=nn@A=系统@Stxt@A=系统播报@S/",
+        );
+        assert!(decode_douyu_slice_v2(&float_zero_pkt).super_chats.is_empty());
+
+        let nested_zero_pkt = encode_douyu_stt_bytes(
+            "type@=comm_chatmsg/chatmsg@=nn@A=系统@Stxt@A=系统播报@Scprice@A=0@S/",
+        );
+        assert!(decode_douyu_slice_v2(&nested_zero_pkt).super_chats.is_empty());
+
+        let fallback_price_pkt = encode_douyu_stt_bytes(
+            "type@=comm_chatmsg/vrid@= /vrId@=5566/crealPrice@=abc/cprice@=10000/chatmsg@=nn@A=水友B@Stxt@A=价格回退@S/",
+        );
+        let res_fb = decode_douyu_slice_v2(&fallback_price_pkt);
+        assert_eq!(res_fb.super_chats.len(), 1);
+        assert_eq!(res_fb.super_chats[0].id.as_deref(), Some("douyu:vr:5566"));
+        assert_eq!(res_fb.super_chats[0].price, Some(100.0));
+        assert_eq!(res_fb.super_chats[0].duration_sec, None);
+
+        let expired_vt_inner = "vrId@=7788/un@=老粉/content@=历史回放/realPrice@=3000/etime@=1700000000/stime@=60/";
+        let expired_vt_esc = expired_vt_inner.replace('@', "@A").replace('/', "@S");
+        let expired_vt_list = format!("{}@S", expired_vt_esc).replace('@', "@A").replace('/', "@S");
+        let expired_vt_pkt = encode_douyu_stt_bytes(&format!("type@=voice_trlt/list@={}/", expired_vt_list));
+        let res_exp = decode_douyu_slice_v2(&expired_vt_pkt);
+        assert_eq!(res_exp.super_chats.len(), 1);
+        assert_eq!(res_exp.super_chats[0].ts, None);
+        assert_eq!(res_exp.super_chats[0].expires_at, Some(1_700_000_000_000.0));
+        assert_eq!(res_exp.super_chats[0].duration_sec, Some(60));
 
         // 2. Bilibili SUPER_CHAT_MESSAGE + DELETE
         let sc_json = r##"{"cmd":"SUPER_CHAT_MESSAGE","data":{"id":778899,"uid":789,"message":"加油","price":50,"time":120,"start_time":1700000000,"end_time":1700000120,"background_bottom_color":"#2A60B2","user_info":{"uname":"阿B"}}}"##.as_bytes();

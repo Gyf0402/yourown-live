@@ -252,6 +252,7 @@ test('触控锁让播放器只保留解锁入口，双击与空格均失效', ()
   const { DirectPlayer } = loadSource('renderer/components/DirectPlayer.tsx', {
     react: stubHooks,
     'mpegts.js': {},
+    '../player/douyu-flv-loader': {},
     '../player/huya-hevc-loader': {},
     './DanmakuOverlay': { DanmakuOverlay: Overlay },
     './DanmakuSettingsPopover': {},
@@ -299,6 +300,7 @@ test('桌面和 Pad 的弹幕设置可关闭弹窗并请求调整迷你聊天流
     } },
     'react-dom': { createPortal: node => node },
     'mpegts.js': {},
+    '../player/douyu-flv-loader': {},
     '../player/huya-hevc-loader': {},
     './DanmakuOverlay': { DanmakuOverlay: Overlay },
     './DanmakuSettingsPopover': settings,

@@ -761,6 +761,7 @@ test('P1-2 回归：小窗调音与普通模式 240ms 防抖严格隔离，退�
       'react-dom': { createPortal: (x) => x },
       'mpegts.js': {},
       'hls.js': {},
+      '../player/douyu-flv-loader': {},
       '../player/huya-hevc-loader': {},
       './DanmakuOverlay': { DanmakuOverlay: () => null },
       './DanmakuSettingsPopover': { DanmakuSettingsPopover: () => null },
