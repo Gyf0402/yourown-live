@@ -2714,10 +2714,28 @@ export const LivePane = memo(function LivePane({
               <select
                 className="pane-btn pane-channel-select"
                 value={pane.channelId ?? ''}
+                onPointerDown={(e) => {
+                  e.currentTarget.dataset.blurOnChange = '1';
+                }}
                 onChange={(e) => {
                   if (e.target.value) {
                     onSelectChannelId(pane.slotIndex, e.target.value);
                   }
+                  if (e.currentTarget.dataset.blurOnChange === '1') {
+                    delete e.currentTarget.dataset.blurOnChange;
+                    e.currentTarget.blur();
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    delete e.currentTarget.dataset.blurOnChange;
+                    e.currentTarget.blur();
+                  } else if (e.key !== 'Enter') {
+                    delete e.currentTarget.dataset.blurOnChange;
+                  }
+                }}
+                onBlur={(e) => {
+                  delete e.currentTarget.dataset.blurOnChange;
                 }}
                 title="快速切换收藏主播或网页"
               >
@@ -2821,7 +2839,27 @@ export const LivePane = memo(function LivePane({
                   <select
                     className="pane-btn pane-select"
                     value={useDirectStream && !directQualityId ? '' : activeQualityValue}
-                    onChange={(e) => handleSelectQuality(e.target.value)}
+                    onPointerDown={(e) => {
+                      e.currentTarget.dataset.blurOnChange = '1';
+                    }}
+                    onChange={(e) => {
+                      handleSelectQuality(e.target.value);
+                      if (e.currentTarget.dataset.blurOnChange === '1') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                        e.currentTarget.blur();
+                      } else if (e.key !== 'Enter') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                      }
+                    }}
+                    onBlur={(e) => {
+                      delete e.currentTarget.dataset.blurOnChange;
+                    }}
                     title="切换直播画质（原画 / 蓝光 / 超清 / 高清）"
                   >
                     {useDirectStream && (
@@ -2849,7 +2887,27 @@ export const LivePane = memo(function LivePane({
                   <select
                     className="pane-btn pane-select"
                     value={activeLineValue}
-                    onChange={(e) => handleSelectLine(e.target.value)}
+                    onPointerDown={(e) => {
+                      e.currentTarget.dataset.blurOnChange = '1';
+                    }}
+                    onChange={(e) => {
+                      handleSelectLine(e.target.value);
+                      if (e.currentTarget.dataset.blurOnChange === '1') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                        e.currentTarget.blur();
+                      } else if (e.key !== 'Enter') {
+                        delete e.currentTarget.dataset.blurOnChange;
+                      }
+                    }}
+                    onBlur={(e) => {
+                      delete e.currentTarget.dataset.blurOnChange;
+                    }}
                     title="切换 CDN 播放线路"
                   >
                     {streamOptions.lines.map((l) => (

@@ -454,6 +454,46 @@ interface ActiveRoomDanmaku {
 interface StoredSuperChatRecord {
   item: SuperChatItem;
   isJpn: boolean;
+  uid?: string;
+  douyuVrId?: string;
+  douyuCid?: string;
+  douyuSources?: Set<'comm_chatmsg' | 'voice_trlt'>;
+  hasExplicitExpiresAt?: boolean;
+}
+
+function extractDouyuVrId(id: string): string | undefined {
+  return id.startsWith('douyu:vr:') ? id.slice('douyu:vr:'.length) : undefined;
+}
+
+function getDouyuIdKind(id: string): 'vr' | 'vt' | 'syn' | 'cid' {
+  if (id.startsWith('douyu:vr:')) return 'vr';
+  if (id.startsWith('douyu:vt:')) return 'vt';
+  if (id.startsWith('douyu:syn:')) return 'syn';
+  return 'cid';
+}
+
+function inferDouyuSource(
+  id: string,
+  explicit?: 'comm_chatmsg' | 'voice_trlt'
+): 'comm_chatmsg' | 'voice_trlt' | undefined {
+  if (explicit) return explicit;
+  const kind = getDouyuIdKind(id);
+  if (kind === 'vt' || kind === 'syn') return 'voice_trlt';
+  if (kind === 'cid' && id.startsWith('douyu:')) return 'comm_chatmsg';
+  return undefined;
+}
+
+function inferDouyuCid(id: string, explicit?: string): string | undefined {
+  const trimmed = (explicit || '').trim();
+  if (trimmed) return trimmed;
+  if (getDouyuIdKind(id) === 'cid' && id.startsWith('douyu:')) {
+    return id.slice('douyu:'.length).trim() || undefined;
+  }
+  return undefined;
+}
+
+function areDouyuIdsComplementary(a: string, b: string): boolean {
+  return getDouyuIdKind(a) !== getDouyuIdKind(b);
 }
 
 interface RoomSuperChatStore {
@@ -506,6 +546,10 @@ function convertNativeSuperChats(
       expiresAt,
       headerColor: item.headerColor,
       isJpn: item.isJpn,
+      ...(item.douyuSource === 'comm_chatmsg' || item.douyuSource === 'voice_trlt'
+        ? { douyuSource: item.douyuSource }
+        : {}),
+      ...(item.douyuCid ? { douyuCid: item.douyuCid } : {}),
     };
   });
 }
@@ -1052,17 +1096,25 @@ export class DanmakuManager {
       const cleanText = normalizeSuperChatText(raw.text);
       if (!cleanText) continue;
       const cleanUser = raw.user.trim();
+      const cleanUid =
+        raw.uid !== undefined && raw.uid !== null ? String(raw.uid).trim() || undefined : undefined;
       const price = normalizeSuperChatPrice(raw.price);
-      const ts = typeof raw.ts === 'number' && Number.isFinite(raw.ts) && raw.ts > 0 ? raw.ts : nowMs;
-      const durationSec =
-        typeof raw.durationSec === 'number' && raw.durationSec > 0
-          ? Math.round(raw.durationSec)
-          : DEFAULT_SUPER_CHAT_DURATION_SEC;
-      const expiresAt =
-        typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) && raw.expiresAt > 0
-          ? raw.expiresAt
-          : ts + durationSec * 1000;
-      const id =
+      if (entry.platform === 'douyu' && cleanText === '-' && price === undefined) {
+        continue;
+      }
+      const hasExplicitTs = typeof raw.ts === 'number' && Number.isFinite(raw.ts) && raw.ts > 0;
+      const hasExplicitDuration =
+        typeof raw.durationSec === 'number' &&
+        Number.isFinite(raw.durationSec) &&
+        raw.durationSec > 0;
+      const hasExplicitExpiresAt =
+        typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) && raw.expiresAt > 0;
+      const ts = hasExplicitTs ? raw.ts! : nowMs;
+      const durationSec = hasExplicitDuration
+        ? Math.round(raw.durationSec!)
+        : DEFAULT_SUPER_CHAT_DURATION_SEC;
+      const expiresAt = hasExplicitExpiresAt ? raw.expiresAt! : ts + durationSec * 1000;
+      let id =
         raw.id && raw.id.trim()
           ? raw.id.trim()
           : buildSyntheticSuperChatId(entry.platform, cleanUser, cleanText, ts, price);
@@ -1070,22 +1122,165 @@ export class DanmakuManager {
       if (store.deletedIds.has(id)) continue;
 
       const isJpn = Boolean(raw.isJpn);
-      const existing = store.items.get(id);
+      const incomingVrId = entry.platform === 'douyu' ? extractDouyuVrId(id) : undefined;
+      const incomingSource =
+        entry.platform === 'douyu' ? inferDouyuSource(id, raw.douyuSource) : undefined;
+      const incomingCid =
+        entry.platform === 'douyu' ? inferDouyuCid(id, raw.douyuCid) : undefined;
+
+      let existing = store.items.get(id);
+      // Deterministic alias lookup for previously bound Douyu vrId / cid (independent of price/text changes)
+      if (!existing && entry.platform === 'douyu' && incomingVrId) {
+        for (const candidate of store.items.values()) {
+          if (candidate.douyuVrId === incomingVrId) {
+            existing = candidate;
+            id = candidate.item.id;
+            break;
+          }
+        }
+      }
+      if (!existing && entry.platform === 'douyu' && incomingCid) {
+        for (const candidate of store.items.values()) {
+          if (candidate.douyuCid === incomingCid) {
+            existing = candidate;
+            id = candidate.item.id;
+            break;
+          }
+        }
+      }
+
+      // Weak cross-event fallback ONLY bridges legacy cores where neither side carries douyu:vr:<id>
+      if (!existing && entry.platform === 'douyu' && !incomingVrId) {
+        const expiryFloor = Math.max(ts, nowMs);
+        const matches: StoredSuperChatRecord[] = [];
+        for (const candidate of store.items.values()) {
+          if (candidate.douyuVrId) {
+            continue;
+          }
+          if (incomingCid && candidate.douyuCid && incomingCid !== candidate.douyuCid) {
+            continue;
+          }
+          if (incomingSource && candidate.douyuSources?.has(incomingSource)) {
+            continue;
+          }
+          if (!incomingSource && !areDouyuIdsComplementary(id, candidate.item.id)) {
+            continue;
+          }
+          if (
+            typeof candidate.item.expiresAt === 'number' &&
+            candidate.item.expiresAt <= expiryFloor
+          ) {
+            continue;
+          }
+          if (cleanUid && candidate.uid && cleanUid !== candidate.uid) {
+            continue;
+          }
+          if (
+            candidate.item.user === cleanUser &&
+            candidate.item.text === cleanText &&
+            candidate.item.price === price &&
+            Math.abs(candidate.item.ts - ts) <= 15_000
+          ) {
+            matches.push(candidate);
+          }
+        }
+        if (matches.length === 1) {
+          existing = matches[0];
+          id = existing.item.id;
+        }
+      }
+
       if (existing) {
+        if (incomingVrId && !existing.douyuVrId) {
+          existing.douyuVrId = incomingVrId;
+        }
+        if (incomingCid && !existing.douyuCid) {
+          existing.douyuCid = incomingCid;
+        }
+        if (incomingSource) {
+          if (!existing.douyuSources) existing.douyuSources = new Set();
+          existing.douyuSources.add(incomingSource);
+        }
+        if (cleanUid && !existing.uid) {
+          existing.uid = cleanUid;
+        }
         if (isJpn && !existing.isJpn) continue;
-        if (
+
+        const mergedPrice = price ?? existing.item.price;
+        const prevExpiresAt = existing.item.expiresAt;
+        const prevDurationSec = existing.item.durationSec ?? DEFAULT_SUPER_CHAT_DURATION_SEC;
+        let nextDurationSec = prevDurationSec;
+        let nextExpiresAt = prevExpiresAt ?? expiresAt;
+
+        if (hasExplicitDuration || hasExplicitExpiresAt) {
+          const skipRelativeReplayOverAbsolute =
+            !hasExplicitExpiresAt && Boolean(existing.hasExplicitExpiresAt);
+          const candidateExpiresAt = hasExplicitExpiresAt
+            ? raw.expiresAt!
+            : (hasExplicitTs ? raw.ts! : existing.item.ts) + durationSec * 1000;
+          const isLegacyDefaultShortening =
+            entry.platform === 'douyu' &&
+            !raw.douyuSource &&
+            typeof prevExpiresAt === 'number' &&
+            hasExplicitDuration &&
+            durationSec === DEFAULT_SUPER_CHAT_DURATION_SEC &&
+            prevDurationSec > DEFAULT_SUPER_CHAT_DURATION_SEC &&
+            candidateExpiresAt < prevExpiresAt &&
+            (!hasExplicitExpiresAt ||
+              Math.abs(raw.expiresAt! - (ts + DEFAULT_SUPER_CHAT_DURATION_SEC * 1000)) < 1000);
+          const isSmallJitter =
+            typeof prevExpiresAt === 'number' &&
+            Math.abs(candidateExpiresAt - prevExpiresAt) < 1000;
+          if (!skipRelativeReplayOverAbsolute && !isLegacyDefaultShortening && !isSmallJitter) {
+            nextExpiresAt = candidateExpiresAt;
+            nextDurationSec = hasExplicitDuration
+              ? durationSec
+              : Math.max(1, Math.round((candidateExpiresAt - existing.item.ts) / 1000));
+            if (hasExplicitExpiresAt) {
+              existing.hasExplicitExpiresAt = true;
+            }
+          }
+        }
+
+        const contentUnchanged =
           existing.item.text === cleanText &&
           existing.item.user === cleanUser &&
-          existing.item.price === price &&
-          existing.isJpn === isJpn
-        ) {
-          if (expiresAt !== existing.item.expiresAt) {
-            const updated: SuperChatItem = { ...existing.item, expiresAt };
-            existing.item = updated;
-            changedUpserts.push(updated);
-          }
+          existing.item.price === mergedPrice &&
+          existing.isJpn === isJpn;
+        const timingUnchanged =
+          nextExpiresAt === prevExpiresAt && nextDurationSec === existing.item.durationSec;
+
+        if (contentUnchanged && timingUnchanged) {
           continue;
         }
+
+        const priceChanged = mergedPrice !== existing.item.price;
+        const palette = resolveSuperChatPalette(
+          mergedPrice,
+          raw.bgColor || (!priceChanged ? existing.item.bgColor : undefined),
+          raw.headerColor || (!priceChanged ? existing.item.headerColor : undefined)
+        );
+        const updated: SuperChatItem = {
+          ...existing.item,
+          user: cleanUser,
+          text: cleanText,
+          ...(mergedPrice !== undefined ? { price: mergedPrice } : {}),
+          priceLabel: formatSuperChatPriceLabel(mergedPrice),
+          durationSec: nextDurationSec,
+          expiresAt: nextExpiresAt,
+          bgColor:
+            sanitizeHexColor(raw.bgColor) ||
+            (!priceChanged ? existing.item.bgColor : undefined) ||
+            palette.bgColor,
+          headerColor:
+            sanitizeHexColor(raw.headerColor) ||
+            (!priceChanged ? existing.item.headerColor : undefined) ||
+            palette.headerColor,
+        };
+        existing.item = updated;
+        existing.isJpn = isJpn;
+        changedUpserts.push(updated);
+        continue;
       }
 
       const palette = resolveSuperChatPalette(price, raw.bgColor, raw.headerColor);
@@ -1098,15 +1293,23 @@ export class DanmakuManager {
         ...(price !== undefined ? { price } : {}),
         priceLabel: formatSuperChatPriceLabel(price),
         durationSec,
-        receivedSeq: existing?.item.receivedSeq ?? ++this.scSeq,
+        receivedSeq: ++this.scSeq,
         ts,
         expiresAt,
         bgColor: sanitizeHexColor(raw.bgColor) || palette.bgColor,
         headerColor: sanitizeHexColor(raw.headerColor) || palette.headerColor,
       };
-      store.items.set(id, { item, isJpn });
+      store.items.set(id, {
+        item,
+        isJpn,
+        uid: cleanUid,
+        douyuVrId: incomingVrId,
+        douyuCid: incomingCid,
+        ...(incomingSource ? { douyuSources: new Set([incomingSource]) } : {}),
+        ...(hasExplicitExpiresAt ? { hasExplicitExpiresAt: true } : {}),
+      });
       changedUpserts.push(item);
-      if (!existing && options.projectToDanmaku) {
+      if (options.projectToDanmaku) {
         projectedLiveItems.push({ item, uid: raw.uid });
       }
     }

@@ -25,6 +25,8 @@ export interface NativeSuperChatItem {
   expiresAt?: number;
   headerColor?: string;
   isJpn?: boolean;
+  douyuSource?: string;
+  douyuCid?: string;
 }
 
 export interface NativeFrameDecodeResult {

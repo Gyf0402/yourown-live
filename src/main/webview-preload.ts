@@ -340,7 +340,8 @@ html[data-livehub-pure="1"][data-livehub-platform="xiaohongshu"] [class*="commen
 }
 `;
 
-const QUALITY_KW = /原画|蓝光|真彩|杜比|4K|2K|1080|720|超清|高清|标清|流畅|极速|自动|高帧率/i;
+const QUALITY_KW =
+  /原画|蓝光|真彩|杜比|HDR|4K|2K|2160|1440|1080|720|540|480|360|超清|高清|标清|流畅|极速|自动|高帧率/i;
 const LINE_KW = /线路|主线|备线|默认线路|CDN|节点|电信|联通|移动|腾讯|阿里|华为|网宿|火山|BVC|MCDN/i;
 const ACTIVE_CLASS_TOKENS = new Set(['on', 'active', 'selected', 'current', 'checked', 'cur']);
 
@@ -350,6 +351,34 @@ function sleep(ms: number): Promise<void> {
 
 function cleanText(raw: string | null | undefined): string {
   return (raw || '').replace(/\s+/g, ' ').trim();
+}
+
+const HEADER_OR_NAV_SELECTOR =
+  'header, nav, .layout-Header, .Header-menu-wrap, [class*="Header-menu"]';
+
+function isRealNavigationAnchor(el: Element): boolean {
+  if (el.tagName !== 'A') return false;
+  const href = (el.getAttribute('href') || '').trim();
+  if (!href || href === '#' || /^javascript:/i.test(href)) {
+    return false;
+  }
+  return true;
+}
+
+function isNavigationOrHeaderElement(el: Element): boolean {
+  if (typeof el.closest === 'function') {
+    if (el.closest(HEADER_OR_NAV_SELECTOR)) return true;
+    const ancestorLink = el.closest('a[href]');
+    if (ancestorLink && isRealNavigationAnchor(ancestorLink)) return true;
+  }
+  if (isRealNavigationAnchor(el)) return true;
+  if (typeof el.querySelectorAll === 'function') {
+    const links = el.querySelectorAll('a[href]');
+    for (const link of Array.from(links)) {
+      if (isRealNavigationAnchor(link)) return true;
+    }
+  }
+  return false;
 }
 
 function simulateHover(el: Element, enter: boolean): void {
@@ -366,6 +395,8 @@ function simulateHover(el: Element, enter: boolean): void {
 }
 
 function simulateClick(el: HTMLElement): void {
+  if (isNavigationOrHeaderElement(el)) return;
+
   const parentUl = el.closest('ul');
   const prevDisplay = parentUl ? parentUl.style.display : '';
   const wasHidden = parentUl && window.getComputedStyle(parentUl).display === 'none';
@@ -387,7 +418,7 @@ function simulateClick(el: HTMLElement): void {
       );
     }
     const innerSpan = el.querySelector<HTMLElement>('span, a, button');
-    if (innerSpan) {
+    if (innerSpan && !isNavigationOrHeaderElement(innerSpan)) {
       innerSpan.click();
     }
   } finally {
@@ -457,16 +488,32 @@ function getPlayerDocuments(): Document[] {
 }
 
 function getSearchScopes(): ParentNode[] {
-  const scopes: ParentNode[] = [];
+  const roots: ParentNode[] = [];
+  const bodies: ParentNode[] = [];
   for (const doc of getPlayerDocuments()) {
     const root = doc.querySelector('[data-livehub-player-root="1"]');
-    if (root) scopes.push(root);
-    if (doc.body) scopes.push(doc.body);
+    if (root) {
+      roots.push(root);
+    } else if (doc.body) {
+      bodies.push(doc.body);
+    }
   }
-  return scopes;
+  return roots.length > 0 ? roots : bodies;
 }
 
-function findQualityTrigger(scopes: ParentNode[]): HTMLElement | null {
+function getSelectorFallbackScopes(primaryScopes: ParentNode[]): ParentNode[] {
+  const seen = new Set<ParentNode>(primaryScopes);
+  const fallbacks: ParentNode[] = [];
+  for (const doc of getPlayerDocuments()) {
+    if (doc.body && !seen.has(doc.body)) {
+      seen.add(doc.body);
+      fallbacks.push(doc.body);
+    }
+  }
+  return fallbacks;
+}
+
+function findQualityTrigger(scopes: ParentNode[], fallbackScopes: ParentNode[] = []): HTMLElement | null {
   const selectors = [
     '.player-videotype-cur',
     '.player-videotype',
@@ -481,8 +528,10 @@ function findQualityTrigger(scopes: ParentNode[]): HTMLElement | null {
   ];
   for (const scope of scopes) {
     for (const sel of selectors) {
-      const el = scope.querySelector<HTMLElement>(sel);
-      if (el && cleanText(el.textContent).length <= 28) return el;
+      const hit = Array.from(scope.querySelectorAll<HTMLElement>(sel)).find(
+        (el) => !isNavigationOrHeaderElement(el) && cleanText(el.textContent).length <= 28
+      );
+      if (hit) return hit;
     }
   }
   for (const scope of scopes) {
@@ -490,20 +539,28 @@ function findQualityTrigger(scopes: ParentNode[]): HTMLElement | null {
       scope.querySelectorAll<HTMLElement>('button, [role="button"], span, div')
     );
     const hit = candidates.find((el) => {
-      if (el.children.length > 3) return false;
+      if (isNavigationOrHeaderElement(el) || el.children.length > 3) return false;
       const t = cleanText(el.textContent);
       return (
         t.length > 0 &&
         t.length <= 16 &&
-        /^(4K|2K|杜比|真彩|原画|蓝光|超清|高清|标清|流畅|清晰度|画质|自动|智能)/i.test(t)
+        /^(4K|2K|2160|1440|1080|720|杜比|真彩|HDR|原画|蓝光|超清|高清|标清|流畅|清晰度|画质|自动|智能)/i.test(t)
       );
     });
     if (hit) return hit;
   }
+  for (const scope of fallbackScopes) {
+    for (const sel of selectors) {
+      const hit = Array.from(scope.querySelectorAll<HTMLElement>(sel)).find(
+        (el) => !isNavigationOrHeaderElement(el) && cleanText(el.textContent).length <= 28
+      );
+      if (hit) return hit;
+    }
+  }
   return null;
 }
 
-function findLineTrigger(scopes: ParentNode[]): HTMLElement | null {
+function findLineTrigger(scopes: ParentNode[], fallbackScopes: ParentNode[] = []): HTMLElement | null {
   const selectors = [
     '.player-videoline-cur',
     '.player-videoline',
@@ -517,8 +574,10 @@ function findLineTrigger(scopes: ParentNode[]): HTMLElement | null {
   ];
   for (const scope of scopes) {
     for (const sel of selectors) {
-      const el = scope.querySelector<HTMLElement>(sel);
-      if (el && cleanText(el.textContent).length <= 28) return el;
+      const hit = Array.from(scope.querySelectorAll<HTMLElement>(sel)).find(
+        (el) => !isNavigationOrHeaderElement(el) && cleanText(el.textContent).length <= 28
+      );
+      if (hit) return hit;
     }
   }
   for (const scope of scopes) {
@@ -526,11 +585,19 @@ function findLineTrigger(scopes: ParentNode[]): HTMLElement | null {
       scope.querySelectorAll<HTMLElement>('button, [role="button"], span, div')
     );
     const hit = candidates.find((el) => {
-      if (el.children.length > 3) return false;
+      if (isNavigationOrHeaderElement(el) || el.children.length > 3) return false;
       const t = cleanText(el.textContent);
       return t.length > 0 && t.length <= 16 && /^(线路|主线|备线|CDN|默认线路)/i.test(t);
     });
     if (hit) return hit;
+  }
+  for (const scope of fallbackScopes) {
+    for (const sel of selectors) {
+      const hit = Array.from(scope.querySelectorAll<HTMLElement>(sel)).find(
+        (el) => !isNavigationOrHeaderElement(el) && cleanText(el.textContent).length <= 28
+      );
+      if (hit) return hit;
+    }
   }
   return null;
 }
@@ -543,15 +610,31 @@ interface DiscoveredGroup {
 function extractGroupBySelectors(
   scopes: ParentNode[],
   selectors: string[],
+  keywordPattern: RegExp,
+  oppositePattern: RegExp,
   triggerText?: string
 ): DiscoveredGroup | null {
   for (const scope of scopes) {
     for (const sel of selectors) {
-      const nodes = Array.from(scope.querySelectorAll<HTMLElement>(sel)).filter((el) => {
+      const matchedNodes = Array.from(scope.querySelectorAll<HTMLElement>(sel)).filter((el) => {
+        if (isNavigationOrHeaderElement(el)) return false;
         const t = cleanText(el.textContent);
         return t.length > 0 && t.length <= 28;
       });
-      if (nodes.length >= 2) {
+      if (matchedNodes.length < 2) continue;
+
+      // Validate each immediate menu container independently so sibling menus
+      // (e.g. two tipItem lists for lines and qualities) never merge together.
+      const byParent = new Map<ParentNode, HTMLElement[]>();
+      for (const node of matchedNodes) {
+        const parent = node.parentElement || scope;
+        const bucket = byParent.get(parent);
+        if (bucket) bucket.push(node);
+        else byParent.set(parent, [node]);
+      }
+
+      for (const nodes of byParent.values()) {
+        if (nodes.length < 2) continue;
         const seen = new Set<string>();
         const items: { el: HTMLElement; option: StreamOptionItem }[] = [];
         nodes.forEach((el, idx) => {
@@ -568,7 +651,19 @@ function extractGroupBySelectors(
             },
           });
         });
-        if (items.length >= 2) return { items, source: 'dom' };
+        if (items.length >= 2) {
+          const matches = items.filter((item) => keywordPattern.test(item.option.label));
+          const oppositeMatches = items.filter(
+            (item) =>
+              oppositePattern.test(item.option.label) && !keywordPattern.test(item.option.label)
+          );
+          if (
+            matches.length >= Math.max(2, Math.ceil(items.length * 0.6)) &&
+            oppositeMatches.length < matches.length
+          ) {
+            return { items, source: 'dom' };
+          }
+        }
       }
     }
   }
@@ -588,8 +683,9 @@ function extractGroupHeuristically(
     for (const sel of orderedSelectors) {
       const containers = Array.from(scope.querySelectorAll<HTMLElement>(sel));
       for (const container of containers) {
+        if (isNavigationOrHeaderElement(container)) continue;
         const children = Array.from(container.children).filter(
-          (c): c is HTMLElement => c instanceof HTMLElement
+          (c): c is HTMLElement => c instanceof HTMLElement && !isNavigationOrHeaderElement(c)
         );
         if (children.length < 2 || children.length > 14) continue;
         // Never treat a parent wrapper containing nested lists or complex widgets as an option list
@@ -690,12 +786,13 @@ async function discoverGroups(): Promise<{
 }> {
   const platform = detectPlatform();
   const scopes = getSearchScopes();
-  const qualityTriggerText = cleanText(findQualityTrigger(scopes)?.textContent);
-  const lineTriggerText = cleanText(findLineTrigger(scopes)?.textContent);
+  const fallbackScopes = getSelectorFallbackScopes(scopes);
+  const qualityTriggerText = cleanText(findQualityTrigger(scopes, fallbackScopes)?.textContent);
+  const lineTriggerText = cleanText(findLineTrigger(scopes, fallbackScopes)?.textContent);
 
   const qualitySelectorsByPlatform: Record<PlatformId, string[]> = {
     huya: ['.player-videotype-list li', '#player-videotype-list li'],
-    douyu: ['[class*="rate"] ul li', '[class*="menu-"] li'],
+    douyu: ['[class*="rate"] ul li', '[class*="tipItem"] ul li'],
     bilibili: ['.quality-wrap .list-it', '.quality-panel .item', '.quality-list li'],
     douyin: ['.xgplayer-definition ul li', '[data-e2e="quality-list"] li', '.gear .item', '[class*="clarity"] [class*="item"]'],
     xiaohongshu: ['[class*="quality"] li', '[class*="clarity"] [class*="item"]', '.xgplayer-definition ul li'],
@@ -703,7 +800,7 @@ async function discoverGroups(): Promise<{
 
   const lineSelectorsByPlatform: Record<PlatformId, string[]> = {
     huya: ['.player-videoline-list li', '.player-line-list li', '#player-line-list li'],
-    douyu: ['[class*="line"] ul li', '[class*="cdn"] li'],
+    douyu: ['[class*="line"] ul li', '[class*="cdn"] li', '[class*="tipItem"] ul li'],
     bilibili: ['.line-wrap .list-it', '[class*="line-list"] li'],
     douyin: ['.xgplayer-line ul li', '[class*="line-list"] li'],
     xiaohongshu: ['[class*="line"] li', '.xgplayer-line ul li'],
@@ -713,22 +810,50 @@ async function discoverGroups(): Promise<{
   if (platform === 'bilibili') {
     qualityGroup = await readBilibiliMainWorldQualities();
   }
+  // Always exhaust both explicit and heuristic discovery inside the player root
+  // BEFORE falling back to document.body for sibling/portaled menus.
   if (!qualityGroup && platform) {
     qualityGroup = extractGroupBySelectors(
       scopes,
       qualitySelectorsByPlatform[platform],
+      QUALITY_KW,
+      LINE_KW,
       qualityTriggerText
     );
   }
   if (!qualityGroup) {
     qualityGroup = extractGroupHeuristically(scopes, QUALITY_KW, LINE_KW, qualityTriggerText);
   }
+  if (!qualityGroup && platform && fallbackScopes.length > 0) {
+    qualityGroup = extractGroupBySelectors(
+      fallbackScopes,
+      qualitySelectorsByPlatform[platform],
+      QUALITY_KW,
+      LINE_KW,
+      qualityTriggerText
+    );
+  }
 
   let lineGroup = platform
-    ? extractGroupBySelectors(scopes, lineSelectorsByPlatform[platform], lineTriggerText)
+    ? extractGroupBySelectors(
+        scopes,
+        lineSelectorsByPlatform[platform],
+        LINE_KW,
+        QUALITY_KW,
+        lineTriggerText
+      )
     : null;
   if (!lineGroup) {
     lineGroup = extractGroupHeuristically(scopes, LINE_KW, QUALITY_KW, lineTriggerText);
+  }
+  if (!lineGroup && platform && fallbackScopes.length > 0) {
+    lineGroup = extractGroupBySelectors(
+      fallbackScopes,
+      lineSelectorsByPlatform[platform],
+      LINE_KW,
+      QUALITY_KW,
+      lineTriggerText
+    );
   }
 
   return { qualityGroup, lineGroup };
@@ -752,8 +877,9 @@ async function emitStreamOptions(force = false): Promise<void> {
 
 async function probeStreamOptions(allowClickFallback: boolean): Promise<void> {
   const scopes = getSearchScopes();
-  const qTrigger = findQualityTrigger(scopes);
-  const lTrigger = findLineTrigger(scopes);
+  const fallbackScopes = getSelectorFallbackScopes(scopes);
+  const qTrigger = findQualityTrigger(scopes, fallbackScopes);
+  const lTrigger = findLineTrigger(scopes, fallbackScopes);
 
   if (qTrigger) {
     simulateHover(qTrigger, true);
@@ -823,7 +949,11 @@ async function selectStreamOption(kind: 'quality' | 'line', targetId: string): P
   }
 
   const scopes = getSearchScopes();
-  const trigger = kind === 'quality' ? findQualityTrigger(scopes) : findLineTrigger(scopes);
+  const fallbackScopes = getSelectorFallbackScopes(scopes);
+  const trigger =
+    kind === 'quality'
+      ? findQualityTrigger(scopes, fallbackScopes)
+      : findLineTrigger(scopes, fallbackScopes);
   let group =
     kind === 'quality'
       ? (await discoverGroups()).qualityGroup
@@ -879,6 +1009,95 @@ function ensureStyleTagInDoc(doc: Document): void {
   target.appendChild(styleEl);
 }
 
+function isElementHiddenForPlayback(el: Element): boolean {
+  let cur: Element | null = el;
+  while (cur) {
+    const inlineStyle = (cur as HTMLElement).style;
+    if (inlineStyle?.display === 'none' || inlineStyle?.visibility === 'hidden') {
+      return true;
+    }
+    const view = cur.ownerDocument?.defaultView || window;
+    if (view && typeof view.getComputedStyle === 'function') {
+      try {
+        const cs = view.getComputedStyle(cur);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+          return true;
+        }
+      } catch {
+        // Ignore mock or detached element style errors
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isVideoPlayable(video: HTMLVideoElement): boolean {
+  if (isElementHiddenForPlayback(video)) return false;
+  if (video.paused === false) return true;
+  if (typeof video.readyState === 'number' && video.readyState >= 2) return true;
+  if (typeof video.currentTime === 'number' && video.currentTime > 0) return true;
+  if (typeof video.videoWidth === 'number' && video.videoWidth > 0) return true;
+  return false;
+}
+
+function hasPlayableVisibleVideo(container: Element): boolean {
+  if (isElementHiddenForPlayback(container)) return false;
+  const videos = Array.from(container.querySelectorAll<HTMLVideoElement>('video'));
+  return videos.some((v) => isVideoPlayable(v));
+}
+
+function hasAnyVisibleVideo(container: Element): boolean {
+  if (isElementHiddenForPlayback(container)) return false;
+  const videos = Array.from(container.querySelectorAll<HTMLVideoElement>('video'));
+  return videos.some((v) => !isElementHiddenForPlayback(v));
+}
+
+function findBestDouyuPlayerRoot(doc: Document): Element | null {
+  const standardCandidates = [
+    doc.querySelector('#js-player-video-case'),
+    doc.querySelector('#bc3 .layout-Player-video'),
+    doc.querySelector('#bc3 #room-html5-player'),
+    doc.querySelector('.layout-Player-video'),
+    doc.querySelector('#room-html5-player'),
+  ].filter((el): el is Element => Boolean(el));
+
+  const topicVideos = Array.from(doc.querySelectorAll<HTMLVideoElement>('[data-topic-name] video'));
+  const resolveTopicContainer = (v: HTMLVideoElement | undefined): Element | null => {
+    const topicParent = v?.parentElement || null;
+    return (
+      topicParent?.closest(
+        '#js-player-video-case, .layout-Player-video, #room-html5-player, [class*="player"], [class*="Player"], [id*="player"]'
+      ) || topicParent
+    );
+  };
+
+  // 1. Prefer a visible standard container holding an actively playing / loaded <video>
+  const playableStandard = standardCandidates.find((el) => hasPlayableVisibleVideo(el));
+  if (playableStandard) return playableStandard;
+
+  // 2. Next prefer a visible topic container holding an actively playing / loaded <video>
+  const playableTopicVideo = topicVideos.find((v) => isVideoPlayable(v));
+  if (playableTopicVideo) {
+    const container = resolveTopicContainer(playableTopicVideo);
+    if (container && !isElementHiddenForPlayback(container)) return container;
+  }
+
+  // 3. Next prefer a visible standard container holding any visible <video>
+  const visibleVideoStandard = standardCandidates.find((el) => hasAnyVisibleVideo(el));
+  if (visibleVideoStandard) return visibleVideoStandard;
+
+  // 4. Next prefer a visible topic container holding any visible <video>
+  const visibleTopicVideo = topicVideos.find((v) => !isElementHiddenForPlayback(v));
+  if (visibleTopicVideo) {
+    const container = resolveTopicContainer(visibleTopicVideo);
+    if (container && !isElementHiddenForPlayback(container)) return container;
+  }
+
+  // 5. Fallback before any visible video mounts
+  return standardCandidates.find((el) => !isElementHiddenForPlayback(el)) || standardCandidates[0] || resolveTopicContainer(topicVideos[0]);
+}
+
 function tagPlayerRootInDoc(doc: Document, platform: PlatformId): void {
   let candidate: Element | null = null;
 
@@ -886,10 +1105,7 @@ function tagPlayerRootInDoc(doc: Document, platform: PlatformId): void {
     // Must wrap #videoContainer so #player-ctrl-wrap (controls/quality/line) stays visible!
     candidate = doc.querySelector('#videoContainer') || doc.querySelector('#player-wrap');
   } else if (platform === 'douyu') {
-    candidate =
-      doc.querySelector('#js-player-video-case') ||
-      doc.querySelector('.layout-Player-video') ||
-      doc.querySelector('#room-html5-player');
+    candidate = findBestDouyuPlayerRoot(doc);
   } else if (platform === 'bilibili') {
     candidate =
       doc.querySelector('#live-player-ctnr') ||
@@ -1123,10 +1339,12 @@ function scoreWebviewQualityLabel(label: string): number {
   if (/蓝光.*(20|16|10|8)m|蓝光.*60/i.test(label)) return 460;
   if (/蓝光|1080/i.test(label)) return 400;
   if (/超清|720.*60/i.test(label)) return 300;
+  if (/高帧率/i.test(label)) return 250;
   if (/高清|720/i.test(label)) return 200;
   if (/标清|540|480/i.test(label)) return 100;
   if (/流畅|极速|360/i.test(label)) return 50;
-  return 150;
+  if (/自动/i.test(label)) return 10;
+  return -1;
 }
 
 async function tryAutoHighestQuality(): Promise<void> {
@@ -1137,7 +1355,9 @@ async function tryAutoHighestQuality(): Promise<void> {
   const { qualityGroup } = await discoverGroups();
   if (!qualityGroup || qualityGroup.items.length === 0) return;
 
-  const unlocked = qualityGroup.items.filter((i) => !i.option.locked);
+  const unlocked = qualityGroup.items.filter(
+    (i) => !i.option.locked && scoreWebviewQualityLabel(i.option.label) > 0
+  );
   if (unlocked.length === 0) return;
 
   // Score every unlocked tier explicitly so ascending menus (e.g. Douyin/Bilibili) NEVER pick 标清/流畅!
@@ -1152,7 +1372,8 @@ async function tryAutoHighestQuality(): Promise<void> {
 }
 
 const INITIAL_DOUYIN_ROOM_PATH =
-  window.location.hostname.toLowerCase().includes('live.douyin.com') &&
+  typeof window !== 'undefined' &&
+  window.location?.hostname?.toLowerCase().includes('live.douyin.com') &&
   /^\/\d+\/?$/.test(window.location.pathname)
     ? window.location.pathname.replace(/\/+$/, '')
     : null;
@@ -1239,6 +1460,20 @@ function needsPlayerRootRefresh(): boolean {
     }
     const curRoot = doc.querySelector('[data-livehub-player-root="1"]');
     if (!curRoot || !doc.getElementById('livehub-purify-style')) return true;
+    if (platform === 'douyu') {
+      if (curRoot.tagName === 'VIDEO') return true;
+      const best = findBestDouyuPlayerRoot(doc);
+      if (best && best !== curRoot) {
+        const curPlayable = hasPlayableVisibleVideo(curRoot);
+        const bestPlayable = hasPlayableVisibleVideo(best);
+        if (curPlayable && !bestPlayable) return false;
+        const curVisibleVideo = hasAnyVisibleVideo(curRoot);
+        const bestVisibleVideo = hasAnyVisibleVideo(best);
+        if (bestPlayable || (bestVisibleVideo && !curVisibleVideo) || !curVisibleVideo) {
+          return true;
+        }
+      }
+    }
     if (platform === 'xiaohongshu') {
       const mainPlayer = doc.querySelector('.main-player');
       return Boolean(mainPlayer && curRoot !== mainPlayer);
@@ -1500,10 +1735,29 @@ function bootstrap(): void {
   }, 6000);
 }
 
-startEarlyPurify();
+if (!(globalThis as Record<string, unknown>).__LIVEHUB_PRELOAD_TEST__) {
+  startEarlyPurify();
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
-} else {
-  bootstrap();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+  } else {
+    bootstrap();
+  }
 }
+
+export {
+  QUALITY_KW,
+  LINE_KW,
+  isNavigationOrHeaderElement,
+  getSearchScopes,
+  findQualityTrigger,
+  findLineTrigger,
+  extractGroupBySelectors,
+  extractGroupHeuristically,
+  discoverGroups,
+  simulateClick,
+  tagPlayerRootInDoc,
+  needsPlayerRootRefresh,
+  scoreWebviewQualityLabel,
+  tryAutoHighestQuality,
+};

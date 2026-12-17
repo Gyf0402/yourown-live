@@ -309,15 +309,26 @@
 
 .pane-wrapper:hover .pane-toolbar,
 .pane-toolbar.pinned-bar,
-.pane-toolbar:focus-within {
+.pane-toolbar:has(:focus-visible),
+.pane-toolbar:has(.pane-delay-editor) {
   opacity: 1;
 }
 
 /* The scrim itself never swallows clicks meant for the video; only its controls do */
 .pane-wrapper:hover .pane-toolbar > *,
 .pane-toolbar.pinned-bar > *,
-.pane-toolbar:focus-within > *,
+.pane-toolbar:has(:focus-visible) > *,
+.pane-toolbar:has(.pane-delay-editor) > *,
 .pane-wrapper.empty .pane-toolbar > * {
+  pointer-events: auto;
+}
+
+/* Keep the toolbar visible while a native <select> dropdown is open (isolated rule for CSS compat) */
+.pane-toolbar:has(select:open) {
+  opacity: 1;
+}
+
+.pane-toolbar:has(select:open) > * {
   pointer-events: auto;
 }
 
