@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const compat = JSON.parse(await readFile(path.join(root, 'dist-electron/runtime-compat.json'), 'utf8'));
 const { schemaVersion, baseVersion: version, electronMajor, mainDepsHash, nativeCoreHash } = compat;
 // 这是首次包含热更新引导器的基座。发布时可显式提高最低版本。
-const minBaseVersion = process.env.HOT_UPDATE_MIN_BASE_VERSION || '0.1.23';
+const minBaseVersion = process.env.HOT_UPDATE_MIN_BASE_VERSION || '0.1.24';
 if (!store.isReleaseVersion(version) || !store.isReleaseVersion(minBaseVersion) ||
     store.compareSemver(minBaseVersion, version) > 0) {
   throw new Error('热更新版本或最低基座版本无效');

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional existing tag (e.g. v0.1.23) to publish using prebuilt run artifacts'
+        description: 'Optional existing tag (e.g. v0.1.24) to publish using prebuilt run artifacts'
         required: false
         type: string
       windows_run_id:
@@ -278,6 +278,8 @@ jobs:
           body: |
             ## 📦 下载说明（Windows x64 & macOS Apple Silicon）
 
+            **从 v0.1.23 或更早版本升级，请先安装下方对应平台的完整包。** 热更新压缩包和清单由应用自动处理，无需手动解压。
+
             - **`YourOwn-Live-*-win-x64-Setup.exe`**：Windows 安装版（可自定义安装目录、自动创建桌面快捷方式）
             - **`YourOwn-Live-*-win-x64-Portable.zip`**：Windows 绿色免安装版（解压后双击 `YourOwn Live.exe` 即可运行）
             - **`YourOwn-Live-*-mac-arm64.dmg`**：macOS Apple Silicon（M 系列芯片）安装包（打开 DMG 后将应用拖入「应用程序」即可）
@@ -288,12 +290,14 @@ jobs:
             >
             > 🔄 **如何无损升级**：用户收藏、分组、设置与登录状态均独立保存在系统用户数据目录（Windows 为 `%APPDATA%\yourown-live\`，macOS 为 `~/Library/Application Support/` 对应应用目录，可在「设置中心」底部查看完整路径），直接覆盖安装或替换应用即可保留全部数据。
 
-            ## ✨ v0.1.23 更新日志
+            ## ✨ v0.1.24 更新日志
 
-            - **桌面小窗模式（悬浮画中画）**。点顶栏或画面上的小窗按钮，或按 `P` 进入置顶小窗（默认 `480×270`，最小 `320×180`），支持拖动顶条、自由缩放与切换已打开的分屏，目标直播间零重连；小窗内音量与静音独立于正常模式，两套窗口尺寸位置分别记忆，按 `Esc` 或 `P` 即可还原原布局。
-            - **Pad 平板看播工作台**。在局域网大屏服务中扫「Pad 平板工作台」二维码，平板浏览器与电脑共用主播库，支持最多三路同看、导播切主屏、独听、弹幕/醒目留言与触控锁，与电视投屏互不干扰（#16，感谢 `@zhexin233-ui`）。
-            - **兼容 TUN Fake-IP 代理的开播检测**。在受限 HTTP 与代理 DNS 校验中放行 RFC 2544 `198.18.0.0/15` TUN Fake-IP 解析并保留私网/回环/本机网卡及 IP 字面量防护，修复开启 Clash / Mihomo / sing-box TUN 模式时无法检测开播状态的问题。
-            - **修复侧栏分组标签悬停闪跳**。将分组删除按钮改为右上角悬浮徽标，悬停时不再改变标签宽度，彻底消除鼠标移过标签边缘时右侧标签来回闪跳与挤换行的问题（#17，感谢 `@chidedao`）。
+            - **多屏更省资源**。在顶栏「画面偏好」里选择「均衡」或「节能」，导播台副屏会优先使用 720p 或 480p。默认使用「画质优先」。手动选定的画质会保留。还可开启「精简已播缓存」，下次加载普通 FLV 直播时生效。
+            - **后台听播与快速恢复**。最小化或隐藏到托盘 8 秒后，静音直连画面会暂停拉流，后台声音和电视投屏继续。恢复分屏和快速切台时减少重复连接，观看统计改为增量同步。
+            - **更快切换故障线路**。普通 FLV 线路长时间收不到有效数据时会更早尝试备线。改善慢速开播、电视重连和解码格式选择，避免连续切台时为中途经过的房间建立弹幕连接。
+            - **迷你聊天流可调整位置和大小**。在弹幕设置里选择「迷你聊天流」，进入调整模式后可拖动窗口或边角，位置和大小按直播间记忆（#18、#19，感谢 `@zhexin233-ui`）。
+            - **支持热更新和启动失败回滚**。从本版起，Windows 和 macOS 可通过应用内更新安装兼容的轻量更新，启动异常时支持自动回滚（#20，感谢 `@zhexin233-ui`）。
+            - **原生弹幕解码**。更新 Windows 预编译模块，在「设置中心 → 连接诊断」可查看各平台使用的解码方式。
           fail_on_unmatched_files: true
           files: |
             release/YourOwn-Live-${{ steps.checksums.outputs.version }}-win-x64-Setup.exe
