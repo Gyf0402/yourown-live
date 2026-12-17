@@ -339,7 +339,10 @@ export class PadSessionController {
     for (const channel of this.options.getPersistedState().channels) {
       const status = statuses[channel.id];
       const item = status && projectPadChannelItem(channel, status);
-      if (item) result[item.id] = { status: item.liveStatus, title: item.liveTitle, checkedAt: status.checkedAt };
+      if (item) result[item.id] = {
+        status: item.liveStatus, title: item.liveTitle, checkedAt: status.checkedAt,
+        ...(item.liveStatusStale ? { stale: true } : {}),
+      };
     }
     return result;
   }

@@ -364,6 +364,7 @@ export interface PadChannelItem {
   group: string;
   pinned: boolean;
   liveStatus: LiveStatusState;
+  liveStatusStale?: boolean;
   liveTitle?: string;
 }
 
@@ -451,6 +452,8 @@ export interface PlayerLiveStatusReport {
 
 export interface LiveRoomStatus {
   status: LiveStatusState;
+  /** 本次查询失败，沿用 checkedAt 时确认的开播或轮播状态。 */
+  stale?: boolean;
   roomId?: string;
   hostId?: string;
   title?: string;

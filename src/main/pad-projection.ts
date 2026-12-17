@@ -19,6 +19,7 @@ export function projectPadChannelItem(channel: Channel, status?: LiveRoomStatus)
     group: safePadLabel(channel.group) ?? '综合',
     pinned: Boolean(channel.pinned),
     liveStatus: status?.status ?? 'unknown',
+    ...(status?.stale ? { liveStatusStale: true } : {}),
     ...(liveTitle ? { liveTitle } : {}),
   };
 }

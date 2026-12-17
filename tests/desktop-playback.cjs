@@ -81,6 +81,7 @@ function installBridge() {
     globalMuted: false, customGroups: [], hiddenDefaultGroups: [], panes,
   };
   window.visibility = hidden => handlers.onWindowVisibilityChanged({ hidden, bossHidden: false });
+  window.pushStatuses = (statusSeq, statuses) => handlers.onLiveStatusesSync({ statusSeq, statuses });
   window.mini = slotIndex => handlers.onMiniModeChanged({
     active: slotIndex !== null, phase: slotIndex === null ? 'normal' : 'mini', slotIndex, alwaysOnTop: false,
   });
@@ -165,6 +166,22 @@ async function exercise(BrowserWindow) {
   const playing = () => run('[...document.querySelectorAll("video")].filter(v => !v.paused && v.currentTime > 0.2).length');
   await until(async () => await playing() === 4, '四路应当开始播放');
   assert.equal(opened.length, 4);
+  await run(`window.pushStatuses(1, {
+    '3001': { status: 'live' }, '3005': { status: 'live', stale: true },
+    '3006': { status: 'offline' }, '3007': { status: 'unknown' },
+  })`);
+  const badges = () => run('[...document.querySelectorAll(".channel-list .live-status-pill")].map(n => n.textContent).sort()');
+  await until(async () => (await badges()).length === 4, '开播、过期、未开播和未确认应明确区分', 2000);
+  assert.deepEqual(await badges(), ['LIVE', '上次在播', '未开播', '待确认'].sort());
+  await run('document.querySelector(".live-filter-pill").click()');
+  await until(async () => (await badges()).length === 2, '仅开播过滤保留刚刚确认过的房间');
+  assert.deepEqual(await badges(), ['LIVE', '上次在播'].sort());
+  await run(`window.pushStatuses(3, { '3001': { status: 'live' }, '3005': { status: 'offline' } });
+    window.pushStatuses(2, { '3005': { status: 'live' } })`);
+  await until(async () => (await badges()).length === 1, '确认下播后移出开播列表');
+  assert.ok(await run('document.querySelector(".channel-list").textContent.includes("Test 3001")'),
+    '旧状态包不能覆盖最新列表');
+  await run('document.querySelector(".live-filter-pill").click()');
   await run('document.querySelector("button[aria-label=画面偏好]").click()');
   await until(() => run('!!document.querySelector("[data-quality-mode=balanced]")'), '画面偏好应当打开');
   await run('document.querySelector("[data-quality-mode=balanced]").click();document.querySelector("[data-compact-buffer]").click()');

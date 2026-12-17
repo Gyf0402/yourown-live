@@ -679,12 +679,14 @@ html[data-theme='dark'] .group-tab-del:focus-visible {
   background: var(--live);
 }
 
-.live-status-pill.replay {
+.live-status-pill.replay,
+.live-status-pill.stale {
   color: var(--warning);
   background: var(--warning-soft);
 }
 
-.live-status-pill.offline {
+.live-status-pill.offline,
+.live-status-pill.unknown {
   color: var(--text-3);
   background: var(--bg-track);
   font-weight: 500;

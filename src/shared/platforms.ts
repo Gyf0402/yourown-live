@@ -1,4 +1,13 @@
-import type { Channel, ChannelPlatform, LayoutMode, PlatformId } from './types';
+import type { Channel, ChannelPlatform, LayoutMode, LiveStatusState, PlatformId } from './types';
+
+export function getLiveStatusLabel(status: LiveStatusState, stale = false): string {
+  switch (status) {
+    case 'live': return stale ? '上次在播' : '直播中';
+    case 'replay': return stale ? '上次轮播' : '轮播';
+    case 'offline': return '未开播';
+    default: return '待确认';
+  }
+}
 
 export interface PlatformMeta {
   id: PlatformId;

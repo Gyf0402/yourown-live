@@ -28,7 +28,7 @@ type Library = {
   hiddenDefaultGroups: string[];
 };
 
-type Stat = Pick<LiveRoomStatus, 'status' | 'title' | 'checkedAt'>;
+type Stat = Pick<LiveRoomStatus, 'status' | 'title' | 'checkedAt' | 'stale'>;
 type Statuses = Record<string, Stat>;
 type Welcome = Library & {
   type: 'PAD_WELCOME';

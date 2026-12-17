@@ -1714,6 +1714,7 @@ export class CastServer {
         group: ch.group,
         pinned: Boolean(ch.pinned),
         liveStatus: statuses[ch.id]?.status ?? 'unknown',
+        ...(statuses[ch.id]?.stale ? { liveStatusStale: true } : {}),
         liveTitle: statuses[ch.id]?.title,
       })),
       tvSettings: this.buildTvSettingsSnapshot(),

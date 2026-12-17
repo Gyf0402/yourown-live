@@ -24,6 +24,7 @@ const LIVE_HOSTS = new Set([
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_HEADERS = ['cookie', 'cookie2', 'authorization', 'proxy-authorization', 'referer', 'xy-common-params'];
 const DEFAULT_MAX_BYTES = 512 * 1024;
+const DOUYIN_ROOM_MAX_BYTES = 2 * 1024 * 1024;
 
 export interface RestrictedHttpOptions {
   deadlineAt?: number;
@@ -184,11 +185,8 @@ export async function requestRestrictedHttp(
   };
   const allowLoopback = options.allowLoopbackForTest === true;
   const lookupAll = options.lookupAllFn ?? ((host) => lookup(host, { all: true, verbatim: true }));
-  const maxBytes = Number.isSafeInteger(options.maxBodyBytes) && options.maxBodyBytes! > 0
-    ? options.maxBodyBytes! : DEFAULT_MAX_BYTES;
-  const prefixBytes = options.stopAfterBytes;
-  const stopAfterBytes = prefixBytes && Number.isSafeInteger(prefixBytes) && prefixBytes > 0
-    ? Math.min(prefixBytes, maxBytes) : undefined;
+  const explicitLimit = Number.isSafeInteger(options.maxBodyBytes) && options.maxBodyBytes! > 0
+    ? options.maxBodyBytes : undefined;
 
   try {
     let url = new URL(input);
@@ -248,6 +246,15 @@ export async function requestRestrictedHttp(
         continue;
       }
 
+      // 抖音房间的完整 JSON 常超过 512 KiB。仅直达该接口的请求使用较高的上限，
+      // 跳转后的页面仍沿用默认限制，readBody 同时限制网络字节数和解压后大小。
+      const douyinRoom = hop === 0 && method === 'GET' && status === 200 &&
+        url.origin === 'https://live.douyin.com' && url.pathname === '/webcast/room/web/enter/' &&
+        /^\d+$/.test(url.searchParams.get('web_rid') ?? '');
+      const maxBytes = explicitLimit ?? (douyinRoom ? DOUYIN_ROOM_MAX_BYTES : DEFAULT_MAX_BYTES);
+      const prefixBytes = options.stopAfterBytes;
+      const stopAfterBytes = prefixBytes && Number.isSafeInteger(prefixBytes) && prefixBytes > 0
+        ? Math.min(prefixBytes, maxBytes) : undefined;
       const hasBody = method !== 'HEAD' && !REDIRECTS.has(status) && ![204, 205, 304].includes(status);
       const data = hasBody ? await readBody(upstream, replyHeaders, maxBytes, signal, stopAfterBytes) : null;
       if (!hasBody) upstream.destroy();

@@ -29,6 +29,7 @@ import {
   getChannelDedupKey,
   getChannelPlatformMeta,
   getFallbackGroup,
+  getLiveStatusLabel,
   getVisibleGroups,
   isLivePlatform,
   matchChannelGroup,
@@ -83,6 +84,15 @@ const STATUS_SORT_RANK: Record<string, number> = {
   unknown: 2,
   offline: 3,
 };
+
+function LiveStatusBadge({ info }: { info: LiveRoomStatus }) {
+  const label = !info.stale && info.status === 'live' ? 'LIVE' : getLiveStatusLabel(info.status, info.stale);
+  const hint = info.stale ? '本次检测失败，暂时保留上次确认的状态。点击上方刷新按钮可重试。'
+    : info.status === 'unknown' ? '暂时无法确认开播状态，点击上方刷新按钮可重试。' : undefined;
+  return (
+    <span className={`live-status-pill ${info.stale ? 'stale' : info.status}`} title={hint}>{label}</span>
+  );
+}
 
 function lookupChannelWatchSeconds(
   channel: Channel,
@@ -894,7 +904,7 @@ export function Sidebar({
                 }
               >
                 <span
-                  className={`channel-avatar ${liveState === 'live' ? 'is-live' : ''} ${
+                  className={`channel-avatar ${liveState === 'live' && !liveInfo?.stale ? 'is-live' : ''} ${
                     meta.shortName.length >= 3 ? 'is-compact' : ''
                   }`}
                   style={{ color: meta.color, background: meta.bgTint }}
@@ -970,15 +980,7 @@ export function Sidebar({
                       >
                         {channel.name}
                       </div>
-                      {liveState === 'live' && (
-                        <span className="live-status-pill live">LIVE</span>
-                      )}
-                      {liveState === 'replay' && (
-                        <span className="live-status-pill replay">轮播</span>
-                      )}
-                      {liveState === 'offline' && (
-                        <span className="live-status-pill offline">未开播</span>
-                      )}
+                      {liveInfo && <LiveStatusBadge info={liveInfo} />}
                     </div>
                   )}
                   <div className="channel-sub">

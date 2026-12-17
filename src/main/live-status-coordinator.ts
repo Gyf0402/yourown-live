@@ -1,4 +1,7 @@
-import type { Channel, LiveRoomStatus, LiveStatusCheckItem, LiveStatusSyncPacket, PlayerLiveStatusObservation, PlayerLiveStatusReport } from '../shared/types';
+import type {
+  CastServerStatus, Channel, LiveRoomStatus, LiveStatusCheckItem, LiveStatusSyncPacket,
+  PlayerLiveStatusObservation, PlayerLiveStatusReport,
+} from '../shared/types';
 import { normalizeLiveTarget } from './restricted-http';
 
 type StatusTarget = LiveStatusCheckItem & {
@@ -11,6 +14,9 @@ type StatusTarget = LiveStatusCheckItem & {
 type PlayerTargetBinding = Pick<PlayerLiveStatusReport, 'channelId' | 'platform' | 'roomId' | 'expectedUrl'>;
 type StatusProbe = (targets: StatusTarget[]) => Promise<Record<string, LiveRoomStatus>>;
 
+// 一轮自动刷新间隔为 60 秒。容忍一次暂时失败，不刷新上次确认的时间。
+const RECENT_LIVE_GRACE_MS = 90_000;
+
 export class LiveStatusCoordinator {
   private targets = new Map<string, StatusTarget>();
   private nextTargetVersion = 0;
@@ -21,6 +27,7 @@ export class LiveStatusCoordinator {
   private running: Promise<void> | null = null;
   private statusSeq = 0;
   private statuses: Record<string, LiveRoomStatus> = Object.create(null);
+  private receiverRefreshTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly probe: StatusProbe,
@@ -94,6 +101,7 @@ export class LiveStatusCoordinator {
     if (this.active.get(target.id) === target) this.playerUpdatesDuringProbe.add(target);
     const previous = this.statuses[target.id];
     const next = { ...previous, status, roomId, checkedAt: Date.now() };
+    delete next.stale;
     if (title !== undefined) next.title = title;
     if (anchorName !== undefined) next.anchorName = anchorName;
     if (hostId !== undefined) next.hostId = hostId;
@@ -129,6 +137,22 @@ export class LiveStatusCoordinator {
     await this.refresh(ids);
   }
 
+  // 桌面窗口隐藏时暂停自身轮询，仍在展示主播库的遥控器和平板共用这个定时器。
+  updateReceiverPolling(status: Pick<CastServerStatus, 'listening' | 'pairedDevices'>): void {
+    const subscribed = status.listening && status.pairedDevices.some(
+      device => device.connected && (device.role === 'remote' || device.role === 'pad')
+    );
+    if (!subscribed) {
+      clearInterval(this.receiverRefreshTimer);
+      this.receiverRefreshTimer = undefined;
+    } else if (!this.receiverRefreshTimer) {
+      const refresh = () => void this.refreshStale(60_000);
+      refresh();
+      this.receiverRefreshTimer = setInterval(refresh, 5_000);
+      this.receiverRefreshTimer.unref();
+    }
+  }
+
   private start(): Promise<void> {
     this.running ??= Promise.resolve().then(() => this.drain()).finally(() => {
       this.running = null;
@@ -143,14 +167,21 @@ export class LiveStatusCoordinator {
       this.pending = new Map();
       const probeAt = Date.now();
       for (const target of this.active.values()) target.lastProbeAt = probeAt;
-      const results = await this.probe([...this.active.values()]).catch(() => ({}));
+      const results: Record<string, LiveRoomStatus> = await this.probe([...this.active.values()]).catch(() => ({}));
+      const now = Date.now();
       let changed = false;
-      for (const [id, status] of Object.entries(results)) {
-        const current = this.targets.get(id);
-        if (!status || !current || this.active.get(id)?.targetVersion !== current.targetVersion ||
-            this.playerUpdatesDuringProbe.has(current) ||
-            status.checkedAt < (this.statuses[id]?.checkedAt ?? 0)) continue;
-        this.statuses[id] = status;
+      for (const [id, target] of this.active) {
+        if (this.targets.get(id) !== target || this.playerUpdatesDuringProbe.has(target)) continue;
+        const previous = this.statuses[id];
+        const result = Object.hasOwn(results, id) ? results[id] : undefined;
+        const status = result ?? { status: 'unknown', roomId: target.roomId, checkedAt: probeAt };
+        if (previous && status.checkedAt < previous.checkedAt) continue;
+        if (status.status === 'unknown' && (previous?.status === 'live' || previous?.status === 'replay') &&
+            now - previous.checkedAt < RECENT_LIVE_GRACE_MS) {
+          this.statuses[id] = { ...previous, stale: true };
+        } else {
+          this.statuses[id] = status;
+        }
         changed = true;
       }
       this.active.clear();

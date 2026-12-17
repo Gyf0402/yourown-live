@@ -524,6 +524,66 @@ test('受限 HTTP 的硬截止覆盖 DNS、外部中止和慢响应体，超限�
   assert.equal(requests.at(-1).response.destroyed, true);
 });
 
+test('抖音大房间的开播状态和受限直连均可读取超过 512 KiB 的房间响应', async t => {
+  const path = '/webcast/room/web/enter/';
+  const requests = mockRequests(t, ({ url, response }, send) => {
+    if (url.pathname === '/') {
+      send(200, { 'Set-Cookie': 'ttwid=anonymous; Path=/' });
+      response.end();
+      return;
+    }
+    assert.equal(url.pathname, path);
+    const live = url.searchParams.get('web_rid') === '80101';
+    const room = live
+      ? { status: 2, stream_url: { flv_pull_url: { origin: 'https://live.example.org/stream.flv' } } }
+      : { status: 4 };
+    const body = Buffer.from(JSON.stringify({
+      status_code: 0, data: { extra: 'x'.repeat(680000), data: [room] },
+    }));
+    if (live) {
+      send(200, { 'Content-Encoding': 'gzip' });
+      response.end(gzipSync(body));
+    } else {
+      send(200, { 'Content-Length': String(body.length) });
+      response.end(body);
+    }
+  });
+  const transport = {
+    transportPolicy: 'restricted',
+    restrictedFetcher: async (url, init, options) =>
+      (await requestRestrictedHttp(url, init, { ...options, lookupAllFn: async () => publicIp })).response,
+  };
+  const rooms = ['80101', '80102'].map(roomId => ({ platform: 'douyin', roomId, id: roomId }));
+  const statuses = await checkLiveStatuses(rooms, transport);
+  assert.deepEqual(rooms.map(r => statuses[r.id].status), ['live', 'offline']);
+  const stream = await resolveDirectStream(rooms[0], {}, transport);
+  assert.equal(stream.flvUrl, 'https://live.example.org/stream.flv');
+  assert.equal(requests.filter(r => r.url.pathname === path).length, 3, '有效大响应不应触发重试');
+});
+
+test('抖音房间响应仍有压缩前后上限，其他地址、重定向和自定义限制不放宽', async t => {
+  const enter = 'https://live.douyin.com/webcast/room/web/enter/?web_rid=80101';
+  const normalLimit = 512 * 1024;
+  const big = Buffer.alloc(2 * 1024 * 1024 + 1);
+  mockRequests(t, ({ url, response }, send) => {
+    if (url.searchParams.has('redirect')) return send(302, { Location: 'https://live.douyin.com/next' });
+    if (url.searchParams.has('gzip')) {
+      send(200, { 'Content-Encoding': 'gzip' });
+      response.end(gzipSync(big));
+      return;
+    }
+    send(200);
+    response.end(url.searchParams.has('wire') ? big : big.subarray(0, normalLimit + 1));
+  });
+  const options = { lookupAllFn: async () => publicIp };
+  for (const url of [enter + '&gzip', enter + '&wire', enter + '&redirect', enter.replace('live.', 'www.'),
+      enter.replace('/enter/', '/enter/other'), enter.replace('https:', 'http:'), enter.replace('80101', 'home')]) {
+    await assert.rejects(requestRestrictedHttp(url, {}, options), /体积/, url);
+  }
+  await assert.rejects(requestRestrictedHttp(enter, { method: 'POST' }, options), /体积/);
+  await assert.rejects(requestRestrictedHttp(enter, {}, { ...options, maxBodyBytes: 1024 }), /体积/);
+});
+
 function xhsFixture(roomId, title, withStream = true) {
   const payload = {
     liveStream: {

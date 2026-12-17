@@ -9,7 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { getChannelPlatformMeta } from '../shared/platforms';
+import { getChannelPlatformMeta, getLiveStatusLabel } from '../shared/platforms';
 import type {
   CastTvSettingsSnapshot,
   ChannelPlatform,
@@ -78,6 +78,7 @@ interface RemoteChannelItem {
   group: string;
   pinned: boolean;
   liveStatus: LiveStatusState;
+  liveStatusStale?: boolean;
   liveTitle?: string;
 }
 
@@ -695,17 +696,9 @@ export function RemoteApp() {
                     <div className="rm-ch-name">{ch.name}</div>
                     {ch.liveTitle && <div className="rm-ch-sub">{ch.liveTitle}</div>}
                   </div>
-                  <span className={`rm-status-dot ${ch.liveStatus}`}>
-                    {ch.liveStatus === 'live' ? (
-                      <>
-                        <Radio size={11} />
-                        <span>直播中</span>
-                      </>
-                    ) : ch.liveStatus === 'replay' ? (
-                      <span>轮播</span>
-                    ) : (
-                      <span>未开播</span>
-                    )}
+                  <span className={`rm-status-dot ${ch.liveStatusStale ? 'stale' : ch.liveStatus}`}>
+                    {ch.liveStatus === 'live' && !ch.liveStatusStale && <Radio size={11} />}
+                    <span>{getLiveStatusLabel(ch.liveStatus, ch.liveStatusStale)}</span>
                   </span>
                 </button>
               );

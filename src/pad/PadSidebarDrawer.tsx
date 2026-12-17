@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Pin, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
-import { getVisibleGroups, PLATFORMS } from '../shared/platforms';
+import { getLiveStatusLabel, getVisibleGroups, PLATFORMS } from '../shared/platforms';
 import type { PadChannelItem, PlatformId } from '../shared/types';
 import { makePadCommandId, padFetch } from './pad-api';
 import type { PadConnection } from './usePadConnection';
@@ -132,15 +132,18 @@ export function PadSidebarDrawer({ connection, activeSlot, visibleCount, onClose
         <ul className="pad-channels">
           {filtered.length === 0 && <li className="pad-library-empty">{channels.length ? '没有符合条件的主播' : '主播库为空。可以粘贴链接添加主播。'}</li>}
           {filtered.map((channel) => {
-            const status = statuses[channel.id]?.status ?? channel.liveStatus;
-            const title = statuses[channel.id]?.title ?? channel.liveTitle;
+            const latest = statuses[channel.id];
+            const status = latest?.status ?? channel.liveStatus;
+            const stale = latest ? latest.stale : channel.liveStatusStale;
+            const label = getLiveStatusLabel(status, stale);
+            const title = latest ? latest.title : channel.liveTitle;
             return (
               <li className="pad-channel" key={channel.id}>
                 <button className="pad-channel-main" type="button" onClick={() => onPlay(activeSlot, channel)}>
-                  <i className="pad-channel-state" data-status={status} aria-label={status === 'live' ? '直播中' : status === 'replay' ? '回放中' : status === 'offline' ? '离线' : '未知'} />
+                  <i className="pad-channel-state" data-status={stale ? 'unknown' : status} aria-label={label} />
                   <span className="pad-channel-copy">
                     <strong>{channel.name}</strong>
-                    <span><b>{PLATFORMS[channel.platform].shortName}</b>{title && ` · ${title}`}</span>
+                    <span><b>{PLATFORMS[channel.platform].shortName}</b>{(stale || status === 'unknown') && ` · ${label}`}{title && ` · ${title}`}</span>
                   </span>
                 </button>
                 <div className="pad-channel-actions">

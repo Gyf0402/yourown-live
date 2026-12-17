@@ -148,6 +148,39 @@ interface DouyuBetardRoom {
   cate_name?: string;
 }
 
+// 有些平台同一字段会返回数字或数字字符串。空值和未知状态不能当成下播。
+function statusCode(value: unknown): number | undefined {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value);
+  return undefined;
+}
+
+function huyaStatus(data?: { liveStatus?: string; realLiveStatus?: string }): LiveRoomStatus['status'] {
+  switch (String(data?.liveStatus || data?.realLiveStatus || '').trim().toUpperCase()) {
+    case 'ON': return 'live';
+    case 'REPLAY': return 'replay';
+    case 'OFF': return 'offline';
+    default: return 'unknown';
+  }
+}
+
+function douyuStatus(room: DouyuBetardRoom): LiveRoomStatus['status'] {
+  switch (statusCode(room.show_status)) {
+    case 1: return statusCode(room.videoLoop) === 1 ? 'replay' : 'live';
+    case 2: return 'offline';
+    default: return 'unknown';
+  }
+}
+
+function bilibiliStatus(value: unknown): LiveRoomStatus['status'] {
+  switch (statusCode(value)) {
+    case 0: return 'offline';
+    case 1: return 'live';
+    case 2: return 'replay';
+    default: return 'unknown';
+  }
+}
+
 export async function withRequestDeadline<T>(
   timeoutMs: number,
   request: (signal: AbortSignal) => Promise<T>,
@@ -186,7 +219,7 @@ async function fetchDouyuBetard(
             headers: { 'User-Agent': DESKTOP_UA, Referer: `https://www.douyu.com/${rid}`, ...extraHeaders },
             signal,
           });
-      return await resp.text();
+      return resp.ok ? await resp.text() : '';
     }, parentSignal);
     if (!text.trim().startsWith('{')) return null;
     const json = JSON.parse(text) as { room?: DouyuBetardRoom; game?: { tag_name?: string } };
@@ -503,7 +536,7 @@ async function extractHuya(
 
   const json = await readPlatformResponse(
     `https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=${encodeURIComponent(numericRid)}`,
-    r => r.json(),
+    async r => r.ok ? r.json() : null,
     {
       headers: {
         'User-Agent': MOBILE_UA,
@@ -515,6 +548,7 @@ async function extractHuya(
     message?: string;
     data?: {
       liveStatus?: string;
+      realLiveStatus?: string;
       profileInfo?: { nick?: string };
       liveData?: { introduction?: string; nick?: string; gameFullName?: string };
       stream?: {
@@ -531,19 +565,20 @@ async function extractHuya(
   const anchorName = data?.profileInfo?.nick || data?.liveData?.nick;
   const category = data?.liveData?.gameFullName?.trim() || undefined;
 
-  if (!data || data.liveStatus !== 'ON') {
+  const state = huyaStatus(data);
+  if (!data || state !== 'live') {
     return {
       ok: false,
       platform: 'huya',
       roomId: req.roomId,
-      status: 'offline',
+      status: state === 'unknown' ? 'error' : 'offline',
       title,
       anchorName,
       category,
       referer,
       qualities: [],
       lines: [],
-      error: '主播暂未开播',
+      error: state === 'unknown' ? '未获取到虎牙直播状态，请稍后重试' : '主播暂未开播',
     };
   }
 
@@ -1264,7 +1299,7 @@ async function extractBilibili(
   let firstPlayEnvelope = await fetchBiliPlayInfo(targetQn);
   // A preview is optional. Retry a rejected quality parameter once with the regular SDR
   // request, without doubling timeouts, login challenges or confirmed offline responses.
-  if (previewQn && infoData?.live_status === 1 && firstPlayEnvelope?.code === -400) {
+  if (previewQn && bilibiliStatus(infoData?.live_status) === 'live' && firstPlayEnvelope?.code === -400) {
     targetQn = '400';
     firstPlayEnvelope = await fetchBiliPlayInfo(targetQn);
   }
@@ -1273,12 +1308,12 @@ async function extractBilibili(
   const title = infoData?.title;
   const uid = playData?.uid ?? infoData?.uid ?? cachedRid?.uid;
   const playFailed = !playData || (firstPlayEnvelope?.code !== undefined && firstPlayEnvelope.code !== 0);
-  const liveStatus = (playFailed ? undefined : playData?.live_status) ?? infoData?.live_status;
+  const liveStatus = bilibiliStatus((playFailed ? undefined : playData?.live_status) ?? infoData?.live_status);
 
   // 只有可信的非直播状态才能结束正在播放的流，接口异常或状态缺失均可重试。
-  if (playFailed || liveStatus !== 1) {
+  if (playFailed || liveStatus !== 'live') {
     const anchorName = await getBilibiliAnchorName(uid);
-    const offline = liveStatus === 0 || liveStatus === 2;
+    const offline = liveStatus === 'offline' || liveStatus === 'replay';
     return {
       ok: false,
       platform: 'bilibili',
@@ -1605,7 +1640,7 @@ async function extractDouyu(
   const anchorName = roomInfo?.nickname;
   const category = (roomInfo?.second_lvl_name || roomInfo?.cate_name || '').trim() || undefined;
 
-  if (roomInfo && roomInfo.show_status !== 1) {
+  if (roomInfo && douyuStatus(roomInfo) === 'offline') {
     return {
       ok: false,
       platform: 'douyu',
@@ -1843,11 +1878,7 @@ function buildDouyinEnterUrl(webRid: string): string {
   return `https://live.douyin.com/webcast/room/web/enter/?${query}&a_bogus=${encodeURIComponent(aBogus)}`;
 }
 
-async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResult> {
-  const referer = `https://live.douyin.com/${req.roomId}`;
-  const supportsHevc = Boolean(req.supportedCodecs?.hevcFlv ?? req.supportsHevc);
-  const supportsAv1 = Boolean(req.supportedCodecs?.av1Flv);
-
+async function fetchDouyinRoom(roomId: string, timeoutMs: number) {
   type DouyinEnterResponse = {
     status_code?: number;
     data?: {
@@ -1859,6 +1890,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
       data?: Array<{
         status?: number;
         title?: string;
+        owner?: { nickname?: string };
         stream_url?: {
           flv_pull_url?: Record<string, string>;
           hls_pull_url_map?: Record<string, string>;
@@ -1883,30 +1915,43 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     };
   };
 
-  const fetchEnterJson = async (forceRefresh: boolean): Promise<DouyinEnterResponse | null> => {
+  const query = async (forceRefresh: boolean) => {
     const cookieHeader = await getDouyinCookieHeader(forceRefresh);
-    const text = await readPlatformResponse(buildDouyinEnterUrl(req.roomId), r => r.text(), {
+    const json = await readPlatformResponse(buildDouyinEnterUrl(roomId), async r => {
+      if (!r.ok) throw new Error(`抖音房间信息请求失败（HTTP ${r.status}）`);
+      return r.json().catch(() => null) as Promise<DouyinEnterResponse | null>;
+    }, {
+      timeoutMs,
       headers: {
         'User-Agent': DOUYIN_WEB_UA,
-        Referer: referer,
+        Referer: `https://live.douyin.com/${roomId}`,
+        Accept: 'application/json, text/plain, */*',
         Cookie: cookieHeader,
       },
     });
-    const raw = text.trim();
-    if (!raw || !raw.startsWith('{')) return null;
-    try {
-      const parsed = JSON.parse(raw) as DouyinEnterResponse;
-      return parsed && typeof parsed === 'object' ? parsed : null;
-    } catch {
-      return null;
-    }
+    const data = json?.data;
+    const room = data?.data?.[0];
+    const state = statusCode(room?.status);
+    if (!data || !room || (json.status_code !== undefined && statusCode(json.status_code) !== 0) ||
+        (state !== 2 && state !== 4)) return null;
+    const map = data.partition_road_map;
+    return {
+      room,
+      status: state === 2 ? 'live' as const : 'offline' as const,
+      anchorName: data.user?.nickname || room.owner?.nickname,
+      category: (map?.sub_partition?.title || map?.partition?.title || '').trim() || undefined,
+    };
   };
+  // 只有空响应或状态不完整时才刷新一次匿名会话，HTTP 错误和超时不重复等待。
+  return (await query(false)) ?? query(true);
+}
 
-  let json = await fetchEnterJson(false);
-  if (!json?.data) {
-    json = await fetchEnterJson(true);
-  }
-  if (!json?.data) {
+async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResult> {
+  const referer = `https://live.douyin.com/${req.roomId}`;
+  const supportsHevc = Boolean(req.supportedCodecs?.hevcFlv ?? req.supportsHevc);
+  const supportsAv1 = Boolean(req.supportedCodecs?.av1Flv);
+  const info = await fetchDouyinRoom(req.roomId, 7000);
+  if (!info) {
     return {
       ok: false,
       platform: 'douyin',
@@ -1919,17 +1964,9 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     };
   }
 
-  const room = json?.data?.data?.[0];
-  const title = room?.title;
-  const anchorName = json?.data?.user?.nickname;
-  const category =
-    (
-      json?.data?.partition_road_map?.sub_partition?.title ||
-      json?.data?.partition_road_map?.partition?.title ||
-      ''
-    ).trim() || undefined;
-
-  if (!room || room.status !== 2) {
+  const { room, anchorName, category } = info;
+  const title = room.title;
+  if (info.status === 'offline') {
     return {
       ok: false,
       platform: 'douyin',
@@ -3262,7 +3299,7 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
         const numericRid = await resolveHuyaNumericRid(item.roomId);
         const json = await readPlatformResponse(
           `https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=${encodeURIComponent(numericRid)}`,
-          r => r.json(),
+          async r => r.ok ? r.json() : null,
           {
             timeoutMs: 8500,
             headers: {
@@ -3280,9 +3317,7 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
         };
         const d = json?.data;
         if (!d) return { status: 'unknown', roomId: item.roomId, checkedAt };
-        const rawState = String(d.liveStatus || d.realLiveStatus || '').toUpperCase();
-        const status =
-          rawState === 'ON' ? 'live' : rawState === 'REPLAY' ? 'replay' : 'offline';
+        const status = huyaStatus(d);
         return {
           status,
           roomId: item.roomId,
@@ -3296,12 +3331,7 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
       case 'douyu': {
         const { room } = await resolveDouyuRealRidInternal(item.roomId);
         if (!room) return { status: 'unknown', roomId: item.roomId, checkedAt };
-        const status =
-          room.show_status === 1
-            ? room.videoLoop === 1
-              ? 'replay'
-              : 'live'
-            : 'offline';
+        const status = douyuStatus(room);
         return {
           status,
           roomId: item.roomId,
@@ -3315,7 +3345,7 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
       case 'bilibili': {
         const json = await readPlatformResponse(
           `https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${encodeURIComponent(item.roomId)}`,
-          r => r.json(),
+          async r => r.ok ? r.json() : null,
           {
             headers: {
               'User-Agent': DESKTOP_UA,
@@ -3335,8 +3365,7 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
         };
         const info = json?.data;
         if (json?.code !== 0 || !info) return { status: 'unknown', roomId: item.roomId, checkedAt };
-        const status =
-          info.live_status === 1 ? 'live' : info.live_status === 2 ? 'replay' : 'offline';
+        const status = bilibiliStatus(info.live_status);
         const anchorName = await getBilibiliAnchorName(info.uid);
         return {
           status,
@@ -3353,57 +3382,14 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
           return { status: 'unknown', roomId: item.roomId, checkedAt };
         }
 
-        const queryEnter = async (forceRefreshCookie: boolean) => {
-          const cookieHeader = await getDouyinCookieHeader(forceRefreshCookie);
-          const text = await readPlatformResponse(
-            buildDouyinEnterUrl(item.roomId),
-            r => r.text(),
-            {
-              timeoutMs: 5500,
-              headers: {
-                'User-Agent': DOUYIN_WEB_UA,
-                Referer: `https://live.douyin.com/${item.roomId}`,
-                Accept: 'application/json, text/plain, */*',
-                Cookie: cookieHeader,
-              },
-            }
-          );
-          if (!text.trim()) return null;
-          return JSON.parse(text) as {
-            data?: {
-              partition_road_map?: {
-                partition?: { title?: string };
-                sub_partition?: { title?: string };
-              };
-              data?: Array<{
-                status?: number;
-                title?: string;
-                owner?: { nickname?: string };
-              }>;
-              user?: { nickname?: string };
-            };
-          };
-        };
-
-        let parsed = await queryEnter(false).catch(() => null);
-        if (!parsed) {
-          parsed = await queryEnter(true).catch(() => null);
-        }
-        if (!parsed?.data) return { status: 'unknown', roomId: item.roomId, checkedAt };
-        const room = parsed.data.data?.[0];
-        const status = room?.status === 2 ? 'live' : 'offline';
-        const category =
-          (
-            parsed.data.partition_road_map?.sub_partition?.title ||
-            parsed.data.partition_road_map?.partition?.title ||
-            ''
-          ).trim() || undefined;
+        const info = await fetchDouyinRoom(item.roomId, 5500);
+        if (!info) return { status: 'unknown', roomId: item.roomId, checkedAt };
         return {
-          status,
+          status: info.status,
           roomId: item.roomId,
-          anchorName: parsed.data.user?.nickname || room?.owner?.nickname,
-          title: room?.title,
-          category,
+          anchorName: info.anchorName,
+          title: info.room.title,
+          category: info.category,
           checkedAt,
         };
       }
@@ -3476,7 +3462,7 @@ async function checkBilibiliStatusesBatch(
         .join('&');
       const json = await readPlatformResponse(
         `https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?req_biz=web_room_componet&${qs}`,
-        r => r.json(),
+        async r => r.ok ? r.json() : null,
         {
           headers: {
             'User-Agent': DESKTOP_UA,
@@ -3517,7 +3503,8 @@ async function checkBilibiliStatusesBatch(
       for (const item of validChunk) {
         const key = item.roomId.trim();
         const info = byRoomIds[key] || byShortId.get(key);
-        if (!info) {
+        const status = bilibiliStatus(info?.live_status);
+        if (!info || status === 'unknown') {
           fallback.push(item);
           continue;
         }
@@ -3530,8 +3517,6 @@ async function checkBilibiliStatusesBatch(
             uid: info.uid,
           });
         }
-        const status =
-          info.live_status === 1 ? 'live' : info.live_status === 2 ? 'replay' : 'offline';
         results[item.id] = {
           status,
           roomId: item.roomId,

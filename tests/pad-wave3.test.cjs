@@ -1244,7 +1244,7 @@ test('斗鱼房号解析的正文和整体准备都有截止时间，超时后�
   });
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url === 'https://www.douyu.com/betard/hung') {
-      return { text: () => { reading.resolve(init.signal); return new Promise(() => {}); } };
+      return { ok: true, text: () => { reading.resolve(init.signal); return new Promise(() => {}); } };
     }
     if (url === 'https://m.douyu.com/hung') return new Response('');
     if (url === 'https://www.douyu.com/betard/2288') {

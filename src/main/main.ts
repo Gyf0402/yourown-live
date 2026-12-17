@@ -2178,7 +2178,6 @@ app.whenReady().then(async () => {
   const refreshLiveStatuses = (ids?: string[]) => liveStatuses.refresh(
     ids ?? stateAuthority?.getState().channels.map(ch => ch.id) ?? []
   );
-  let padRefreshTimer: NodeJS.Timeout | undefined;
   castServer = new CastServer({
     resolveLiveInputRestricted: resolveShortLiveInputRestricted,
     applyLibraryOperation,
@@ -2204,16 +2203,7 @@ app.whenReady().then(async () => {
     danmakuManager,
     watchStatsTracker: mainWatchStatsTracker,
     onStatusChanged: (status) => {
-      const online = status.listening && status.pairedDevices.some(d => d.role === 'pad' && d.connected);
-      if (online && !padRefreshTimer) {
-        padRefreshTimer = setInterval(() => {
-          void liveStatuses.refreshStale(60_000);
-        }, 5_000);
-        padRefreshTimer.unref();
-      } else if (!online) {
-        clearInterval(padRefreshTimer);
-        padRefreshTimer = undefined;
-      }
+      liveStatuses.updateReceiverPolling(status);
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('livehub:cast-status', status);
       }
