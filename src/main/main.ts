@@ -53,13 +53,17 @@ import type {
   PersistedState,
   PlatformId,
   ResolvedLiveInput,
+  HotUpdateDownloadOptions,
   UpdateDownloadOptions,
+  UpdateDownloadProgress,
   WatchStatsSaveOptions,
   WatchStatsStore,
   WindowBounds,
 } from '../shared/types';
 import { WatchStatsTracker } from '../shared/watch-stats-tracker';
 import { finishStateSaveForQuit, StatePersistence } from './state-persistence';
+import { getHotUpdateRuntimeInfo, notifyHotUpdateHealthy } from './hot-update-runtime';
+import { PreparedHotUpdateError, readHotUpdateState } from './hot-update-store';
 import { MiniWindowController } from './mini-window-controller';
 import { projectPadAuthSummary } from './pad-projection';
 import { CastServer } from './cast-server';
@@ -88,7 +92,11 @@ import {
   runHybridDanmakuBenchmark,
 } from './native-core';
 import {
+  applyStagedHotUpdate,
   cancelActiveUpdateDownload,
+  cleanStaleUpdateDownloads,
+  downloadAndStageHotUpdate,
+  rollbackActiveHotUpdate,
   checkForAppUpdates,
   downloadUpdateAsset,
   installDownloadedUpdate,
@@ -235,12 +243,7 @@ mainWatchStatsTracker.subscribeRealtime(() => {
   emitWatchStatsSnapshotToRenderer(false);
 });
 
-const gotSingleInstanceLock = app.requestSingleInstanceLock();
-if (!gotSingleInstanceLock) {
-  app.exit(0);
-}
-
-app.on('second-instance', showMainWindow);
+app.on('second-instance', () => { if (!isQuitting) showMainWindow(); });
 
 function getStateFilePath(): string {
   return path.join(app.getPath('userData'), 'livehub-state.json');
@@ -1335,9 +1338,10 @@ function validateSavedBounds(saved?: WindowBounds): WindowBounds {
   return { width, height, isMaximized: Boolean(saved.isMaximized) };
 }
 
-async function shutdownAndExit(): Promise<void> {
+async function shutdownAndExit(options?: { relaunch?: boolean }): Promise<void> {
   if (isQuitting) return;
   isQuitting = true;
+  getHotUpdateRuntimeInfo().cancelStartupAttempt?.();
   statePersistence.pauseRetries();
   void cancelActiveUpdateDownload();
 
@@ -1461,6 +1465,10 @@ async function shutdownAndExit(): Promise<void> {
   }
   mainWindow = null;
 
+  if (options?.relaunch) {
+    app.releaseSingleInstanceLock();
+    app.relaunch();
+  }
   app.exit(0);
 }
 
@@ -1525,6 +1533,12 @@ function configureApplicationMenu(): void {
       label: app.name,
       submenu: [
         { role: 'about' },
+        { label: '检查更新...', click: () => {
+          showMainWindow();
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('livehub:menu-check-updates');
+          }
+        } },
         { label: '在 GitHub Releases 查看更新', click: () => void openReleasePage() },
         { type: 'separator' },
         { role: 'hide' },
@@ -1738,7 +1752,10 @@ function createMainWindow(initialState: PersistedState): void {
     }
   );
 
-  mainWindow.webContents.on('render-process-gone', () => {
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (!isQuitting && details && details.reason !== 'clean-exit') {
+      getHotUpdateRuntimeInfo().reportStartupFailure?.(`主窗口渲染进程异常退出（${details.reason}，退出码 ${details.exitCode}）`);
+    }
     invalidateMainFrameSends();
     mainWatchStatsTracker.clearInactiveSlotsFrom(0);
     danmakuManager.releaseDesktopLeases();
@@ -1764,16 +1781,16 @@ function createMainWindow(initialState: PersistedState): void {
     }
   });
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  const devServerUrl = getHotUpdateRuntimeInfo().isHotUpdated ? undefined : process.env.VITE_DEV_SERVER_URL;
   if (devServerUrl) {
     void mainWindow.loadURL(devServerUrl).catch((err) => {
       console.error('[YourOwn Live] loadURL failed:', err);
     });
   } else {
     void mainWindow
-      .loadFile(path.join(__dirname, '../../dist/index.html'))
+      .loadURL(pathToFileURL(path.join(__dirname, '../../dist/index.html')).href)
       .catch((err) => {
-        console.error('[YourOwn Live] loadFile failed:', err);
+        console.error('[YourOwn Live] loadURL failed:', err);
       });
   }
 }
@@ -2123,6 +2140,15 @@ function configureDirectStreamNetworking(): void {
 }
 
 app.whenReady().then(async () => {
+  const runtime = getHotUpdateRuntimeInfo();
+  await cleanStaleUpdateDownloads();
+  recordDiagnostic('info', 'system', runtime.isHotUpdated
+    ? `当前运行 v${runtime.effectiveVersion}（热更新，基座 v${runtime.baseVersion}）`
+    : `当前运行 v${runtime.effectiveVersion}`);
+  if (runtime.lastRollback) {
+    const { fromVersion, toVersion, reason } = runtime.lastRollback;
+    recordDiagnostic('warn', 'system', `热更新回滚 v${fromVersion} → ${toVersion === 'builtin' ? '内置版本' : 'v' + toVersion}（${reason}）`);
+  }
   getNativeCore();
   configureLiveSession();
   configureDirectStreamNetworking();
@@ -2172,7 +2198,7 @@ app.whenReady().then(async () => {
     refreshLiveStatuses,
     getAuthSummary: async () => projectPadAuthSummary(await computeAuthStatus()),
     distDir: path.join(__dirname, '../../dist'),
-    getDevServerUrl: () => (app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL),
+    getDevServerUrl: () => (app.isPackaged || runtime.isHotUpdated ? undefined : process.env.VITE_DEV_SERVER_URL),
     getPersistedState: () => stateAuthority?.getState() ?? lastSavedState ?? initialState,
     resolveStream: async (req) => {
       const liveSession = session.fromPartition(LIVEHUB_PARTITION);
@@ -3057,13 +3083,22 @@ async function resolveShortLiveInputRestricted(
     clearDiagnostics();
   });
 
-  ipcMain.handle('livehub:get-app-info', () => ({
-    version: app.getVersion(),
-    electron: process.versions.electron,
-    chrome: process.versions.chrome,
-    userDataPath: app.getPath('userData'),
-    rustCore: getRustCoreStatus(),
-  }));
+  ipcMain.handle('livehub:get-app-info', () => {
+    const { effectiveVersion, baseVersion, isHotUpdated, lastRollback, hotUpdatesRoot } = getHotUpdateRuntimeInfo();
+    let stagedHotUpdateVersion: string | undefined;
+    try {
+      const state = readHotUpdateState(hotUpdatesRoot);
+      stagedHotUpdateVersion = state.stagedVersion ?? (state.pendingAttempts === 0 ? state.pendingVersion : undefined);
+    } catch {
+      // 状态目录不可读时仍可显示基座信息。
+    }
+    return {
+      version: effectiveVersion, baseVersion, isHotUpdated, stagedHotUpdateVersion,
+      lastHotUpdateRollback: lastRollback,
+      electron: process.versions.electron, chrome: process.versions.chrome,
+      userDataPath: app.getPath('userData'), rustCore: getRustCoreStatus(),
+    };
+  });
 
   let coreBenchInFlight = false;
   ipcMain.handle('livehub:run-core-benchmark', async (event, iterations?: number) => {
@@ -3090,27 +3125,50 @@ async function resolveShortLiveInputRestricted(
     return checkForAppUpdates();
   });
 
-  ipcMain.handle(
-    'livehub:download-update',
-    async (_event, url: string, fileName: string, options?: UpdateDownloadOptions) => {
-      return downloadUpdateAsset(
-        url,
-        fileName,
-        (progress) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('livehub:update-download-progress', progress);
-          }
-        },
-        options
-      );
-    }
-  );
+  const isMainFrame = (event: Electron.IpcMainInvokeEvent) => mainWindow &&
+    event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame;
 
-  ipcMain.handle('livehub:cancel-update-download', async () => {
+  const sendDownloadProgress = (progress: UpdateDownloadProgress) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('livehub:update-download-progress', progress);
+    }
+  };
+
+  ipcMain.handle('livehub:download-update', (event, url: string, fileName: string, options?: UpdateDownloadOptions) => {
+    if (!isMainFrame(event) || isQuitting) return { ok: false, error: '当前窗口无法下载更新' };
+    return downloadUpdateAsset(url, fileName, sendDownloadProgress, options);
+  });
+
+  ipcMain.handle('livehub:download-hot-update', (event, options: HotUpdateDownloadOptions) => {
+    if (!isMainFrame(event) || isQuitting || !options) return { ok: false, error: '当前窗口无法下载热更新' };
+    return downloadAndStageHotUpdate(options, sendDownloadProgress);
+  });
+  const relaunch = () => { void shutdownAndExit({ relaunch: true }); };
+  function runHotUpdateAction(event: Electron.IpcMainInvokeEvent, action: () => void) {
+    if (!isMainFrame(event) || isQuitting) return { ok: false, error: '当前窗口无法执行热更新操作' };
+    try {
+      action();
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, notReady: error instanceof PreparedHotUpdateError,
+        error: error instanceof Error ? error.message : '热更新操作失败' };
+    }
+  }
+  ipcMain.handle('livehub:apply-hot-update', (event, version: string) =>
+    runHotUpdateAction(event, () => applyStagedHotUpdate(version, relaunch)));
+  ipcMain.handle('livehub:rollback-hot-update', (event) =>
+    runHotUpdateAction(event, () => rollbackActiveHotUpdate(relaunch)));
+  ipcMain.handle('livehub:confirm-hot-update-healthy', (event) => {
+    if (isMainFrame(event)) notifyHotUpdateHealthy();
+  });
+
+  ipcMain.handle('livehub:cancel-update-download', async (event) => {
+    if (!isMainFrame(event)) return;
     await cancelActiveUpdateDownload();
   });
 
-  ipcMain.handle('livehub:install-downloaded-update', async (_event, filePath: string) => {
+  ipcMain.handle('livehub:install-downloaded-update', async (event, filePath: string) => {
+    if (!isMainFrame(event) || isQuitting) return { ok: false, error: '当前窗口无法安装更新' };
     return installDownloadedUpdate(filePath, () => {
       void shutdownAndExit();
     });

@@ -67,6 +67,7 @@ interface TopBarProps {
   onOpenCastModal: () => void;
   onOpenLoginModal: () => void;
   availableUpdateVersion?: string | null;
+  stagedHotUpdateVersion?: string | null;
   onOpenUpdateModal: () => void;
 }
 
@@ -151,6 +152,7 @@ export function TopBar({
   onOpenCastModal,
   onOpenLoginModal,
   availableUpdateVersion,
+  stagedHotUpdateVersion,
   onOpenUpdateModal,
 }: TopBarProps) {
   const loggedInCount = PLATFORM_LIST.filter((p) => authStatus[p.id]?.loggedIn).length;
@@ -442,10 +444,12 @@ export function TopBar({
           <button
             className="update-available-pill"
             onClick={onOpenUpdateModal}
-            title={`发现新版本 v${availableUpdateVersion}，点击查看更新日志并一键下载安装`}
+            title={availableUpdateVersion === stagedHotUpdateVersion
+              ? `v${availableUpdateVersion} 已校验并准备好，点击查看并重启应用`
+              : `发现新版本 v${availableUpdateVersion}，点击查看更新详情`}
           >
             <ArrowUpCircle size={14} />
-            <span>v{availableUpdateVersion}</span>
+            <span>v{availableUpdateVersion}{availableUpdateVersion === stagedHotUpdateVersion ? ' · 重启更新' : ''}</span>
           </button>
         )}
 

@@ -31,6 +31,7 @@ import {
   type MiniAudioOverride,
 } from '../shared/mini-window';
 import type {
+  AppInfo,
   AppSettings,
   AppUpdateCheckResult,
   AuthStatusMap,
@@ -56,6 +57,7 @@ import type {
   PlatformId,
   SplitRatios,
   ThemeMode,
+  UpdateDownloadProgress,
 } from '../shared/types';
 import { CastModal } from './components/CastModal';
 import type { PaneRoomBinding } from './components/LivePane';
@@ -63,7 +65,7 @@ import { LoginModal } from './components/LoginModal';
 import { Sidebar } from './components/Sidebar';
 import { SplitGrid } from './components/SplitGrid';
 import { TopBar } from './components/TopBar';
-import { UpdateModal } from './components/UpdateModal';
+import { readStoredChannel, UpdateModal, type CompletedFullAsset } from './components/UpdateModal';
 import { WatchStatsModal } from './components/WatchStatsModal';
 import { watchStatsTracker } from './watch-stats-tracker';
 import appIconUrl from './assets/app-icon.png';
@@ -176,7 +178,20 @@ export function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const checkingUpdateRef = useRef(false);
+  const checkingUpdateRef = useRef<Promise<AppUpdateCheckResult | null> | null>(null);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [stagedHotUpdateVersion, setStagedHotUpdateVersion] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress>({
+    phase: 'idle', percent: 0, downloadedBytes: 0, totalBytes: 0, speedBytesPerSec: 0,
+  });
+  const [completedFullAsset, setCompletedFullAsset] = useState<CompletedFullAsset | null>(null);
+  const [autoStageRetry, setAutoStageRetry] = useState(0);
+  const autoStageInFlight = useRef(false);
+  const autoStageMounted = useRef(false);
+  const autoStageTimer = useRef<number | undefined>(undefined);
+  const attemptedHotVersions = useRef(new Set<string>());
+  const cancelledHotVersions = useRef(new Set<string>());
+  const hotUpdateHealthSent = useRef(false);
   const [hydrated, setHydrated] = useState(false);
   const [stateWriteFailed, setStateWriteFailed] = useState(false);
   const [stateReadOnly, setStateReadOnly] = useState(false);
@@ -1625,23 +1640,74 @@ export function App() {
     }));
   }, []);
 
-  const handleCheckUpdate = useCallback(async (): Promise<AppUpdateCheckResult | null> => {
-    if (checkingUpdateRef.current || typeof window.livehub?.checkForUpdates !== 'function') {
-      return null;
-    }
-    checkingUpdateRef.current = true;
+  const handleCheckUpdate = useCallback((): Promise<AppUpdateCheckResult | null> => {
+    if (checkingUpdateRef.current) return checkingUpdateRef.current;
+    if (typeof window.livehub?.checkForUpdates !== 'function') return Promise.resolve(null);
     setCheckingUpdate(true);
-    try {
-      const res = await window.livehub.checkForUpdates();
-      setUpdateInfo(res);
-      return res;
-    } catch {
-      return null;
-    } finally {
-      checkingUpdateRef.current = false;
+    const pending = window.livehub.checkForUpdates().then((result) => {
+      setUpdateInfo(result);
+      return result;
+    }).catch(() => {
+      const result = { ok: false, currentVersion: '', hasUpdate: false, releaseUrl: '', error: '无法连接更新服务' };
+      setUpdateInfo(result);
+      return result;
+    }).finally(() => {
+      checkingUpdateRef.current = null;
       setCheckingUpdate(false);
-    }
+    });
+    checkingUpdateRef.current = pending;
+    return pending;
   }, []);
+
+  const markHotUpdateReady = useCallback((version: string) => {
+    setStagedHotUpdateVersion(version);
+    setUpdateInfo((previous) => previous?.latestVersion === version && previous.hotUpdate
+      ? { ...previous, hotUpdate: { ...previous.hotUpdate, alreadyStaged: true } }
+      : previous);
+  }, []);
+
+  const openUpdateModal = useCallback(() => {
+    setLoginModalOpen(false);
+    setCastModalOpen(false);
+    setWatchStatsModalOpen(false);
+    setUpdateModalOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated || splashStage !== 'gone' || hotUpdateHealthSent.current) return;
+    hotUpdateHealthSent.current = true;
+    void window.livehub?.confirmHotUpdateHealthy?.().catch(() => {});
+  }, [hydrated, splashStage]);
+
+  useEffect(() => {
+    let disposed = false;
+    void window.livehub?.getAppInfo?.().then((info) => {
+      if (disposed) return;
+      setAppInfo(info);
+      if (info.stagedHotUpdateVersion) setStagedHotUpdateVersion((prior) => prior ?? info.stagedHotUpdateVersion!);
+    }).catch(() => {});
+    const unsubscribe = window.livehub?.onUpdateDownloadProgress?.((progress) => {
+      setUpdateProgress(progress);
+      if (progress.mode === 'full' && progress.phase === 'completed' && progress.filePath && progress.fileName) {
+        setCompletedFullAsset({ filePath: progress.filePath, fileName: progress.fileName, verifiedSha256: progress.verifiedSha256 });
+      }
+      if (progress.mode === 'hot' && progress.phase === 'cancelled' && progress.targetVersion) {
+        cancelledHotVersions.current.add(progress.targetVersion);
+      }
+      if (progress.mode === 'hot' && progress.phase === 'completed' && progress.readyVersion) {
+        markHotUpdateReady(progress.readyVersion);
+      }
+    });
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [markHotUpdateReady]);
+
+  useEffect(() => window.livehub?.onMenuCheckUpdates?.(() => {
+    openUpdateModal();
+    void handleCheckUpdate();
+  }), [handleCheckUpdate, openUpdateModal]);
 
   const handleIgnoreUpdateVersion = useCallback((version: string) => {
     setSettings((prev) => ({ ...prev, ignoredUpdateVersion: version }));
@@ -1702,21 +1768,64 @@ export function App() {
     castStatus?.activeTvDevice?.latencySec,
   ]);
 
-  // Silent background update check shortly after launch (never blocks startup or pops up abruptly)
   useEffect(() => {
-    if (isMac || !hydrated || typeof window.livehub?.checkForUpdates !== 'function') return;
-    const timer = window.setTimeout(() => {
-      void handleCheckUpdate();
-    }, 5000);
+    if (!hydrated || typeof window.livehub?.checkForUpdates !== 'function') return;
+    const timer = window.setTimeout(() => void handleCheckUpdate(), 5000);
     return () => window.clearTimeout(timer);
   }, [hydrated, handleCheckUpdate]);
 
-  const availableUpdateVersion =
-    !isMac && updateInfo?.hasUpdate &&
-    updateInfo.latestVersion &&
-    updateInfo.latestVersion !== settings.ignoredUpdateVersion
-      ? updateInfo.latestVersion
-      : null;
+  useEffect(() => {
+    autoStageMounted.current = true;
+    return () => {
+      autoStageMounted.current = false;
+      window.clearTimeout(autoStageTimer.current);
+    };
+  }, []);
+
+  const updateDownloadBusy = updateProgress.phase === 'downloading' ||
+    updateProgress.phase === 'verifying' || updateProgress.phase === 'extracting';
+
+  useEffect(() => {
+    window.clearTimeout(autoStageTimer.current);
+    const hot = updateInfo?.hotUpdate;
+    const version = updateInfo?.latestVersion;
+    if (!hydrated || !settings.autoDownloadHotUpdate || !version || !hot?.eligible ||
+        !hot.bundle?.sha256 || hot.alreadyStaged || hot.suppressedAutoDownload || hot.failedPreviously ||
+        version === stagedHotUpdateVersion || version === settings.ignoredUpdateVersion ||
+        attemptedHotVersions.current.has(version) || cancelledHotVersions.current.has(version) ||
+        updateDownloadBusy || autoStageInFlight.current) return;
+
+    autoStageInFlight.current = true;
+    void window.livehub.downloadHotUpdate({
+      bundleUrl: hot.bundle.url, expectedSha256: hot.bundle.sha256, targetVersion: version,
+      mode: 'stage', channel: readStoredChannel(),
+    }).then((result) => {
+      if (result.busy) return;
+      if (result.cancelled) cancelledHotVersions.current.add(version);
+      else attemptedHotVersions.current.add(version);
+      if (result.ok && result.readyVersion) markHotUpdateReady(result.readyVersion);
+    }).catch(() => {
+      attemptedHotVersions.current.add(version);
+    }).finally(() => {
+      autoStageInFlight.current = false;
+      if (autoStageMounted.current) {
+        autoStageTimer.current = window.setTimeout(() => setAutoStageRetry((value) => value + 1), 750);
+      }
+    });
+  }, [hydrated, settings.autoDownloadHotUpdate, settings.ignoredUpdateVersion,
+    updateInfo, stagedHotUpdateVersion, markHotUpdateReady, autoStageRetry, updateDownloadBusy]);
+
+  const clearStagedHotUpdate = useCallback((version: string) => {
+    attemptedHotVersions.current.add(version);
+    setStagedHotUpdateVersion((current) => current === version ? null : current);
+    setUpdateInfo((previous) => previous?.latestVersion === version && previous.hotUpdate
+      ? { ...previous, hotUpdate: { ...previous.hotUpdate, alreadyStaged: false } }
+      : previous);
+  }, []);
+
+  const availableUpdateVersion = updateInfo?.hasUpdate && updateInfo.latestVersion &&
+    updateInfo.latestVersion !== settings.ignoredUpdateVersion ? updateInfo.latestVersion
+      : stagedHotUpdateVersion !== settings.ignoredUpdateVersion ? stagedHotUpdateVersion : null;
 
   // Global keyboard shortcuts: 1-4 solo, P mini-window, M mute active, R reload active, Tab cycle pane, Esc restore/close
   useEffect(() => {
@@ -1955,11 +2064,8 @@ export function App() {
           setLoginModalOpen(true);
         }}
         availableUpdateVersion={availableUpdateVersion}
-        onOpenUpdateModal={() => {
-          setLoginModalOpen(false);
-          setCastModalOpen(false);
-          setUpdateModalOpen(true);
-        }}
+        stagedHotUpdateVersion={stagedHotUpdateVersion}
+        onOpenUpdateModal={openUpdateModal}
       />
 
       {stateWriteFailed && (
@@ -2078,10 +2184,12 @@ export function App() {
           updateInfo={updateInfo}
           checkingUpdate={checkingUpdate}
           onCheckUpdate={handleCheckUpdate}
-          onOpenUpdateModal={() => {
-            setLoginModalOpen(false);
-            setUpdateModalOpen(true);
-          }}
+          onOpenUpdateModal={openUpdateModal}
+          appInfo={appInfo}
+          autoDownloadHotUpdate={Boolean(settings.autoDownloadHotUpdate)}
+          onAutoDownloadHotUpdateChange={(enabled) =>
+            setSettings((previous) => ({ ...previous, autoDownloadHotUpdate: enabled }))
+          }
           onClose={() => setLoginModalOpen(false)}
           onUpdateBossKey={handleUpdateBossKey}
           onRefreshAuth={handleRefreshAuth}
@@ -2154,9 +2262,15 @@ export function App() {
         </div>
       )}
 
-      {!isMac && updateModalOpen && updateInfo && (
+      {updateModalOpen && (
         <UpdateModal
-          updateInfo={updateInfo}
+          updateInfo={updateInfo ?? { ok: false, currentVersion: appInfo?.version ?? '', hasUpdate: false, releaseUrl: '' }}
+          downloadState={updateProgress}
+          completedFullAsset={completedFullAsset}
+          onClearFullAsset={(filePath) => setCompletedFullAsset((current) =>
+            current?.filePath === filePath ? null : current)}
+          onClearStagedHotUpdate={clearStagedHotUpdate}
+          stagedHotUpdateVersion={stagedHotUpdateVersion}
           checking={checkingUpdate}
           onClose={() => setUpdateModalOpen(false)}
           onRecheck={async () => {

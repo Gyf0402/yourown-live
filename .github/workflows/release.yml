@@ -23,12 +23,26 @@ permissions:
   contents: read
 
 jobs:
+  resolve-ref:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+      - id: commit
+        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build-windows:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_run_id != '') }}
     runs-on: windows-latest
+    needs: resolve-ref
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -44,12 +58,17 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Rust native N-API core (MSVC x64), Frontend & Run tests
+      - name: Build Rust native N-API core (MSVC x64)
         shell: pwsh
         run: |
           cargo build --manifest-path crates/livehub-core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
-          pnpm build
-          pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path 'crates/livehub-core/target/x86_64-pc-windows-msvc/release/livehub_core.dll' -PathType Leaf)) {
+            throw 'Missing livehub_core.dll'
+          }
+
+      - run: pnpm build
+      - run: pnpm test
 
       - name: Build & Package Windows Release (NSIS + Portable ZIP)
         run: pnpm dist:win
@@ -66,9 +85,12 @@ jobs:
   build-macos:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_run_id != '') }}
     runs-on: macos-15
+    needs: resolve-ref
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -97,59 +119,139 @@ jobs:
           path: release/YourOwn-Live-*-mac-arm64.dmg
           if-no-files-found: error
 
+  build-hot-update:
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    needs: resolve-ref
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:hot-update
+        env:
+          HOT_UPDATE_MIN_BASE_VERSION: ${{ vars.HOT_UPDATE_MIN_BASE_VERSION }}
+          HOT_UPDATE_REQUIRE_FULL_UPDATE: ${{ vars.HOT_UPDATE_REQUIRE_FULL_UPDATE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-hot-update
+          path: |
+            release/YourOwn-Live-*-hot-update.tar.gz
+            release/hot-update-manifest.json
+          if-no-files-found: error
+
   publish-release:
-    if: ${{ always() && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
+    if: >-
+      ${{ always() && needs.build-hot-update.result == 'success' &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v'))) }}
     needs:
+      - resolve-ref
       - build-windows
       - build-macos
+      - build-hot-update
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
     steps:
-      - name: Download built artifacts from current run
-        if: ${{ needs.build-windows.result == 'success' || needs.build-macos.result == 'success' }}
+      - name: Download Windows artifact from current run
+        if: ${{ needs.build-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
+          name: release-windows-x64
           path: release
-          merge-multiple: true
+
+      - name: Download macOS artifact from current run
+        if: ${{ needs.build-macos.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release
+
+      - name: Download hot update artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-hot-update
+          path: release
 
       - name: Download prebuilt Windows artifact from specified run
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_run_id != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.windows_run_id }}
+          EXPECTED_SHA: ${{ needs.resolve-ref.outputs.sha }}
+        shell: bash
         run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg sha "$EXPECTED_SHA" '.conclusion == "success" and .head_sha == $sha' >/dev/null
           mkdir -p release
-          gh run download "${{ inputs.windows_run_id }}" --repo "${{ github.repository }}" -n release-windows-x64 -D release
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n release-windows-x64 -D release
 
       - name: Download prebuilt macOS artifact from specified run
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_run_id != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.macos_run_id }}
+          EXPECTED_SHA: ${{ needs.resolve-ref.outputs.sha }}
+        shell: bash
         run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg sha "$EXPECTED_SHA" '.conclusion == "success" and .head_sha == $sha' >/dev/null
           mkdir -p release
-          gh run download "${{ inputs.macos_run_id }}" --repo "${{ github.repository }}" -n release-macos-arm64 -D release \
-            || gh run download "${{ inputs.macos_run_id }}" --repo "${{ github.repository }}" -n YourOwn-Live-mac-arm64 -D release
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n release-macos-arm64 -D release \
+            || gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n YourOwn-Live-mac-arm64 -D release
 
       - name: Generate SHA256SUMS.txt
+        id: checksums
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           cd release
           ls -lh
-          files=(YourOwn-Live-*-win-x64-*.exe YourOwn-Live-*-win-x64-*.zip YourOwn-Live-*-mac-arm64.dmg)
+          version="${RELEASE_TAG#v}"
+          files=("YourOwn-Live-${version}-win-x64-Setup.exe" "YourOwn-Live-${version}-win-x64-Portable.zip" "YourOwn-Live-${version}-mac-arm64.dmg" "YourOwn-Live-${version}-hot-update.tar.gz" hot-update-manifest.json)
           for f in "${files[@]}"; do
             if [ ! -f "$f" ]; then
               echo "Missing expected release artifact: $f" >&2
               exit 1
             fi
           done
+          node - "${files[3]}" <<'EOF'
+          const { readFileSync } = require('node:fs');
+          const { createHash } = require('node:crypto');
+          const manifest = require('./hot-update-manifest.json');
+          const file = process.argv[2];
+          const bytes = readFileSync(file);
+          const sha256 = createHash('sha256').update(bytes).digest('hex');
+          if (manifest.releaseTag !== process.env.RELEASE_TAG ||
+              manifest.bundle.name !== file ||
+              manifest.bundle.size !== bytes.length ||
+              manifest.bundle.sha256 !== sha256) {
+            throw new Error('Hot update manifest does not match the release tag or bundle');
+          }
+          EOF
           printf '%s\n' "${files[@]}" | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && startsWith(inputs.release_tag, 'v')) }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ needs.resolve-ref.outputs.sha }}
           name: YourOwn Live ${{ inputs.release_tag || github.ref_name }}
           body: |
             ## 📦 下载说明（Windows x64 & macOS Apple Silicon）
@@ -170,8 +272,11 @@ jobs:
             - **Pad 平板看播工作台**。在局域网大屏服务中扫「Pad 平板工作台」二维码，平板浏览器与电脑共用主播库，支持最多三路同看、导播切主屏、独听、弹幕/醒目留言与触控锁，与电视投屏互不干扰（#16，感谢 `@zhexin233-ui`）。
             - **兼容 TUN Fake-IP 代理的开播检测**。在受限 HTTP 与代理 DNS 校验中放行 RFC 2544 `198.18.0.0/15` TUN Fake-IP 解析并保留私网/回环/本机网卡及 IP 字面量防护，修复开启 Clash / Mihomo / sing-box TUN 模式时无法检测开播状态的问题。
             - **修复侧栏分组标签悬停闪跳**。将分组删除按钮改为右上角悬浮徽标，悬停时不再改变标签宽度，彻底消除鼠标移过标签边缘时右侧标签来回闪跳与挤换行的问题（#17，感谢 `@chidedao`）。
+          fail_on_unmatched_files: true
           files: |
-            release/YourOwn-Live-*-win-x64-Setup.exe
-            release/YourOwn-Live-*-win-x64-Portable.zip
-            release/YourOwn-Live-*-mac-arm64.dmg
+            release/YourOwn-Live-${{ steps.checksums.outputs.version }}-win-x64-Setup.exe
+            release/YourOwn-Live-${{ steps.checksums.outputs.version }}-win-x64-Portable.zip
+            release/YourOwn-Live-${{ steps.checksums.outputs.version }}-mac-arm64.dmg
+            release/YourOwn-Live-${{ steps.checksums.outputs.version }}-hot-update.tar.gz
+            release/hot-update-manifest.json
             release/SHA256SUMS.txt

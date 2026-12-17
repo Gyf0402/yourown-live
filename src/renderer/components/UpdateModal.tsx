@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpCircle,
@@ -22,7 +22,7 @@ import type {
 
 const UPDATE_CHANNEL_STORAGE_KEY = 'yourownlive:update-channel';
 
-function readStoredChannel(): UpdateDownloadChannel {
+export function readStoredChannel(): UpdateDownloadChannel {
   try {
     const raw = window.localStorage.getItem(UPDATE_CHANNEL_STORAGE_KEY);
     if (raw === 'direct' || raw === 'mirror') return raw;
@@ -32,9 +32,20 @@ function readStoredChannel(): UpdateDownloadChannel {
   return 'mirror';
 }
 
+export interface CompletedFullAsset {
+  filePath: string;
+  fileName: string;
+  verifiedSha256?: boolean;
+}
+
 interface UpdateModalProps {
   updateInfo: AppUpdateCheckResult;
   checking: boolean;
+  downloadState: UpdateDownloadProgress;
+  completedFullAsset: CompletedFullAsset | null;
+  onClearFullAsset: (filePath: string) => void;
+  onClearStagedHotUpdate: (version: string) => void;
+  stagedHotUpdateVersion: string | null;
   onClose: () => void;
   onRecheck: () => Promise<void>;
   onIgnoreVersion: (version: string) => void;
@@ -138,6 +149,11 @@ function ReleaseNotesBlock({ notes }: { notes?: string }) {
 export function UpdateModal({
   updateInfo,
   checking,
+  downloadState,
+  completedFullAsset,
+  onClearFullAsset,
+  onClearStagedHotUpdate,
+  stagedHotUpdateVersion,
   onClose,
   onRecheck,
   onIgnoreVersion,
@@ -145,14 +161,8 @@ export function UpdateModal({
   const [downloadChannel, setDownloadChannel] = useState<UpdateDownloadChannel>(() =>
     readStoredChannel()
   );
-  const [downloadState, setDownloadState] = useState<UpdateDownloadProgress>({
-    phase: 'idle',
-    percent: 0,
-    downloadedBytes: 0,
-    totalBytes: 0,
-    speedBytesPerSec: 0,
-  });
   const [actionHint, setActionHint] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const handleChangeChannel = (next: UpdateDownloadChannel) => {
     setDownloadChannel(next);
@@ -163,70 +173,80 @@ export function UpdateModal({
     }
   };
 
-  useEffect(() => {
-    if (typeof window.livehub?.onUpdateDownloadProgress !== 'function') return;
-    return window.livehub.onUpdateDownloadProgress((progress) => {
-      setDownloadState(progress);
-    });
-  }, []);
-
   const isDownloading = downloadState.phase === 'downloading';
   const isVerifying = downloadState.phase === 'verifying';
-  const isBusy = isDownloading || isVerifying;
-  const isCompleted = downloadState.phase === 'completed' && Boolean(downloadState.filePath);
-  const completedIsExe = Boolean(downloadState.filePath?.toLowerCase().endsWith('.exe'));
+  const isExtracting = downloadState.phase === 'extracting';
+  const isBusy = isDownloading || isVerifying || isExtracting;
+  const isMac = window.livehub.platform === 'darwin';
+  const hot = updateInfo.hotUpdate;
+  const hotVersion = hot?.targetVersion;
+  const hotBundle = hot?.eligible ? hot.bundle : undefined;
+  const readyVersion = stagedHotUpdateVersion ?? (hot?.alreadyStaged ? hotVersion : undefined);
 
-  const primaryAsset: UpdateAssetInfo | undefined = updateInfo.isPortableInstall
-    ? updateInfo.portableAsset || updateInfo.installerAsset
-    : updateInfo.installerAsset || updateInfo.portableAsset;
-  const secondaryAsset: UpdateAssetInfo | undefined = updateInfo.isPortableInstall
-    ? updateInfo.installerAsset
-    : updateInfo.portableAsset;
+  const primaryAsset = isMac ? updateInfo.macDmgAsset : updateInfo.isPortableInstall
+    ? updateInfo.portableAsset || updateInfo.installerAsset : updateInfo.installerAsset || updateInfo.portableAsset;
+  const secondaryAsset = isMac ? undefined : updateInfo.isPortableInstall
+    ? updateInfo.installerAsset : updateInfo.portableAsset;
+  const completedAsset = completedFullAsset &&
+    (!updateInfo.ok || [primaryAsset?.name, secondaryAsset?.name].includes(completedFullAsset.fileName))
+    ? completedFullAsset : null;
+  const isCompleted = Boolean(completedAsset);
+  const completedIsExe = completedAsset?.filePath.toLowerCase().endsWith('.exe');
+  const completedIsDmg = completedAsset?.filePath.toLowerCase().endsWith('.dmg');
 
-  const startDownload = async (asset: UpdateAssetInfo) => {
-    if (isBusy) return;
+  const runAction = async (action: () => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>) => {
+    if (isBusy || submitting) return;
+    setSubmitting(true);
     setActionHint(null);
-    const res = await window.livehub.downloadUpdate(asset.url, asset.name, {
+    try {
+      const result = await action();
+      if (!result.ok && !result.cancelled) setActionHint(result.error || '更新操作失败，请重试');
+    } catch {
+      setActionHint('更新操作失败，请重试');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const startDownload = (asset: UpdateAssetInfo) => runAction(() =>
+    window.livehub.downloadUpdate(asset.url, asset.name, {
       channel: downloadChannel,
-      expectedSha256: asset.sha256,
-      checksumsUrl: updateInfo.checksumsUrl,
-    });
-    if (!res.ok && !res.cancelled) {
-      setActionHint(res.error || '下载失败，请切换下载通道或前往 GitHub Release 页面手动下载');
-    }
+    }));
+
+  const handleHotUpdate = () => {
+    const expectedSha256 = hotBundle?.sha256;
+    if (!hotVersion || !hotBundle || !expectedSha256) return;
+    return runAction(() => window.livehub.downloadHotUpdate({
+        targetVersion: hotVersion, bundleUrl: hotBundle.url, expectedSha256,
+        mode: 'apply', channel: downloadChannel,
+      }));
   };
 
-  const handleCancelDownload = async () => {
-    setDownloadState((prev) => ({ ...prev, phase: 'cancelled', speedBytesPerSec: 0 }));
-    await window.livehub.cancelUpdateDownload();
-    setActionHint('已取消下载');
-  };
+  const applyReadyUpdate = (version: string) => runAction(async () => {
+    const result = await window.livehub.applyHotUpdateAndRelaunch(version);
+    if (result.notReady) onClearStagedHotUpdate(version);
+    return result;
+  });
 
-  const handleInstall = async () => {
-    if (!downloadState.filePath) return;
-    const res = await window.livehub.installDownloadedUpdate(downloadState.filePath);
-    if (!res.ok) {
-      setActionHint(res.error || '启动安装程序失败');
-    } else if (completedIsExe) {
-      setActionHint('正在启动安装向导并退出当前版本...');
-    } else {
-      setActionHint('已在文件资源管理器中打开下载的便携更新包，解压覆盖旧目录即可升级');
+  const handleInstall = () => runAction(async () => {
+    if (!completedAsset) return { ok: false };
+    const result = await window.livehub.installDownloadedUpdate(completedAsset.filePath);
+    if (result.notReady) onClearFullAsset(completedAsset.filePath);
+    if (result.ok) {
+      setActionHint(completedIsExe ? '正在启动安装向导并退出当前版本…'
+        : completedIsDmg ? 'DMG 已打开。请退出当前应用后，将新版拖入「应用程序」。'
+          : '已打开便携包所在文件夹，退出应用后解压覆盖旧目录即可升级。');
     }
-  };
+    return result;
+  });
 
   const handleOpenReleasePage = () => {
-    void window.livehub.openExternalUrl(updateInfo.releaseUrl);
-  };
-
-  const handleCloseSafely = () => {
-    if (isBusy) {
-      void window.livehub.cancelUpdateDownload();
-    }
-    onClose();
+    if (updateInfo.releaseUrl) void window.livehub.openExternalUrl(updateInfo.releaseUrl);
+    else void window.livehub.openReleasePage();
   };
 
   return (
-    <div className="modal-backdrop" onClick={handleCloseSafely}>
+    <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card modal-card-wide update-modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div className="update-modal-title-row">
@@ -239,14 +259,14 @@ export function UpdateModal({
               {updateInfo.hasUpdate ? '发现新版本 · YourOwn Live' : '检查更新 · YourOwn Live'}
             </div>
           </div>
-          <button className="mini-btn" onClick={handleCloseSafely} title="关闭">
+          <button className="mini-btn" onClick={onClose} title="关闭">
             <X size={16} />
           </button>
         </div>
 
         <div className="update-version-banner">
           <div className="update-version-flow">
-            <span className="update-ver-pill current">当前 v{updateInfo.currentVersion}</span>
+            {updateInfo.currentVersion && <span className="update-ver-pill current">当前 v{updateInfo.currentVersion}</span>}
             {updateInfo.latestVersion && (
               <>
                 <ArrowRight size={14} className="update-ver-arrow" />
@@ -261,7 +281,20 @@ export function UpdateModal({
           )}
         </div>
 
-        {!updateInfo.ok ? (
+        {readyVersion && (
+          <div className="update-hot-banner" role="status">
+            <Zap size={15} />
+            <div><strong>热更新 v{readyVersion} 已就绪</strong></div>
+            <button type="button" className="primary-btn" disabled={submitting || isBusy}
+              onClick={() => void applyReadyUpdate(readyVersion)}>
+              立即重启应用
+            </button>
+          </div>
+        )}
+
+        {checking && !updateInfo.ok && !updateInfo.error ? (
+          <div className="info-box" role="status">正在检查更新…</div>
+        ) : !updateInfo.ok ? (
           <div className="info-box">
             <div>检查更新失败：{updateInfo.error || '网络异常'}</div>
             <div style={{ marginTop: 4 }}>
@@ -287,6 +320,22 @@ export function UpdateModal({
                 覆盖安装或解压替换均会完整保留你的收藏主播、自定义分组、偏好设置与各平台登录状态。
               </span>
             </div>
+
+            {hotBundle && hotVersion !== readyVersion ? (
+              <div className="update-hot-banner" role="status">
+                <Zap size={15} />
+                <div>
+                  <strong>增量热更新可用 · 仅 {formatBytes(hotBundle.size)}</strong>
+                  <div>无需重装，校验通过后重启生效。</div>
+                </div>
+              </div>
+            ) : hot?.incompatibilityReason && (
+              <div className="update-compat-note">此版本无法增量热更新（{hot.incompatibilityReason}），请使用全量包更新。</div>
+            )}
+
+            {hot?.failedPreviously && hotVersion !== readyVersion && (
+              <div className="update-compat-note">此热更新曾启动失败。你可以手动重试，或下载完整安装包。</div>
+            )}
 
             {!isCompleted && (
               <div className="update-channel-row">
@@ -332,11 +381,11 @@ export function UpdateModal({
                     }`
                   : isVerifying
                     ? `正在校验官方 SHA-256 完整性...`
-                    : isCompleted
-                      ? `下载完成：${downloadState.fileName || '更新包'}${
-                          downloadState.verifiedSha256 ? ' · SHA-256 校验通过' : ''
-                        }`
-                      : `下载中断：${downloadState.error || '请切换通道重试或前往 GitHub 页面下载'}`}
+                    : isExtracting
+                      ? '正在安全解压并校验热更新包…'
+                      : downloadState.phase === 'error'
+                        ? `下载中断：${downloadState.error || '请切换通道重试或前往 GitHub 页面下载'}`
+                        : `下载完成：${completedAsset?.fileName}${completedAsset?.verifiedSha256 ? ' · SHA-256 校验通过' : ''}`}
               </span>
               {isDownloading && (
                 <span className="update-progress-stats">
@@ -356,12 +405,12 @@ export function UpdateModal({
             </div>
             <div className="update-progress-track">
               <div
-                className={`update-progress-fill ${isCompleted ? 'done' : ''} ${
+                className={`update-progress-fill ${isCompleted && !isBusy && downloadState.phase !== 'error' ? 'done' : ''} ${
                   downloadState.phase === 'error' ? 'err' : ''
                 }`}
                 style={{
                   width: `${
-                    isCompleted || isVerifying
+                    (isCompleted && !isBusy && downloadState.phase !== 'error') || isVerifying || isExtracting
                       ? 100
                       : downloadState.totalBytes > 0
                         ? Math.max(4, downloadState.percent)
@@ -375,17 +424,7 @@ export function UpdateModal({
           </div>
         )}
 
-        {actionHint && (
-          <div
-            style={{
-              fontSize: 12,
-              color: downloadState.phase === 'error' ? 'var(--danger)' : 'var(--success)',
-              fontWeight: 500,
-            }}
-          >
-            {actionHint}
-          </div>
-        )}
+        {actionHint && <div className="update-compat-note" role="status">{actionHint}</div>}
 
         <div className="update-modal-actions">
           <div className="update-modal-actions-left">
@@ -429,23 +468,19 @@ export function UpdateModal({
               <button
                 type="button"
                 className="icon-btn danger"
-                disabled={isVerifying}
-                onClick={() => void handleCancelDownload()}
+                disabled={!isDownloading}
+                onClick={() => void window.livehub.cancelUpdateDownload()}
               >
-                <span>{isVerifying ? '校验中...' : '取消下载'}</span>
-              </button>
-            ) : isCompleted ? (
-              <button type="button" className="primary-btn" onClick={() => void handleInstall()}>
-                {completedIsExe ? <Download size={13} /> : <FolderOpen size={13} />}
-                <span>{completedIsExe ? '立即安装并退出' : '打开所在文件夹'}</span>
+                <span>{isExtracting ? '解压中…' : isVerifying ? '校验中…' : '取消下载'}</span>
               </button>
             ) : (
-              updateInfo.hasUpdate && (
+              (updateInfo.hasUpdate || isCompleted) && (
                 <>
-                  {secondaryAsset && secondaryAsset.url !== primaryAsset?.url && (
+                  {secondaryAsset && !isCompleted && secondaryAsset.url !== primaryAsset?.url && (
                     <button
                       type="button"
                       className="icon-btn"
+                      disabled={submitting}
                       onClick={() => void startDownload(secondaryAsset)}
                       title={`下载 ${secondaryAsset.name}${
                         secondaryAsset.size ? ` (${formatBytes(secondaryAsset.size)})` : ''
@@ -457,21 +492,30 @@ export function UpdateModal({
                       </span>
                     </button>
                   )}
-                  {primaryAsset && (
-                    <button
-                      type="button"
-                      className="primary-btn"
+                  {isCompleted ? (
+                    <button type="button" className={hotBundle ? 'icon-btn' : 'primary-btn'}
+                      disabled={submitting} onClick={() => void handleInstall()}>
+                      {completedIsExe ? <Download size={13} /> : <FolderOpen size={13} />}
+                      <span>{completedIsExe ? '立即安装并退出' : completedIsDmg ? '打开 DMG 安装包' : '打开所在文件夹'}</span>
+                    </button>
+                  ) : primaryAsset && (
+                    <button type="button" className={hotBundle ? 'icon-btn' : 'primary-btn'}
+                      disabled={submitting}
                       onClick={() => void startDownload(primaryAsset)}
-                      title={`下载 ${primaryAsset.name}${
-                        primaryAsset.size ? ` (${formatBytes(primaryAsset.size)})` : ''
-                      }`}
-                    >
+                      title={primaryAsset.name}>
                       <Download size={13} />
-                      <span>
-                        {primaryAsset.name.toLowerCase().endsWith('.exe')
-                          ? `一键下载安装${primaryAsset.size ? ` (${formatBytes(primaryAsset.size)})` : ''}`
-                          : `下载便携版${primaryAsset.size ? ` (${formatBytes(primaryAsset.size)})` : ''}`}
+                      <span>{hotBundle ? '下载完整安装包'
+                        : isMac ? '下载 macOS 安装包 (.dmg)'
+                          : primaryAsset === updateInfo.installerAsset ? '下载安装版' : '下载便携版'}
+                        {primaryAsset.size > 0 ? ` (${formatBytes(primaryAsset.size)})` : ''}
                       </span>
+                    </button>
+                  )}
+                  {hotBundle && hotVersion !== readyVersion && (
+                    <button type="button" className="primary-btn" disabled={submitting}
+                      onClick={() => void handleHotUpdate()}>
+                      <Zap size={13} />
+                      <span>下载并准备热更新 ({formatBytes(hotBundle.size)})</span>
                     </button>
                   )}
                 </>

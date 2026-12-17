@@ -1,23 +1,36 @@
 import crypto from 'node:crypto';
-import { app, session, shell } from 'electron';
+import { app, net, session, shell } from 'electron';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isIP } from 'node:net';
+import { Readable } from 'node:stream';
 import type {
   AppUpdateCheckResult,
+  HotUpdateAvailability,
+  HotUpdateDownloadOptions,
+  HotUpdateDownloadResult,
+  HotUpdateManifest,
+  HotUpdateMetadata,
   UpdateAssetInfo,
   UpdateDownloadChannel,
   UpdateDownloadOptions,
   UpdateDownloadProgress,
 } from '../shared/types';
 import { recordDiagnostic } from './diagnostics';
+import { validatePublicDnsRecords } from './cast-stream-proxy';
 
-const GITHUB_OWNER = 'Gyf0402';
-const GITHUB_REPO = 'yourown-live';
-export const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
-const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
-const LATEST_RELEASE_HTML_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
-const MAC_UPDATE_MESSAGE = '请前往 GitHub Releases 查看 macOS 更新';
+import { getEffectiveAppVersion, getHotUpdateRuntimeInfo, resolveUpdateRepoConfig } from './hot-update-runtime';
+import {
+  activatePreparedHotUpdate, compareSemver, evaluateCompat, installHotUpdateArchive,
+  isHotUpdateMetadata, isReleaseVersion, normalizeVersion, readHotUpdateState, rollbackToBuiltin,
+} from './hot-update-store';
+
+export { compareSemver } from './hot-update-store';
+
+export { resolveUpdateRepoConfig } from './hot-update-runtime';
+
+export const RELEASES_PAGE_URL = `https://github.com/${resolveUpdateRepoConfig()}/releases`;
 
 const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'github.com',
@@ -41,14 +54,6 @@ const SINGLE_STREAM_HIGH_WATER_MARK = 4 * 1024 * 1024; // 4 MB write buffer
 
 let activeDownloadController: AbortController | null = null;
 const activeDownloadReaders = new Set<ReadableStreamDefaultReader<Uint8Array>>();
-let activeDownloadPartPath: string | null = null;
-
-function normalizeVersion(raw: string): string {
-  return String(raw || '')
-    .trim()
-    .replace(/^v/i, '')
-    .split('+')[0];
-}
 
 function parseSha256Hex(raw?: string | null): string | undefined {
   if (!raw) return undefined;
@@ -59,27 +64,8 @@ function parseSha256Hex(raw?: string | null): string | undefined {
   return /^[0-9a-f]{64}$/.test(cleaned) ? cleaned : undefined;
 }
 
-export function compareSemver(a: string, b: string): number {
-  const normA = normalizeVersion(a);
-  const normB = normalizeVersion(b);
-  const [coreA, preA = ''] = normA.split('-');
-  const [coreB, preB = ''] = normB.split('-');
-  const partsA = coreA.split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const partsB = coreB.split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const len = Math.max(partsA.length, partsB.length, 3);
-  for (let i = 0; i < len; i++) {
-    const va = partsA[i] ?? 0;
-    const vb = partsB[i] ?? 0;
-    if (va !== vb) return va > vb ? 1 : -1;
-  }
-  if (preA === preB) return 0;
-  if (!preA && preB) return 1;
-  if (preA && !preB) return -1;
-  return preA.localeCompare(preB);
-}
-
 export function isPortableInstall(): boolean {
-  if (!app.isPackaged) return false;
+  if (process.platform !== 'win32' || !app.isPackaged) return false;
   try {
     const exeDir = path.dirname(process.execPath);
     const hasUninstaller =
@@ -104,19 +90,26 @@ export function getUpdateTempDir(): string {
   return path.join(app.getPath('temp'), 'yourown-live-updates');
 }
 
+export async function cleanStaleUpdateDownloads(): Promise<void> {
+  const roots = [getUpdateTempDir(), path.join(storeOptions().hotUpdatesRoot, 'downloads')];
+  for (const root of roots) {
+    const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+    await Promise.all(entries.filter((entry) => entry.isFile() && entry.name.endsWith('.part'))
+      .map((entry) => fs.unlink(path.join(root, entry.name)).catch(() => {})));
+  }
+}
+
 function sanitizeFileName(raw: string): string {
   const base = path.basename(String(raw || '').trim()).replace(/[^a-zA-Z0-9._-]/g, '_');
   return base || `YourOwn-Live-Update-${Date.now()}.exe`;
 }
 
-function isAllowedUpdateUrl(rawUrl: string): boolean {
+export function isAllowedUpdateUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
-    if (u.protocol !== 'https:') return false;
+    if (u.protocol !== 'https:' || u.port || u.username || u.password) return false;
     if (u.hostname === 'github.com') {
-      return u.pathname
-        .toLowerCase()
-        .startsWith(`/${GITHUB_OWNER.toLowerCase()}/${GITHUB_REPO.toLowerCase()}/`);
+      return u.pathname.toLowerCase().startsWith(`/${resolveUpdateRepoConfig().toLowerCase()}/releases/download/`);
     }
     return ALLOWED_DOWNLOAD_HOSTS.has(u.hostname);
   } catch {
@@ -124,9 +117,12 @@ function isAllowedUpdateUrl(rawUrl: string): boolean {
   }
 }
 
+function officialAssetUrl(tag: string, name: string): string {
+  return `https://github.com/${resolveUpdateRepoConfig()}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
+}
+
 interface GithubAssetPayload {
   name?: string;
-  browser_download_url?: string;
   size?: number;
   digest?: string;
 }
@@ -142,30 +138,33 @@ interface GithubReleasePayload {
   assets?: GithubAssetPayload[];
 }
 
-function pickAssets(assets: GithubAssetPayload[] = []): {
+interface ReleaseAssets {
   installerAsset?: UpdateAssetInfo;
   portableAsset?: UpdateAssetInfo;
+  macDmgAsset?: UpdateAssetInfo;
+  hotUpdateManifestAsset?: UpdateAssetInfo;
+  hotUpdateBundleAsset?: UpdateAssetInfo;
   checksumsUrl?: string;
-} {
-  let installerAsset: UpdateAssetInfo | undefined;
-  let portableAsset: UpdateAssetInfo | undefined;
-  let checksumsUrl: string | undefined;
+}
+
+export function pickAssets(assets: GithubAssetPayload[] = [], tag: string): ReleaseAssets {
+  const picked: ReleaseAssets = {};
   for (const a of assets) {
     const name = typeof a?.name === 'string' ? a.name : '';
-    const url = typeof a?.browser_download_url === 'string' ? a.browser_download_url : '';
-    const size = typeof a?.size === 'number' && Number.isFinite(a.size) ? a.size : 0;
-    const sha256 = parseSha256Hex(a?.digest);
-    if (!name || !url) continue;
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) continue;
+    const url = officialAssetUrl(tag, name);
+    const size = Number.isSafeInteger(a.size) && Number(a.size) > 0 ? a.size! : 0;
+    const sha256 = parseSha256Hex(a.digest);
+    const asset = { name, url, size, sha256 };
     const lower = name.toLowerCase();
-    if (!checksumsUrl && lower === 'sha256sums.txt') {
-      checksumsUrl = url;
-    } else if (!installerAsset && lower.endsWith('.exe')) {
-      installerAsset = { name, url, size, ...(sha256 ? { sha256 } : {}) };
-    } else if (!portableAsset && lower.endsWith('.zip')) {
-      portableAsset = { name, url, size, ...(sha256 ? { sha256 } : {}) };
-    }
+    if (lower === 'sha256sums.txt') picked.checksumsUrl ??= url;
+    else if (lower === 'hot-update-manifest.json') picked.hotUpdateManifestAsset ??= asset;
+    else if (lower.endsWith('-hot-update.tar.gz')) picked.hotUpdateBundleAsset ??= asset;
+    else if (lower.endsWith('.exe')) picked.installerAsset ??= asset;
+    else if (lower.endsWith('.zip')) picked.portableAsset ??= asset;
+    else if (lower.endsWith('.dmg')) picked.macDmgAsset ??= asset;
   }
-  return { installerAsset, portableAsset, checksumsUrl };
+  return picked;
 }
 
 function getUpdaterSession() {
@@ -221,39 +220,208 @@ async function fetchWithTimeout(
   }
 }
 
+export function isAllowedDownloadHop(raw: string, channel: UpdateDownloadChannel): boolean {
+  if (channel === 'direct') return isAllowedUpdateUrl(raw);
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+    return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
+      !isIP(host) && host.includes('.') &&
+      !/(?:^|\.)(?:localhost|localdomain|local|internal|lan|home|home\.arpa|corp|test|invalid)$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+interface DownloadResponse {
+  status: number;
+  ok: boolean;
+  headers: Headers;
+  body: ReadableStream<Uint8Array>;
+  url: string;
+}
+
+// Electron 的 fetch 在 manual 模式下不会返回重定向响应。取消该跳后，由调用方验证并发起下一跳。
+function requestDownloadHop(
+  url: string, headers: Record<string, string>, timeoutMs: number, signal: AbortSignal
+): Promise<DownloadResponse | { redirect: string }> {
+  return new Promise((resolve, reject) => {
+    const request = net.request({ url, session: getUpdaterSession(), headers, redirect: 'manual', credentials: 'omit' });
+    const timeout = setTimeout(() => stop(new Error('REQUEST_TIMEOUT')), timeoutMs);
+    function cleanup() {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', onAbort);
+    }
+    function stop(error: Error) {
+      cleanup();
+      reject(error);
+      request.abort();
+    }
+    function onAbort() { stop(new Error('DOWNLOAD_ABORTED')); }
+    request.on('error', (error) => { cleanup(); reject(error); });
+    request.on('redirect', (_status, _method, location) => {
+      cleanup();
+      resolve({ redirect: location });
+      request.abort();
+    });
+    request.on('response', (response) => {
+      clearTimeout(timeout);
+      const stream = response as Electron.IncomingMessage & Readable;
+      stream.once('end', cleanup);
+      stream.once('close', () => {
+        cleanup();
+        if (!stream.readableEnded) request.abort();
+      });
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(response.headers ?? {})) {
+        for (const item of Array.isArray(value) ? value : [value]) {
+          if (item !== undefined) headers.append(name, item);
+        }
+      }
+      const status = response.statusCode;
+      const body = Readable.toWeb(stream, { strategy: { highWaterMark: 1 } }) as ReadableStream<Uint8Array>;
+      resolve({ status, ok: status >= 200 && status < 300, headers, body, url });
+    });
+    if (signal.aborted) onAbort();
+    else {
+      signal.addEventListener('abort', onAbort, { once: true });
+      request.end();
+    }
+  });
+}
+
+async function validateMirrorHost(url: string, signal: AbortSignal): Promise<void> {
+  const { hostname } = new URL(url);
+  signal.throwIfAborted();
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const resolved = await Promise.race([getUpdaterSession().resolveHost(hostname), aborted]);
+    validatePublicDnsRecords(hostname, resolved.endpoints.map(({ address, family }) => ({
+      address, family: family === 'ipv4' ? 4 : family === 'ipv6' ? 6 : 0,
+    })));
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function fetchWithValidatedRedirects(
+  url: string, headers: Record<string, string>, channel: UpdateDownloadChannel,
+  timeoutMs: number, signal: AbortSignal
+): Promise<DownloadResponse> {
+  const deadline = Date.now() + timeoutMs;
+  const timed = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  for (let hops = 0; hops <= 6; hops++) {
+    if (!isAllowedDownloadHop(url, channel)) throw new Error('更新下载地址或重定向不受信任');
+    if (channel === 'mirror') await validateMirrorHost(url, timed);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('REQUEST_TIMEOUT');
+    const response = await requestDownloadHop(url, headers, remaining, signal);
+    if (!('redirect' in response)) return response;
+    url = response.redirect;
+  }
+  throw new Error('更新下载重定向超过次数限制');
+}
+
+export async function readDownloadChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>, abortPromise: Promise<never>, timeoutMs = 25_000
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([reader.read(), abortPromise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('REQUEST_TIMEOUT')), timeoutMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readReleaseJson(response: Response, signal: AbortSignal): Promise<GithubReleasePayload | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error('REQUEST_TIMEOUT'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    let size = 0;
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const { done, value } = await readDownloadChunk(reader, aborted);
+      if (done) return JSON.parse(Buffer.concat(chunks).toString('utf8')) as GithubReleasePayload;
+      size += value.length;
+      if (size > 2 * 1024 * 1024) return null;
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    void reader.cancel().catch(() => {});
+  }
+}
+
+async function fetchOfficialText(url: string, parentSignal?: AbortSignal): Promise<string | undefined> {
+  // 先检查每次重定向的目标，再允许 Chromium 发送下一跳请求。
+  if (!isAllowedUpdateUrl(url) || new URL(url).hostname !== 'github.com' || parentSignal?.aborted) return;
+  return new Promise((resolve) => {
+    const request = net.request({
+      url, session: getUpdaterSession(), redirect: 'manual', credentials: 'omit',
+      headers: { 'User-Agent': `YourOwn-Live/${getEffectiveAppVersion()}` },
+    });
+    let redirects = 0;
+    const timeout = setTimeout(stop, 15_000);
+    function finish(value?: string): void {
+      clearTimeout(timeout);
+      parentSignal?.removeEventListener('abort', stop);
+      resolve(value);
+    }
+    function stop(): void {
+      finish();
+      request.abort();
+    }
+    parentSignal?.addEventListener('abort', stop, { once: true });
+    request.on('redirect', (_status, _method, location) => {
+      if (++redirects <= 5 && isAllowedUpdateUrl(location)) request.followRedirect();
+      else stop();
+    });
+    request.on('error', () => finish());
+    request.on('response', (response) => {
+      response.on('error', () => finish());
+      if (response.statusCode !== 200) {
+        stop();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size <= 128 * 1024) chunks.push(chunk);
+        else stop();
+      });
+      response.on('end', () => finish(Buffer.concat(chunks).toString('utf8')));
+      response.on('aborted', () => finish());
+    });
+    request.end();
+  });
+}
+
 async function fetchOfficialSha256FromChecksums(
   checksumsUrl: string,
   fileName: string,
   parentSignal?: AbortSignal
 ): Promise<string | undefined> {
-  if (!isAllowedUpdateUrl(checksumsUrl)) return undefined;
-  try {
-    const res = await fetchWithTimeout(
-      checksumsUrl,
-      {
-        redirect: 'follow',
-        headers: { 'User-Agent': `YourOwn-Live/${app.getVersion()}` },
-      },
-      8000,
-      parentSignal
-    );
-    if (!res.ok) return undefined;
-    const text = await res.text();
-    const targetLower = path.basename(fileName).toLowerCase();
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const m = line.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
-      if (!m) continue;
-      const entryName = path.basename(m[2].trim()).toLowerCase();
-      if (entryName === targetLower) {
-        return m[1].toLowerCase();
-      }
-    }
-  } catch {
-    // Ignore checksums fetch errors; caller decides fallback policy
+  const text = await fetchOfficialText(checksumsUrl, parentSignal);
+  if (!text) return;
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (match && match[2] === fileName) return match[1].toLowerCase();
   }
-  return undefined;
 }
 
 async function computeFileSha256(filePath: string): Promise<string> {
@@ -266,144 +434,146 @@ async function computeFileSha256(filePath: string): Promise<string> {
   });
 }
 
-export async function checkForAppUpdates(overrideCurrentVersion?: string): Promise<AppUpdateCheckResult> {
-  const currentVersion = normalizeVersion(overrideCurrentVersion || app.getVersion());
-  if (process.platform === 'darwin') {
-    return {
-      ok: false,
-      currentVersion,
-      hasUpdate: false,
-      releaseUrl: RELEASES_PAGE_URL,
-      error: MAC_UPDATE_MESSAGE,
-    };
+const MAX_HOT_BUNDLE_BYTES = 64 * 1024 * 1024;
+const trustedFullAssets = new Map<string, UpdateAssetInfo & { checksumsUrl?: string }>();
+const verifiedDownloadedFiles = new Set<string>();
+const downloadedFileDigests = new Map<string, string>();
+let exitActionInProgress = false;
+
+function acquireExitAction(): void {
+  if (exitActionInProgress) throw new Error('已有安装或重启操作正在进行');
+  exitActionInProgress = true;
+}
+
+let trustedHotUpdate: { metadata: HotUpdateMetadata; bundle: UpdateAssetInfo } | undefined;
+
+function storeOptions() {
+  const { hotUpdatesRoot, baseVersion, baseCompat } = getHotUpdateRuntimeInfo();
+  return { hotUpdatesRoot, baseVersion, baseCompat };
+}
+
+async function checkHotUpdate(tag: string, version: string, assets: ReleaseAssets): Promise<HotUpdateAvailability> {
+  const unavailable = (incompatibilityReason: string) => ({ eligible: false, incompatibilityReason });
+  if (!app.isPackaged && process.env.YOUROWN_LIVE_FORCE_HOT_UPDATE !== '1') {
+    return unavailable('开发模式未启用热更新引导器');
   }
-  const portable = isPortableInstall();
-  const ua = `YourOwn-Live/${currentVersion}`;
-
+  const { hotUpdateBundleAsset: asset, hotUpdateManifestAsset, checksumsUrl } = assets;
+  if (!asset || !hotUpdateManifestAsset) return unavailable('此发布未提供热更新清单或更新包');
+  const text = await fetchOfficialText(hotUpdateManifestAsset.url);
+  if (!text) return unavailable('无法获取官方热更新清单');
+  let manifest: HotUpdateManifest;
   try {
-    const res = await fetchWithTimeout(
-      LATEST_RELEASE_API_URL,
-      {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': ua,
-          'X-GitHub-Api-Version': '2022-11-28',
-        },
-      },
-      10000
-    );
+    manifest = JSON.parse(text);
+  } catch {
+    return unavailable('官方热更新清单无法解析');
+  }
+  if (!isHotUpdateMetadata(manifest) || manifest.version !== version || manifest.releaseTag !== tag) {
+    return unavailable('官方热更新清单无效或与发布版本不符');
+  }
+  const { bundle, ...metadata } = manifest;
+  if (!bundle || bundle.name !== asset.name || typeof bundle.sha256 !== 'string' ||
+      !/^[a-fA-F0-9]{64}$/.test(bundle.sha256) || !Number.isSafeInteger(bundle.size) ||
+      bundle.size <= 0 || bundle.size > MAX_HOT_BUNDLE_BYTES || (asset.size > 0 && bundle.size !== asset.size)) {
+    return unavailable('官方热更新包的名称、体积或 SHA-256 无效');
+  }
+  const options = storeOptions();
+  const compatible = evaluateCompat(options.baseVersion, options.baseCompat, manifest);
+  if (!compatible.compatible) return unavailable(compatible.reason!);
+  const sha256 = bundle.sha256.toLowerCase();
+  const checksum = checksumsUrl ? await fetchOfficialSha256FromChecksums(checksumsUrl, bundle.name) : undefined;
+  const digests = [asset.sha256, checksum].filter(Boolean);
+  if (!digests.length || digests.some((digest) => digest !== sha256)) {
+    return unavailable('官方 SHA-256 缺失或与热更新清单不一致');
+  }
+  const state = readHotUpdateState(options.hotUpdatesRoot);
+  const trustedBundle = { ...asset, size: bundle.size, sha256 };
+  trustedHotUpdate = { metadata, bundle: trustedBundle };
+  return {
+    eligible: true, bundle: trustedBundle, targetVersion: version,
+    failedPreviously: state.failedVersions.includes(version),
+    suppressedAutoDownload: state.suppressedAutoVersions.includes(version),
+    alreadyStaged: state.stagedVersion === version || (state.pendingVersion === version && state.pendingAttempts === 0),
+  };
+}
 
-    if (res.ok) {
-      const data = (await res.json()) as GithubReleasePayload;
-      const latestVersion = normalizeVersion(data.tag_name || data.name || '');
-      if (latestVersion) {
-        const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-        const { installerAsset, portableAsset, checksumsUrl } = pickAssets(data.assets);
-        const releaseUrl = data.html_url || `${RELEASES_PAGE_URL}/tag/v${latestVersion}`;
-        recordDiagnostic(
-          'info',
-          'system',
-          hasUpdate
-            ? `检查更新：发现新版本 v${latestVersion}（当前 v${currentVersion}）`
-            : `检查更新：当前已是最新版本 v${currentVersion}`
-        );
-        return {
-          ok: true,
-          currentVersion,
-          latestVersion,
-          hasUpdate,
-          releaseName: data.name || `YourOwn Live v${latestVersion}`,
-          releaseNotes: (data.body || '').trim(),
-          publishedAt: data.published_at,
-          releaseUrl,
-          installerAsset,
-          portableAsset,
-          checksumsUrl,
-          isPortableInstall: portable,
-        };
+export async function checkForAppUpdates(overrideCurrentVersion?: string): Promise<AppUpdateCheckResult> {
+  const currentVersion = normalizeVersion(overrideCurrentVersion || getEffectiveAppVersion());
+  const repo = resolveUpdateRepoConfig();
+  const releases = `https://github.com/${repo}/releases`;
+  const portable = isPortableInstall();
+  const headers = { 'User-Agent': `YourOwn-Live/${currentVersion}` };
+
+  async function result(tag: string, data: GithubReleasePayload, assets: ReleaseAssets): Promise<AppUpdateCheckResult> {
+    const latestVersion = normalizeVersion(tag);
+    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+    const { installerAsset, portableAsset, macDmgAsset, checksumsUrl } = assets;
+    trustedHotUpdate = undefined;
+    trustedFullAssets.clear();
+    if (hasUpdate) {
+      for (const asset of [installerAsset, portableAsset, macDmgAsset]) {
+        if (asset) trustedFullAssets.set(asset.url, { ...asset, checksumsUrl });
       }
     }
-
-    // Fallback: follow GitHub /releases/latest redirect (works even if GitHub API rate-limits anonymous IP)
-    const fallbackRes = await fetchWithTimeout(
-      LATEST_RELEASE_HTML_URL,
-      {
-        method: 'GET',
-        redirect: 'follow',
-        headers: { 'User-Agent': ua },
-      },
-      10000
-    );
-    const finalUrl = fallbackRes.url || '';
-    const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/i);
-    if (tagMatch?.[1]) {
-      const tag = decodeURIComponent(tagMatch[1]);
-      const latestVersion = normalizeVersion(tag);
-      const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-      const installerName = `YourOwn-Live-${latestVersion}-win-x64-Setup.exe`;
-      const portableName = `YourOwn-Live-${latestVersion}-win-x64-Portable.zip`;
-      const baseDl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/download/${encodeURIComponent(tag)}`;
-      recordDiagnostic(
-        'info',
-        'system',
-        hasUpdate
-          ? `检查更新（备用通道）：发现新版本 v${latestVersion}（当前 v${currentVersion}）`
-          : `检查更新（备用通道）：当前已是最新版本 v${currentVersion}`
-      );
-      return {
-        ok: true,
-        currentVersion,
-        latestVersion,
-        hasUpdate,
-        releaseName: `YourOwn Live ${tag}`,
-        releaseNotes: '点击下方按钮直接下载更新，或前往 GitHub Release 页面查看完整更新说明。',
-        releaseUrl: finalUrl,
-        installerAsset: { name: installerName, url: `${baseDl}/${installerName}`, size: 0 },
-        portableAsset: { name: portableName, url: `${baseDl}/${portableName}`, size: 0 },
-        checksumsUrl: `${baseDl}/SHA256SUMS.txt`,
-        isPortableInstall: portable,
-      };
-    }
-
-    throw new Error(`GitHub 返回状态码 ${res.status}`);
-  } catch (err) {
-    const msg =
-      err instanceof Error
-        ? err.name === 'AbortError'
-          ? '连接 GitHub 超时，请稍后重试或直接前往 Release 页面'
-          : err.message
-        : '检查更新失败';
-    recordDiagnostic('warn', 'system', `检查更新失败：${msg}`);
+    const hotUpdate = hasUpdate ? await checkHotUpdate(tag, latestVersion, assets).catch(() => ({
+      eligible: false, incompatibilityReason: '暂时无法校验热更新兼容性',
+    })) : undefined;
+    recordDiagnostic('info', 'system', hasUpdate
+      ? `检查更新：发现新版本 v${latestVersion}（当前 v${currentVersion}）`
+      : `检查更新：当前已是最新版本 v${currentVersion}`);
     return {
-      ok: false,
-      currentVersion,
-      hasUpdate: false,
-      releaseUrl: RELEASES_PAGE_URL,
-      isPortableInstall: portable,
-      error: msg,
+      ok: true, currentVersion, latestVersion, hasUpdate,
+      releaseName: data.name || `YourOwn Live v${latestVersion}`,
+      releaseNotes: (data.body || '').trim(), publishedAt: data.published_at,
+      releaseUrl: `${releases}/tag/${encodeURIComponent(tag)}`,
+      installerAsset, portableAsset, macDmgAsset, checksumsUrl, hotUpdate, isPortableInstall: portable,
     };
+  }
+
+  try {
+    const releaseDeadline = AbortSignal.timeout(15_000);
+    const response = await fetchWithTimeout(`https://api.github.com/repos/${repo}/releases/latest`, {
+      redirect: 'error',
+      headers: { ...headers, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+    }, 10000, releaseDeadline).catch(() => undefined);
+    if (response?.ok) {
+      const data = await readReleaseJson(response, releaseDeadline);
+      const tag = data?.tag_name;
+      if (data && !data.draft && !data.prerelease && tag && isReleaseVersion(normalizeVersion(tag)) &&
+          /^v?[0-9A-Za-z.-]+$/.test(tag)) {
+        return await result(tag, data, pickAssets(data.assets, tag));
+      }
+    }
+    await response?.body?.cancel().catch(() => {});
+
+    const fallback = await fetchWithTimeout(`${releases}/latest`, { redirect: 'follow', headers }, 10000);
+    const target = fallback.ok && fallback.url && new URL(fallback.url);
+    await fallback.body?.cancel().catch(() => {});
+    const tagPrefix = `/${repo}/releases/tag/`.toLowerCase();
+    if (target && target.origin === 'https://github.com' && target.pathname.toLowerCase().startsWith(tagPrefix)) {
+      const tag = decodeURIComponent(target.pathname.slice(tagPrefix.length));
+      const version = normalizeVersion(tag);
+      if (isReleaseVersion(version) && /^v?[0-9A-Za-z.-]+$/.test(tag)) {
+        const names = [
+          `YourOwn-Live-${version}-win-x64-Setup.exe`, `YourOwn-Live-${version}-win-x64-Portable.zip`,
+          `YourOwn-Live-${version}-mac-arm64.dmg`, 'hot-update-manifest.json',
+          `YourOwn-Live-${version}-hot-update.tar.gz`, 'SHA256SUMS.txt',
+        ];
+        return await result(tag, {}, pickAssets(names.map((name) => ({ name })), tag));
+      }
+    }
+    throw new Error(`GitHub 返回状态码 ${response?.status ?? fallback.status}`);
+  } catch (err) {
+    const error = err instanceof Error && err.name !== 'AbortError' ? err.message : '连接 GitHub 超时，请稍后重试';
+    recordDiagnostic('warn', 'system', `检查更新失败：${error}`);
+    return { ok: false, currentVersion, hasUpdate: false, releaseUrl: releases, isPortableInstall: portable, error };
   }
 }
 
 export async function cancelActiveUpdateDownload(): Promise<void> {
-  if (activeDownloadController) {
-    try {
-      activeDownloadController.abort();
-    } catch {
-      // Ignore abort errors
-    }
-    activeDownloadController = null;
-  }
-  if (activeDownloadReaders.size > 0) {
-    const readers = Array.from(activeDownloadReaders);
-    activeDownloadReaders.clear();
-    await Promise.all(readers.map((r) => r.cancel().catch(() => {})));
-  }
-  if (activeDownloadPartPath) {
-    const partPath = activeDownloadPartPath;
-    activeDownloadPartPath = null;
-    await fs.unlink(partPath).catch(() => {});
-  }
+  hotUpdateGeneration++;
+  activeDownloadController?.abort();
+  const readers = Array.from(activeDownloadReaders);
+  await Promise.all(readers.map((reader) => reader.cancel().catch(() => {})));
 }
 
 interface ResolvedEndpoint {
@@ -490,19 +660,10 @@ async function probeDownloadEndpoint(
   timeoutMs: number,
   parentSignal: AbortSignal
 ): Promise<ResolvedEndpoint> {
-  const resp = await fetchWithTimeout(
-    probeUrl,
-    {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        Range: 'bytes=0-0',
-        'User-Agent': `YourOwn-Live/${app.getVersion()}`,
-      },
-    },
-    timeoutMs,
-    parentSignal
-  );
+  const resp = await fetchWithValidatedRedirects(probeUrl, {
+    Range: 'bytes=0-0',
+    'User-Agent': `YourOwn-Live/${app.getVersion()}`,
+  }, channel, timeoutMs, parentSignal);
 
   try {
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
@@ -700,7 +861,7 @@ async function downloadInParallelRanges(
   );
   tracker.emitNow();
 
-  const fh = await fs.open(partPath, 'w');
+  const fh = await fs.open(partPath, 'wx');
   try {
     await fh.truncate(totalBytes);
 
@@ -724,19 +885,10 @@ async function downloadInParallelRanges(
 
         let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
         try {
-          const resp = await fetchWithTimeout(
-            targetUrl,
-            {
-              method: 'GET',
-              redirect: 'follow',
-              headers: {
-                Range: `bytes=${rangeStart}-${seg.end}`,
-                'User-Agent': `YourOwn-Live/${app.getVersion()}`,
-              },
-            },
-            20000,
-            segmentController.signal
-          );
+          const resp = await fetchWithValidatedRedirects(targetUrl, {
+            Range: `bytes=${rangeStart}-${seg.end}`,
+            'User-Agent': `YourOwn-Live/${app.getVersion()}`,
+          }, channel, 20_000, segmentController.signal);
 
           if (resp.status !== 206 || !resp.body) {
             await resp.body?.cancel().catch(() => {});
@@ -783,7 +935,7 @@ async function downloadInParallelRanges(
 
           while (true) {
             if (segmentController.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
-            const { done, value } = await Promise.race([reader.read(), segmentAbortPromise]);
+            const { done, value } = await readDownloadChunk(reader, segmentAbortPromise);
             if (segmentController.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
             if (done) break;
             if (!value || value.byteLength === 0) continue;
@@ -877,20 +1029,12 @@ async function downloadSingleStream(
   fileName: string,
   controller: AbortController,
   abortPromise: Promise<never>,
-  emitProgress: (progress: UpdateDownloadProgress) => void
+  emitProgress: (progress: UpdateDownloadProgress) => void,
+  maxBytes?: number
 ): Promise<number> {
-  const response = await fetchWithTimeout(
-    targetUrl,
-    {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': `YourOwn-Live/${app.getVersion()}`,
-      },
-    },
-    20000,
-    controller.signal
-  );
+  const response = await fetchWithValidatedRedirects(targetUrl, {
+    'User-Agent': `YourOwn-Live/${app.getVersion()}`,
+  }, channel, 20_000, controller.signal);
 
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   if (response.status !== 200 || !response.body || contentType.includes('text/html')) {
@@ -912,6 +1056,7 @@ async function downloadSingleStream(
   tracker.emitNow();
 
   const fileStream = createWriteStream(partPath, {
+    flags: 'wx',
     highWaterMark: SINGLE_STREAM_HIGH_WATER_MARK,
   });
   let fileStreamError: Error | null = null;
@@ -927,11 +1072,12 @@ async function downloadSingleStream(
     while (true) {
       if (controller.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
       if (fileStreamError) throw fileStreamError;
-      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      const { done, value } = await readDownloadChunk(reader, abortPromise);
       if (controller.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
       if (fileStreamError) throw fileStreamError;
       if (done) break;
       if (value && value.byteLength > 0) {
+        if (maxBytes && receivedBytes + value.byteLength > maxBytes) throw new Error('更新包下载体积超出官方发布信息');
         if (!fileStream.write(value)) {
           await Promise.race([
             new Promise<void>((resolve, reject) => {
@@ -1019,11 +1165,13 @@ async function downloadSingleStream(
   }
 }
 
-export async function downloadUpdateAsset(
+async function downloadAsset(
   url: string,
   fileName: string,
   emitProgress: (progress: UpdateDownloadProgress) => void,
-  options?: UpdateDownloadOptions
+  options?: UpdateDownloadOptions,
+  expectedSize?: number,
+  mode: 'full' | 'hot' = 'full'
 ): Promise<{
   ok: boolean;
   filePath?: string;
@@ -1031,26 +1179,21 @@ export async function downloadUpdateAsset(
   verifiedSha256?: boolean;
   error?: string;
 }> {
-  if (process.platform === 'darwin') {
-    return { ok: false, error: MAC_UPDATE_MESSAGE };
-  }
   if (!isAllowedUpdateUrl(url)) {
     return { ok: false, error: '非法更新下载地址，仅允许从官方 GitHub Releases 下载' };
   }
-
-  await cancelActiveUpdateDownload();
-
-  const safeName = sanitizeFileName(fileName);
-  const targetDir = getUpdateTempDir();
-  await fs.mkdir(targetDir, { recursive: true });
-  const finalPath = path.join(targetDir, safeName);
-  const partPath = `${finalPath}.part`;
+  if (activeDownloadController) return { ok: false, error: '已有更新下载正在进行' };
 
   const controller = new AbortController();
+  const safeName = sanitizeFileName(fileName);
+  const targetDir = mode === 'hot'
+    ? path.join(storeOptions().hotUpdatesRoot, 'downloads')
+    : getUpdateTempDir();
+  const finalPath = path.join(targetDir, safeName);
+  const partPath = `${finalPath}.${crypto.randomUUID()}.part`;
   activeDownloadController = controller;
-  activeDownloadPartPath = partPath;
 
-  let channel: UpdateDownloadChannel = options?.channel === 'mirror' ? 'mirror' : 'direct';
+  const channel: UpdateDownloadChannel = options?.channel === 'mirror' ? 'mirror' : 'direct';
 
   emitProgress({
     phase: 'downloading',
@@ -1076,6 +1219,7 @@ export async function downloadUpdateAsset(
   abortPromise.catch(() => {});
 
   try {
+    await fs.mkdir(targetDir, { recursive: true, mode: 0o700 });
     // Resolve official SHA-256 checksum (ONLY from official GitHub API digest or official SHA256SUMS.txt)
     let expectedSha256 = parseSha256Hex(options?.expectedSha256);
     if (!expectedSha256 && options?.checksumsUrl) {
@@ -1086,18 +1230,13 @@ export async function downloadUpdateAsset(
       );
     }
 
-    // Security guard: never trust an unverified binary from a third-party mirror
-    if (channel === 'mirror' && !expectedSha256) {
-      recordDiagnostic(
-        'warn',
-        'system',
-        '未获取到官方 SHA-256 校验值，为保证安全已自动切换为官方直连下载'
-      );
-      channel = 'direct';
-    }
+    if (!expectedSha256) throw new Error('缺少官方 SHA-256，无法验证更新包');
 
     const runAttempt = async (attemptChannel: UpdateDownloadChannel) => {
       const endpoint = await resolveDownloadEndpoint(url, attemptChannel, controller.signal);
+      if (expectedSize && endpoint.totalBytes && endpoint.totalBytes !== expectedSize) {
+        throw new Error('更新包下载体积与官方发布信息不一致');
+      }
       recordDiagnostic(
         'info',
         'system',
@@ -1143,7 +1282,8 @@ export async function downloadUpdateAsset(
         safeName,
         controller,
         abortPromise,
-        emitProgress
+        emitProgress,
+        expectedSize
       );
       return { bytes, endpoint, parallel: false, segmentCount: 1 };
     };
@@ -1170,6 +1310,7 @@ export async function downloadUpdateAsset(
       throw new Error('DOWNLOAD_ABORTED');
     }
 
+    if (expectedSize && result.bytes !== expectedSize) throw new Error('更新包下载体积与官方发布信息不一致');
     const totalBytes = result.endpoint.totalBytes || result.bytes;
     const finalSourceLabel = `${result.endpoint.nodeLabel} (${
       result.parallel ? `${result.segmentCount} 线程` : '单流'
@@ -1200,10 +1341,13 @@ export async function downloadUpdateAsset(
       verifiedSha256 = true;
     }
 
+    if (controller.signal.aborted) throw new Error('DOWNLOAD_ABORTED');
     await fs.unlink(finalPath).catch(() => {});
     await fs.rename(partPath, finalPath);
-    activeDownloadPartPath = null;
-    activeDownloadController = null;
+    if (mode === 'full' && verifiedSha256) {
+      verifiedDownloadedFiles.add(finalPath);
+      downloadedFileDigests.set(finalPath, expectedSha256);
+    }
 
     emitProgress({
       phase: 'completed',
@@ -1226,10 +1370,6 @@ export async function downloadUpdateAsset(
   } catch (err) {
     await fs.unlink(partPath).catch(() => {});
     const wasAborted = controller.signal.aborted;
-    if (activeDownloadController === controller) {
-      activeDownloadController = null;
-      activeDownloadPartPath = null;
-    }
     if (wasAborted) {
       emitProgress({
         phase: 'cancelled',
@@ -1260,27 +1400,134 @@ export async function downloadUpdateAsset(
     });
     recordDiagnostic('warn', 'system', `更新包下载失败：${msg}`);
     return { ok: false, error: msg };
+  } finally {
+    activeDownloadController = null;
   }
+}
+
+let activeHotDownload: { version: string; promise: Promise<HotUpdateDownloadResult> } | undefined;
+let hotUpdateGeneration = 0;
+
+export async function downloadUpdateAsset(
+  url: string, _fileName: string, emitProgress: (progress: UpdateDownloadProgress) => void,
+  options?: UpdateDownloadOptions
+) {
+  if (activeHotDownload) return { ok: false, error: '热更新正在准备，请稍候' };
+  const asset = trustedFullAssets.get(url);
+  if (!asset || !isAllowedUpdateUrl(asset.url)) return { ok: false, error: '该更新包未经主进程确认，请重新检查更新' };
+  return downloadAsset(asset.url, asset.name, (progress) => emitProgress({ ...progress, mode: 'full' }), {
+    channel: options?.channel, expectedSha256: asset.sha256, checksumsUrl: asset.checksumsUrl,
+  }, asset.size || undefined);
+
+}
+
+export function downloadAndStageHotUpdate(
+  params: HotUpdateDownloadOptions, emitProgress: (progress: UpdateDownloadProgress) => void
+): Promise<HotUpdateDownloadResult> {
+  const { targetVersion, bundleUrl, expectedSha256, mode, channel } = params;
+  const fail = (error: string) => Promise.resolve({ ok: false, error });
+  if (typeof expectedSha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(expectedSha256)) return fail('热更新必须提供官方 SHA-256');
+  if (!isAllowedUpdateUrl(bundleUrl) || !isReleaseVersion(targetVersion) ||
+      (mode !== 'apply' && mode !== 'stage')) return fail('无效的热更新下载参数');
+  const trusted = trustedHotUpdate;
+  if (!trusted || targetVersion !== trusted.metadata.version || bundleUrl !== trusted.bundle.url ||
+      expectedSha256.toLowerCase() !== trusted.bundle.sha256) return fail('请重新检查更新以获取官方热更新校验信息');
+  if (activeHotDownload?.version === targetVersion) return activeHotDownload.promise;
+  if (activeHotDownload || activeDownloadController) {
+    return Promise.resolve({ ok: false, busy: true, error: '已有更新下载正在进行' });
+  }
+  const generation = hotUpdateGeneration;
+
+  const promise = (async (): Promise<HotUpdateDownloadResult> => {
+    const options = storeOptions();
+    const state = readHotUpdateState(options.hotUpdatesRoot);
+    if (mode === 'stage' && (state.failedVersions.includes(targetVersion) ||
+        state.suppressedAutoVersions.includes(targetVersion))) {
+      return { ok: false, error: '该热更新需要手动确认后重试' };
+    }
+    const { bundle, metadata } = trusted;
+    let completed: UpdateDownloadProgress | undefined;
+    const download = await downloadAsset(bundle.url, bundle.name, (progress) => {
+      if (progress.phase === 'completed') completed = { ...progress, mode: 'hot', filePath: undefined, targetVersion };
+      else emitProgress({ ...progress, mode: 'hot', targetVersion });
+    }, { channel, expectedSha256 }, bundle.size, 'hot');
+    if (!download.ok || !download.filePath || !download.verifiedSha256 || !completed) return download;
+    const ready = { ...completed, phase: 'extracting' as const };
+    try {
+      emitProgress(ready);
+      await installHotUpdateArchive({
+        ...options, expectedVersion: targetVersion, expectedMetadata: metadata,
+        archivePath: download.filePath, activateMode: mode === 'stage' ? 'staged' : 'pending',
+        canActivate: () => generation === hotUpdateGeneration,
+      });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : '无法安全解压热更新包';
+      emitProgress({ ...ready, phase: 'error', error });
+      return { ok: false, error };
+    } finally {
+      await fs.unlink(download.filePath).catch(() => {});
+    }
+    activeHotDownload = undefined;
+    emitProgress({ ...ready, phase: 'completed', readyVersion: targetVersion, verifiedSha256: true });
+    return { ok: true, readyVersion: targetVersion };
+  })().finally(() => { activeHotDownload = undefined; });
+  activeHotDownload = { version: targetVersion, promise };
+  return promise;
+}
+
+export function applyStagedHotUpdate(version: string, onRelaunch: () => void): void {
+  if (activeHotDownload) throw new Error('热更新正在准备，请稍候');
+  acquireExitAction();
+  try {
+    activatePreparedHotUpdate({ ...storeOptions(), version });
+  } catch (error) {
+    exitActionInProgress = false;
+    throw error;
+  }
+  onRelaunch();
+}
+
+export function rollbackActiveHotUpdate(onRelaunch: () => void): void {
+  acquireExitAction();
+  try {
+    rollbackToBuiltin({ hotUpdatesRoot: storeOptions().hotUpdatesRoot, reason: '用户手动回退到内置版本' });
+  } catch (error) {
+    exitActionInProgress = false;
+    throw error;
+  }
+  void cancelActiveUpdateDownload();
+  onRelaunch();
 }
 
 export async function installDownloadedUpdate(
   filePath: string,
   onQuitForInstaller: () => void
-): Promise<{ ok: boolean; error?: string }> {
-  if (process.platform === 'darwin') {
-    return { ok: false, error: MAC_UPDATE_MESSAGE };
-  }
+): Promise<{ ok: boolean; notReady?: boolean; error?: string }> {
+  let acquired = false;
+  let launched = false;
   try {
     const resolvedTarget = path.resolve(filePath);
     const allowedDir = path.resolve(getUpdateTempDir()) + path.sep;
-    if (!resolvedTarget.toLowerCase().startsWith(allowedDir.toLowerCase())) {
+    if (path.dirname(resolvedTarget) + path.sep !== allowedDir) {
       return { ok: false, error: '无效的安装文件路径' };
     }
-    if (!existsSync(resolvedTarget)) {
-      return { ok: false, error: '安装包不存在，请重新下载' };
+    if (!verifiedDownloadedFiles.has(resolvedTarget)) {
+      return { ok: false, notReady: true, error: '安装包尚未完成官方校验，请重新下载' };
+    }
+    const lower = resolvedTarget.toLowerCase();
+    if (lower.endsWith('.exe')) {
+      acquireExitAction();
+      acquired = true;
+    }
+    const matches = await fs.lstat(resolvedTarget)
+      .then((stat) => stat.isFile() ? computeFileSha256(resolvedTarget) : undefined)
+      .catch(() => undefined);
+    if (!matches || matches !== downloadedFileDigests.get(resolvedTarget)) {
+      verifiedDownloadedFiles.delete(resolvedTarget);
+      downloadedFileDigests.delete(resolvedTarget);
+      return { ok: false, notReady: true, error: '安装包不存在或已变更，请重新下载' };
     }
 
-    const lower = resolvedTarget.toLowerCase();
     if (lower.endsWith('.exe')) {
       const openErr = await shell.openPath(resolvedTarget);
       if (openErr) {
@@ -1291,17 +1538,25 @@ export async function installDownloadedUpdate(
         'system',
         `已启动安装程序并准备退出当前版本：${path.basename(resolvedTarget)}`
       );
+      launched = true;
       setTimeout(() => {
         onQuitForInstaller();
       }, 650);
       return { ok: true };
     }
 
+    if (lower.endsWith('.dmg')) {
+      const openErr = await shell.openPath(resolvedTarget);
+      return openErr ? { ok: false, error: `打开 DMG 安装包失败：${openErr}` } : { ok: true };
+    }
+    if (!lower.endsWith('.zip')) return { ok: false, error: '不支持的更新包类型' };
     shell.showItemInFolder(resolvedTarget);
     recordDiagnostic('info', 'system', `已定位便携更新包：${path.basename(resolvedTarget)}`);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : '启动更新失败' };
+  } finally {
+    if (acquired && !launched) exitActionInProgress = false;
   }
 }
 

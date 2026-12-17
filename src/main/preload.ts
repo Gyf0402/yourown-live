@@ -114,6 +114,15 @@ const api: LiveHubAPI = {
   runCoreBenchmark: (iterations?: number) =>
     ipcRenderer.invoke('livehub:run-core-benchmark', iterations),
   checkForUpdates: () => ipcRenderer.invoke('livehub:check-updates'),
+  downloadHotUpdate: (options) => ipcRenderer.invoke('livehub:download-hot-update', options),
+  applyHotUpdateAndRelaunch: (version) => ipcRenderer.invoke('livehub:apply-hot-update', version),
+  rollbackHotUpdate: () => ipcRenderer.invoke('livehub:rollback-hot-update'),
+  confirmHotUpdateHealthy: () => ipcRenderer.invoke('livehub:confirm-hot-update-healthy'),
+  onMenuCheckUpdates: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('livehub:menu-check-updates', listener);
+    return () => ipcRenderer.removeListener('livehub:menu-check-updates', listener);
+  },
   downloadUpdate: (url: string, fileName: string, options?: UpdateDownloadOptions) =>
     ipcRenderer.invoke('livehub:download-update', url, fileName, options),
   cancelUpdateDownload: () => ipcRenderer.invoke('livehub:cancel-update-download'),
