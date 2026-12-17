@@ -584,6 +584,54 @@ test('抖音房间响应仍有压缩前后上限，其他地址、重定向和�
   await assert.rejects(requestRestrictedHttp(enter, {}, { ...options, maxBodyBytes: 1024 }), /体积/);
 });
 
+test('受限路径允许抖音 ttwid GET 兜底截断读取及小红书/虎牙大直播页 HTML', async t => {
+  const largeHtml = Buffer.alloc(700 * 1024, 0x61);
+  const tooLargeHtml = Buffer.alloc(1_600_000, 0x61);
+  let douyinGetHits = 0;
+  mockRequests(t, ({ url, method, response }, send) => {
+    if (url.hostname === 'live.douyin.com' && url.pathname === '/') {
+      if (method === 'HEAD') {
+        send(200, {});
+        response.end();
+        return;
+      }
+      douyinGetHits++;
+      send(200, { 'Set-Cookie': 'ttwid=from-get; Path=/', 'Content-Length': String(largeHtml.length) });
+      response.end(largeHtml);
+      return;
+    }
+    if (url.hostname === 'live.douyin.com' && url.pathname === '/webcast/room/web/enter/') {
+      send(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ status_code: 0, data: { data: [{ status: 2, title: 'ok' }] } }));
+      return;
+    }
+    if (url.searchParams.has('huge')) {
+      send(200, { 'Content-Length': String(tooLargeHtml.length) });
+      response.end(tooLargeHtml);
+      return;
+    }
+    send(200, { 'Content-Length': String(largeHtml.length) });
+    response.end(largeHtml);
+  });
+  const options = { lookupAllFn: async () => publicIp };
+  const transport = {
+    transportPolicy: 'restricted',
+    restrictedFetcher: async (url, init, readOptions) =>
+      (await requestRestrictedHttp(url, init, { ...options, ...readOptions })).response,
+  };
+  const status = await checkLiveStatuses([{ id: 'dy1', platform: 'douyin', roomId: '998877' }], transport);
+  assert.equal(status.dy1.status, 'live');
+  assert.equal(douyinGetHits, 1);
+
+  const xhsOk = await requestRestrictedHttp('https://www.xiaohongshu.com/livestream/123456', {}, options);
+  assert.equal((await xhsOk.response.text()).length, largeHtml.length);
+  const huyaOk = await requestRestrictedHttp('https://www.huya.com/123456', {}, options);
+  assert.equal((await huyaOk.response.text()).length, largeHtml.length);
+  await assert.rejects(requestRestrictedHttp('https://www.xiaohongshu.com/livestream/123456?huge=1', {}, options), /体积/);
+  await assert.rejects(requestRestrictedHttp('https://www.huya.com/123456?huge=1', {}, options), /体积/);
+  await assert.rejects(requestRestrictedHttp('https://www.xiaohongshu.com/explore/other', {}, options), /体积/);
+});
+
 function xhsFixture(roomId, title, withStream = true) {
   const payload = {
     liveStream: {

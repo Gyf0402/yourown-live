@@ -665,7 +665,7 @@ export function App() {
     };
   }, [channels, settings, hydrated, castStatus?.listening]);
 
-  const refreshLiveStatuses = useCallback(async (targetList?: Channel[]) => {
+  const refreshLiveStatuses = useCallback(async (targetList?: Channel[], options?: { maxAgeMs?: number }) => {
     const rawList = targetList ?? channelsRef.current;
     const list = rawList.filter(
       (c): c is Channel & { platform: PlatformId } =>
@@ -690,7 +690,8 @@ export function App() {
           platform: c.platform,
           roomId: c.roomId,
           ...(c.platform === 'xiaohongshu' ? { roomUrl: c.url } : {}),
-        }))
+        })),
+        options
       );
       const currentChannels = channelsRef.current;
       const currentById = new Map(currentChannels.map((c) => [c.id, c]));
@@ -739,12 +740,12 @@ export function App() {
   // Auto-check all channels on startup and every 60s (pauses when window is hidden or sidebar is collapsed)
   useEffect(() => {
     if (!hydrated) return;
-    if (!backgroundRef.current && !document.hidden) void refreshLiveStatuses();
+    if (!backgroundRef.current && !document.hidden) void refreshLiveStatuses(undefined, { maxAgeMs: 45_000 });
     const timer = window.setInterval(() => {
       if (document.hidden || backgroundRef.current || settingsRef.current.sidebarCollapsed) {
         return;
       }
-      void refreshLiveStatuses();
+      void refreshLiveStatuses(undefined, { maxAgeMs: 45_000 });
     }, 60_000);
     const onVisibility = () => {
       if (
@@ -753,7 +754,7 @@ export function App() {
         !settingsRef.current.sidebarCollapsed &&
         Date.now() - lastStatusCheckAtRef.current >= 45_000
       ) {
-        void refreshLiveStatuses();
+        void refreshLiveStatuses(undefined, { maxAgeMs: 45_000 });
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -767,7 +768,7 @@ export function App() {
   useEffect(() => {
     if (!hydrated || bossHidden || windowHidden || settings.sidebarCollapsed || document.hidden) return;
     if (Date.now() - lastStatusCheckAtRef.current >= 45_000) {
-      void refreshLiveStatuses();
+      void refreshLiveStatuses(undefined, { maxAgeMs: 45_000 });
     }
   }, [hydrated, bossHidden, windowHidden, settings.sidebarCollapsed, refreshLiveStatuses]);
 
@@ -1001,7 +1002,7 @@ export function App() {
       if (!channel || channel.platform !== platform || channel.roomId !== roomId || channel.url !== expectedUrl) return;
       const { playerObservation, category, title, anchorName, hostId, status } = result;
       if (!playerObservation) return;
-      if (status === 'live' || status === 'offline') {
+      if (status === 'live' || status === 'replay' || status === 'offline') {
         void window.livehub.reportPlayerLiveStatus({
           channelId, platform, roomId, expectedUrl, status, title, anchorName, hostId, category,
           observation: playerObservation,

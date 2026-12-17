@@ -206,3 +206,128 @@ test('遥控器和平板可区分状态不明、已下播和上次在播，不�
   assert.equal(getLiveStatusLabel('offline'), '未开播');
   assert.equal(getLiveStatusLabel('live'), '直播中');
 });
+
+test('抖音明确 room_status=2 且空房间列表直接判未开播；虎牙和 B 站轮播不覆盖为未开播', async () => {
+  const dy = room('douyin', '88001');
+  const dyT = transport(() => ({ status_code: 0, data: { room_status: 2, data: [], user: { nickname: '离线主播' } } }));
+  const dyStatus = (await checkLiveStatuses([dy], dyT.options))[dy.id];
+  assert.equal(dyStatus.status, 'offline');
+  assert.equal(dyStatus.anchorName, '离线主播');
+  assert.equal(dyT.calls.length, 1);
+
+  const hy = room('huya', '88002');
+  const hyT = transport(() => ({ data: { liveStatus: 'REPLAY', profileInfo: { nick: '轮播虎牙' } } }));
+  const hyStream = await resolveDirectStream(hy, {}, hyT.options);
+  assert.equal(hyStream.ok, false);
+  assert.equal(hyStream.status, 'replay');
+
+  const bl = room('bilibili', '88003');
+  const blT = transport(url => url.pathname.includes('get_info')
+    ? { code: 0, data: { room_id: 88003, uid: 1, live_status: 2, title: '轮播中' } }
+    : { code: 0, data: { room_id: 88003, uid: 1, live_status: 2 } });
+  const blSession = { cookies: { get: async () => [] } };
+  const blStream = await resolveDirectStream(bl, blSession, blT.options);
+  assert.equal(blStream.ok, false);
+  assert.equal(blStream.status, 'replay');
+
+  const coordinator = new LiveStatusCoordinator(async () => ({}), () => {});
+  coordinator.setChannels([hy], false);
+  const binding = { ...hy, channelId: hy.id, expectedUrl: hy.url };
+  coordinator.reportPlayerStatus({
+    ...binding, observation: coordinator.capturePlayerObservation(binding), status: 'replay', title: '轮播中',
+  });
+  assert.equal(coordinator.getSnapshot().statuses[hy.id].status, 'replay');
+});
+
+test('refresh(ids, maxAgeMs) 跳过近期已探测频道，且正在播放房间超过 90 秒仍保留上次在播', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 200000 });
+  const target = room('douyin', '99001');
+  let probes = 0;
+  let nextStatus = 'live';
+  let playing = true;
+  const coordinator = new LiveStatusCoordinator(async () => {
+    probes++;
+    return { [target.id]: { status: nextStatus, roomId: target.roomId, checkedAt: Date.now() } };
+  }, () => {}, (id) => playing && id === target.id);
+  coordinator.setChannels([target], false);
+
+  await coordinator.refresh([target.id], 45_000);
+  assert.equal(probes, 1);
+  t.mock.timers.tick(10_000);
+  await coordinator.refresh([target.id], 45_000);
+  assert.equal(probes, 1, '45 秒内重复自动轮询应直接复用结果');
+  await coordinator.refresh([target.id]);
+  assert.equal(probes, 2, '手动刷新不传 maxAgeMs 应立即探测');
+
+  nextStatus = 'unknown';
+  t.mock.timers.tick(120_000);
+  const stillPlaying = (await coordinator.refresh([target.id]))[target.id];
+  assert.equal(stillPlaying.status, 'live');
+  assert.equal(stillPlaying.stale, true);
+
+  playing = false;
+  const afterStop = (await coordinator.refresh([target.id]))[target.id];
+  assert.equal(afterStop.status, 'unknown');
+});
+
+test('投屏与平板 WebSocket 发送背压：超 256 KiB 丢弃弹幕批次，超 2 MiB 断开慢连接', async () => {
+  const { PadSessionController } = require('../dist-electron/main/pad-session.js');
+  const server = new CastServer({
+    getPersistedState: () => ({ channels: [], settings: { panes: [] } }),
+    danmakuManager: { setCastCallbacks() {}, releaseReceiverLeases() {} },
+    watchStatsTracker: { clearExternalLeases() {}, updateExternalLease() {} },
+  });
+  const sent = [];
+  let terminated = false;
+  const slowWs = {
+    readyState: 1,
+    bufferedAmount: 300 * 1024,
+    send(msg) { sent.push(msg); },
+    terminate() { terminated = true; },
+    close() { terminated = true; },
+  };
+  server.pairedDevices.set('tv-1', {
+    deviceId: 'tv-1', role: 'tv', connected: true, wsClients: new Set([slowWs]),
+  });
+  server.currentStream = { status: 'live', platform: 'huya', roomId: '100' };
+  server.handleCastDanmakuBatch('tv-1', 'huya:100', [{ id: '1', user: 'u', text: 'hi', ts: 1 }]);
+  assert.equal(sent.length, 0, '高堆积时应丢弃可丢弃的弹幕批次');
+  assert.equal(terminated, false);
+  server.handleCastDanmakuStatus('tv-1', { slotIndex: 0, state: 'connected', platform: 'huya' });
+  assert.equal(sent.length, 1, '未超硬上限时状态控制帧仍应发送');
+
+  slowWs.bufferedAmount = 3 * 1024 * 1024;
+  server.handleCastDanmakuStatus('tv-1', { slotIndex: 0, state: 'connected', platform: 'huya' });
+  assert.equal(terminated, true, '超过 2 MiB 硬上限应断开假死连接');
+  await server.shutdown();
+
+  const padSent = [];
+  let padTerminated = false;
+  const padWs = {
+    readyState: 1,
+    bufferedAmount: 300 * 1024,
+    send(msg) { padSent.push(msg); },
+    terminate() { padTerminated = true; },
+    close() { padTerminated = true; },
+  };
+  const pad = new PadSessionController({
+    getPersistedState: () => ({ channels: [], settings: { panes: [] } }),
+    getLiveStatuses: () => ({}),
+    getAuthSummary: async () => ({ platforms: {} }),
+    resolveStream: async () => ({ ok: false, status: 'error', qualities: [], lines: [], referer: '' }),
+    streamProxy: { revokeTicketsForReceiver() {}, revokeRootTickets() {} },
+    danmakuManager: { setLease() {}, releaseLease() {}, releaseReceiverLeases() {}, getSuperChatSnapshot() { return null; } },
+    watchStatsTracker: { updateExternalLease() {}, clearExternalLeases() {} },
+  });
+  pad.devices.set('pad-1', {
+    deviceId: 'pad-1', welcomed: true, activeWs: padWs, slots: [], roomRefs: new Map(),
+  });
+  pad.emitDanmakuFrame(pad.devices.get('pad-1'), { type: 'PAD_DANMAKU_BATCH', batch: [] });
+  assert.equal(padSent.length, 0);
+  pad.emitDanmakuFrame(pad.devices.get('pad-1'), { type: 'PAD_DANMAKU_STATUS', status: { state: 'connected' } });
+  assert.equal(padSent.length, 1);
+  padWs.bufferedAmount = 3 * 1024 * 1024;
+  pad.emitDanmakuFrame(pad.devices.get('pad-1'), { type: 'PAD_DANMAKU_STATUS', status: { state: 'connected' } });
+  assert.equal(padTerminated, true);
+  pad.shutdown();
+});

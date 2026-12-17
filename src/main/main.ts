@@ -178,7 +178,8 @@ const liveStatuses = new LiveStatusCoordinator(
       mainWindow.webContents.send('livehub:live-statuses-sync', packet);
     }
     castServer?.notifyLiveStatusesUpdated(packet.statuses, packet.statusSeq);
-  }
+  },
+  (channelId) => mainWatchStatsTracker.getActiveSnapshot().activePanes.some((p) => p.channelId === channelId)
 );
 let boundsSaveTimer: NodeJS.Timeout | null = null;
 const loginWindows = new Map<PlatformId, BrowserWindow>();
@@ -2900,8 +2901,12 @@ async function resolveShortLiveInputRestricted(
 
   ipcMain.handle(
     'livehub:check-live-statuses',
-    async (_event, items: LiveStatusCheckItem[]) => {
-      return Array.isArray(items) ? liveStatuses.refresh(items.map(({ id }) => id)) : {};
+    async (_event, items: LiveStatusCheckItem[], options?: { maxAgeMs?: number }) => {
+      const maxAgeMs =
+        typeof options?.maxAgeMs === 'number' && Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0
+          ? options.maxAgeMs
+          : undefined;
+      return Array.isArray(items) ? liveStatuses.refresh(items.map(({ id }) => id), maxAgeMs) : {};
     }
   );
 

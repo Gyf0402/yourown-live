@@ -1110,7 +1110,8 @@ export const LivePane = memo(function LivePane({
       !isLoading &&
       Boolean(pane.url) &&
       (Boolean(directPlayError) || (directStream !== null && !directStream.ok)) &&
-      directStream?.status !== 'offline';
+      directStream?.status !== 'offline' &&
+      directStream?.status !== 'replay';
     if (!isErrorState) return;
 
     const timer = window.setTimeout(() => {
@@ -1172,7 +1173,7 @@ export const LivePane = memo(function LivePane({
         })
         .then((res) => {
           if (!isCurrentPlayback()) return;
-          if (adjusting && !res.ok && res.status !== 'offline') return;
+          if (adjusting && !res.ok && res.status !== 'offline' && res.status !== 'replay') return;
           resolvedRequest.current = res.ok ? { request: streamRequest, previewHeight } : null;
           if (adjusting && res.ok) {
             const current = directStreamRef.current?.qualities.find(q => q.active);
@@ -1207,7 +1208,7 @@ export const LivePane = memo(function LivePane({
             }
           }
           if (stillBound && binding.channelId &&
-              (res.category || res.hostId || res.anchorName || res.status === 'offline' || res.status === 'live')) {
+              (res.category || res.hostId || res.anchorName || res.status === 'offline' || res.status === 'replay' || res.status === 'live')) {
             onDetectedCategoryRef.current?.({
               channelId: binding.channelId,
               expectedUrl,
@@ -1238,7 +1239,7 @@ export const LivePane = memo(function LivePane({
             );
           }
           if (!res.ok) {
-            if (res.status !== 'offline' && autoRetryCountRef.current < 3) {
+            if (res.status !== 'offline' && res.status !== 'replay' && autoRetryCountRef.current < 3) {
               autoRetryCountRef.current += 1;
               const delayMs = autoRetryCountRef.current * 1200;
               showTempHint(`拉流重试中 (${autoRetryCountRef.current}/3)...`);
@@ -3310,7 +3311,9 @@ export const LivePane = memo(function LivePane({
                   <div className="pane-empty-title">
                     {directStream?.status === 'offline'
                       ? `${directStream.anchorName ? `${directStream.anchorName} · ` : ''}暂未开播`
-                      : '直连拉流暂未成功'}
+                      : directStream?.status === 'replay'
+                        ? `${directStream.anchorName ? `${directStream.anchorName} · ` : ''}正在轮播`
+                        : '直连拉流暂未成功'}
                   </div>
                   <div className="pane-empty-sub">
                     {directPlayError || directStream?.error || '未能解析到实时流地址'}

@@ -1634,13 +1634,29 @@ export class CastServer {
     ws.on('error', () => {});
   }
 
-  private sendWsJson(ws: WebSocket, payload: unknown): void {
+  private sendWsRaw(ws: WebSocket, encoded: string, droppable = false): void {
     if (ws.readyState !== WebSocket.OPEN) return;
+    const buffered = typeof ws.bufferedAmount === 'number' ? ws.bufferedAmount : 0;
+    if (buffered > 2 * 1024 * 1024) {
+      try {
+        if (typeof ws.terminate === 'function') ws.terminate();
+        else ws.close(1008, 'slow consumer');
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (droppable && buffered > 256 * 1024) return;
     try {
-      ws.send(JSON.stringify(payload));
+      ws.send(encoded);
     } catch {
       // Ignore
     }
+  }
+
+  private sendWsJson(ws: WebSocket, payload: unknown): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    this.sendWsRaw(ws, JSON.stringify(payload));
   }
 
   private broadcastToRole(role: CastDeviceRole, payload: unknown): void {
@@ -1648,13 +1664,7 @@ export class CastServer {
     for (const dev of this.pairedDevices.values()) {
       if (dev.role !== role) continue;
       for (const ws of dev.wsClients) {
-        if (ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.send(encoded);
-          } catch {
-            // Ignore
-          }
-        }
+        this.sendWsRaw(ws, encoded);
       }
     }
   }
@@ -2317,7 +2327,7 @@ export class CastServer {
         avatarUrl: res.avatarUrl,
         coverUrl: res.coverUrl,
         category: res.category,
-        status: res.status === 'offline' ? 'offline' : 'error',
+        status: res.status === 'offline' || res.status === 'replay' ? 'offline' : 'error',
         error: res.error || '拉流暂未成功',
         loaderType: 'standard',
         qualities: res.qualities || [],
@@ -2469,13 +2479,7 @@ export class CastServer {
       batch,
     });
     for (const ws of dev.wsClients) {
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(encoded);
-        } catch {
-          // Ignore
-        }
-      }
+      this.sendWsRaw(ws, encoded, true);
     }
   }
 
@@ -2487,13 +2491,7 @@ export class CastServer {
       status: ev,
     });
     for (const ws of dev.wsClients) {
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(encoded);
-        } catch {
-          // Ignore
-        }
-      }
+      this.sendWsRaw(ws, encoded);
     }
   }
 }

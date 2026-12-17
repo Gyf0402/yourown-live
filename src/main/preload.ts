@@ -93,8 +93,8 @@ const api: LiveHubAPI = {
     ipcRenderer.invoke('livehub:resolve-live-input', rawInput, fallbackPlatform),
   resolveStream: (req: DirectStreamRequest) =>
     ipcRenderer.invoke('livehub:resolve-stream', req),
-  checkLiveStatuses: (items: LiveStatusCheckItem[]) =>
-    ipcRenderer.invoke('livehub:check-live-statuses', items),
+  checkLiveStatuses: (items: LiveStatusCheckItem[], options?: { maxAgeMs?: number }) =>
+    ipcRenderer.invoke('livehub:check-live-statuses', items, options),
   startDanmaku: (
     slotIndex: number,
     platform: PlatformId,

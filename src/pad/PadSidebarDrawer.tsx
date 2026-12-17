@@ -36,7 +36,7 @@ export function PadSidebarDrawer({ connection, activeSlot, visibleCount, onClose
   const filtered = channels.filter((channel) =>
     (currentGroup === '全部' || channel.group === currentGroup) &&
     (!liveOnly || (statuses[channel.id]?.status ?? channel.liveStatus) === 'live') &&
-    `${channel.name} ${channel.roomId} ${statuses[channel.id]?.title ?? channel.liveTitle ?? ''} ${PLATFORMS[channel.platform].name}`
+    `${channel.name} ${channel.roomId} ${(statuses[channel.id] ? statuses[channel.id].title : channel.liveTitle) ?? ''} ${PLATFORMS[channel.platform].name}`
       .toLowerCase().includes(query.trim().toLowerCase()),
   ).sort((first, second) => Number(second.pinned) - Number(first.pinned));
 

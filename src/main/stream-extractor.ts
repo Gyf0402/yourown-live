@@ -321,7 +321,7 @@ async function fetchFreshAnonymousDouyinTtwid(): Promise<string> {
       const getResp = await fetchFromPlatform('https://live.douyin.com/', {
         headers: { 'User-Agent': DOUYIN_WEB_UA },
         signal: controller.signal,
-      });
+      }, { stopAfterBytes: 1 });
       setCookies = getResp.headers.getSetCookie ? getResp.headers.getSetCookie() : [];
       ttwid =
         setCookies
@@ -571,14 +571,18 @@ async function extractHuya(
       ok: false,
       platform: 'huya',
       roomId: req.roomId,
-      status: state === 'unknown' ? 'error' : 'offline',
+      status: state === 'unknown' ? 'error' : state,
       title,
       anchorName,
       category,
       referer,
       qualities: [],
       lines: [],
-      error: state === 'unknown' ? '未获取到虎牙直播状态，请稍后重试' : '主播暂未开播',
+      error: state === 'unknown'
+        ? '未获取到虎牙直播状态，请稍后重试'
+        : state === 'replay'
+          ? '主播当前正在轮播，可切换网页模式观看'
+          : '主播暂未开播',
     };
   }
 
@@ -1313,20 +1317,25 @@ async function extractBilibili(
   // 只有可信的非直播状态才能结束正在播放的流，接口异常或状态缺失均可重试。
   if (playFailed || liveStatus !== 'live') {
     const anchorName = await getBilibiliAnchorName(uid);
-    const offline = liveStatus === 'offline' || liveStatus === 'replay';
+    const isReplay = liveStatus === 'replay';
+    const isOffline = liveStatus === 'offline';
     return {
       ok: false,
       platform: 'bilibili',
       roomId: req.roomId,
       canonicalRoomId: String(playData?.room_id || realRid),
-      status: offline ? 'offline' : 'error',
+      status: isReplay ? 'replay' : isOffline ? 'offline' : 'error',
       title,
       anchorName,
       category,
       referer,
       qualities: [],
       lines: [],
-      error: offline ? '主播暂未开播' : firstPlayEnvelope?.message || 'B站播放接口响应异常，正在重试',
+      error: isReplay
+        ? '主播当前正在轮播，可切换网页模式观看'
+        : isOffline
+          ? '主播暂未开播'
+          : firstPlayEnvelope?.message || 'B站播放接口响应异常，正在重试',
     };
   }
 
@@ -1882,6 +1891,7 @@ async function fetchDouyinRoom(roomId: string, timeoutMs: number) {
   type DouyinEnterResponse = {
     status_code?: number;
     data?: {
+      room_status?: number;
       user?: { nickname?: string };
       partition_road_map?: {
         partition?: { title?: string };
@@ -1930,16 +1940,28 @@ async function fetchDouyinRoom(roomId: string, timeoutMs: number) {
       },
     });
     const data = json?.data;
-    const room = data?.data?.[0];
-    const state = statusCode(room?.status);
-    if (!data || !room || (json.status_code !== undefined && statusCode(json.status_code) !== 0) ||
-        (state !== 2 && state !== 4)) return null;
+    if (!data || (json.status_code !== undefined && statusCode(json.status_code) !== 0)) return null;
+    const room = data.data?.[0];
     const map = data.partition_road_map;
+    const category = (map?.sub_partition?.title || map?.partition?.title || '').trim() || undefined;
+    if (!room) {
+      if (statusCode(data.room_status) === 2) {
+        return {
+          room: undefined,
+          status: 'offline' as const,
+          anchorName: data.user?.nickname,
+          category,
+        };
+      }
+      return null;
+    }
+    const state = statusCode(room.status);
+    if (state !== 2 && state !== 4) return null;
     return {
       room,
       status: state === 2 ? 'live' as const : 'offline' as const,
       anchorName: data.user?.nickname || room.owner?.nickname,
-      category: (map?.sub_partition?.title || map?.partition?.title || '').trim() || undefined,
+      category,
     };
   };
   // 只有空响应或状态不完整时才刷新一次匿名会话，HTTP 错误和超时不重复等待。
@@ -1965,8 +1987,8 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   }
 
   const { room, anchorName, category } = info;
-  const title = room.title;
-  if (info.status === 'offline') {
+  const title = room?.title;
+  if (info.status === 'offline' || !room) {
     return {
       ok: false,
       platform: 'douyin',
@@ -3388,7 +3410,7 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
           status: info.status,
           roomId: item.roomId,
           anchorName: info.anchorName,
-          title: info.room.title,
+          title: info.room?.title,
           category: info.category,
           checkedAt,
         };

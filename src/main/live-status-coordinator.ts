@@ -31,7 +31,8 @@ export class LiveStatusCoordinator {
 
   constructor(
     private readonly probe: StatusProbe,
-    private readonly publish: (packet: LiveStatusSyncPacket) => void
+    private readonly publish: (packet: LiveStatusSyncPacket) => void,
+    private readonly isActivelyPlaying?: (channelId: string) => boolean
   ) {}
 
   getSnapshot(): LiveStatusSyncPacket {
@@ -95,7 +96,8 @@ export class LiveStatusCoordinator {
     const { observation, roomId, status, title, anchorName, hostId, category } = report;
     if (!target || !observation || target.targetVersion !== observation.targetVersion ||
         !Number.isSafeInteger(observation.requestSeq) || observation.requestSeq <= (target.lastPlayerRequestSeq ?? 0) ||
-        observation.requestSeq > this.nextPlayerRequestSeq || (status !== 'live' && status !== 'offline')) return;
+        observation.requestSeq > this.nextPlayerRequestSeq ||
+        (status !== 'live' && status !== 'replay' && status !== 'offline')) return;
 
     target.lastPlayerRequestSeq = observation.requestSeq;
     if (this.active.get(target.id) === target) this.playerUpdatesDuringProbe.add(target);
@@ -110,18 +112,24 @@ export class LiveStatusCoordinator {
     this.emit();
   }
 
-  async refresh(channelIds: Iterable<string>): Promise<Record<string, LiveRoomStatus>> {
+  async refresh(channelIds: Iterable<string>, maxAgeMs?: number): Promise<Record<string, LiveRoomStatus>> {
     const requested: StatusTarget[] = [];
+    const cutoff = maxAgeMs !== undefined && maxAgeMs > 0 ? Date.now() - maxAgeMs : undefined;
+    let queued = false;
     for (const id of new Set(channelIds)) {
       const target = this.targets.get(id);
       if (!target) continue;
       requested.push(target);
+      if (cutoff !== undefined && target.lastProbeAt !== undefined && target.lastProbeAt > cutoff) continue;
       if (this.active.get(id) !== target) this.pending.set(id, target);
+      queued = true;
     }
     if (requested.length === 0) return {};
-    do {
-      await this.start();
-    } while (requested.some((item) => this.pending.get(item.id) === item || this.active.get(item.id) === item));
+    if (queued) {
+      do {
+        await this.start();
+      } while (requested.some((item) => this.pending.get(item.id) === item || this.active.get(item.id) === item));
+    }
     return Object.fromEntries(requested.flatMap((target) =>
       this.targets.get(target.id) === target && this.statuses[target.id]
         ? [[target.id, this.statuses[target.id]]]
@@ -130,11 +138,7 @@ export class LiveStatusCoordinator {
   }
 
   public async refreshStale(maxAgeMs: number): Promise<void> {
-    const cutoff = Date.now() - maxAgeMs;
-    const ids = [...this.targets.values()]
-      .filter(target => target.lastProbeAt === undefined || target.lastProbeAt <= cutoff)
-      .map(target => target.id);
-    await this.refresh(ids);
+    await this.refresh(this.targets.keys(), maxAgeMs);
   }
 
   // 桌面窗口隐藏时暂停自身轮询，仍在展示主播库的遥控器和平板共用这个定时器。
@@ -177,7 +181,7 @@ export class LiveStatusCoordinator {
         const status = result ?? { status: 'unknown', roomId: target.roomId, checkedAt: probeAt };
         if (previous && status.checkedAt < previous.checkedAt) continue;
         if (status.status === 'unknown' && (previous?.status === 'live' || previous?.status === 'replay') &&
-            now - previous.checkedAt < RECENT_LIVE_GRACE_MS) {
+            (now - previous.checkedAt < RECENT_LIVE_GRACE_MS || this.isActivelyPlaying?.(id))) {
           this.statuses[id] = { ...previous, stale: true };
         } else {
           this.statuses[id] = status;

@@ -433,6 +433,11 @@ button, input, select, textarea {
   color: #7dd3fc;
 }
 
+.rm-status-dot.stale {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
 .rm-empty {
   padding: 28px;
   text-align: center;

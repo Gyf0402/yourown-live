@@ -121,8 +121,20 @@ function projectOptions(items: StreamOptionItem[]): StreamOptionItem[] {
   }));
 }
 
-function send(ws: WebSocket | null, payload: unknown) {
+const PAD_WS_DANMAKU_MAX_BUFFERED_BYTES = 256 * 1024;
+const PAD_WS_HARD_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+
+function send(ws: WebSocket | null, payload: unknown, droppable = false) {
   if (ws?.readyState !== 1) return;
+  const buffered = typeof ws.bufferedAmount === 'number' ? ws.bufferedAmount : 0;
+  if (buffered > PAD_WS_HARD_MAX_BUFFERED_BYTES) {
+    try {
+      if (typeof ws.terminate === 'function') ws.terminate();
+      else ws.close(1008, 'slow consumer');
+    } catch { /* 由心跳和关闭事件清理 */ }
+    return;
+  }
+  if (droppable && buffered > PAD_WS_DANMAKU_MAX_BUFFERED_BYTES) return;
   try { ws.send(JSON.stringify(payload)); } catch { /* 由心跳和关闭事件清理 */ }
 }
 
@@ -431,7 +443,7 @@ export class PadSessionController {
   }
 
   private emitDanmakuFrame(dev: PadDevice, frame: PadDanmakuEventFrame) {
-    if (dev.welcomed) send(dev.activeWs, frame);
+    if (dev.welcomed) send(dev.activeWs, frame, frame.type === 'PAD_DANMAKU_BATCH');
   }
 
   private getDanmakuRecipient(lease: DanmakuLeaseDescriptor, leaseGeneration: number, deliveryRoomKey: string) {
@@ -760,8 +772,12 @@ export class PadSessionController {
         return proxyUrl;
       };
       if (result?.status !== 'live' || !result.ok) {
-        next.status = result?.status === 'offline' ? 'offline' : 'error';
-        next.error = next.status === 'offline' ? '主播暂未开播' : '直播流解析失败，请稍后重试';
+        next.status = result?.status === 'offline' || result?.status === 'replay' ? 'offline' : 'error';
+        next.error = result?.status === 'replay'
+          ? '主播当前正在轮播'
+          : next.status === 'offline'
+            ? '主播暂未开播'
+            : '直播流解析失败，请稍后重试';
       } else {
         const hls = pipeline.hls && result.hlsUrl;
         const flv = negotiateFlv;

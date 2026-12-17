@@ -25,6 +25,7 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_HEADERS = ['cookie', 'cookie2', 'authorization', 'proxy-authorization', 'referer', 'xy-common-params'];
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const DOUYIN_ROOM_MAX_BYTES = 2 * 1024 * 1024;
+const LARGE_HTML_ROOM_MAX_BYTES = 1_500_000;
 
 export interface RestrictedHttpOptions {
   deadlineAt?: number;
@@ -246,12 +247,22 @@ export async function requestRestrictedHttp(
         continue;
       }
 
-      // 抖音房间的完整 JSON 常超过 512 KiB。仅直达该接口的请求使用较高的上限，
-      // 跳转后的页面仍沿用默认限制，readBody 同时限制网络字节数和解压后大小。
+      // 抖音房间 JSON 常超 512 KiB，小红书/虎牙直达直播页 HTML 也可能超过 512 KiB。
+      // 仅对明确白名单的直达（或小红书直播页）GET 200 响应放宽上限，跳转后的任意页面沿用默认 512 KiB，
+      // readBody 同时限制网络字节数和解压后大小。
       const douyinRoom = hop === 0 && method === 'GET' && status === 200 &&
         url.origin === 'https://live.douyin.com' && url.pathname === '/webcast/room/web/enter/' &&
         /^\d+$/.test(url.searchParams.get('web_rid') ?? '');
-      const maxBytes = explicitLimit ?? (douyinRoom ? DOUYIN_ROOM_MAX_BYTES : DEFAULT_MAX_BYTES);
+      const xhsRoomHtml = method === 'GET' && status === 200 &&
+        url.origin === 'https://www.xiaohongshu.com' && url.pathname.startsWith('/livestream/');
+      const huyaRoomHtml = hop === 0 && method === 'GET' && status === 200 &&
+        url.origin === 'https://www.huya.com' && /^\/[a-zA-Z0-9_-]{1,64}$/.test(url.pathname);
+      const routeMaxBytes = douyinRoom
+        ? DOUYIN_ROOM_MAX_BYTES
+        : (xhsRoomHtml || huyaRoomHtml)
+          ? LARGE_HTML_ROOM_MAX_BYTES
+          : DEFAULT_MAX_BYTES;
+      const maxBytes = explicitLimit ?? routeMaxBytes;
       const prefixBytes = options.stopAfterBytes;
       const stopAfterBytes = prefixBytes && Number.isSafeInteger(prefixBytes) && prefixBytes > 0
         ? Math.min(prefixBytes, maxBytes) : undefined;

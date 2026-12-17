@@ -261,7 +261,7 @@ export interface DirectStreamResult {
   roomId: string;
   canonicalRoomId?: string;
   hostId?: string;
-  status: 'live' | 'offline' | 'error';
+  status: 'live' | 'replay' | 'offline' | 'error';
   title?: string;
   anchorName?: string;
   avatarUrl?: string;
@@ -443,7 +443,7 @@ export interface PlayerLiveStatusReport {
   platform: PlatformId;
   roomId: string;
   expectedUrl: string;
-  status: 'live' | 'offline';
+  status: 'live' | 'replay' | 'offline';
   title?: string;
   anchorName?: string;
   hostId?: string;
@@ -891,7 +891,8 @@ export interface LiveHubAPI {
   resolveStream: (req: DirectStreamRequest) => Promise<DirectStreamResult>;
   reportPlayerLiveStatus: (report: PlayerLiveStatusReport) => Promise<void>;
   checkLiveStatuses: (
-    items: LiveStatusCheckItem[]
+    items: LiveStatusCheckItem[],
+    options?: { maxAgeMs?: number }
   ) => Promise<Record<string, LiveRoomStatus>>;
   startDanmaku: (
     slotIndex: number,
