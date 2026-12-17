@@ -21,9 +21,10 @@ import type {
   WatchStatsSaveResult,
   WatchStatsStore,
   WatchStatsSyncSnapshot,
+  WatchStatsUpdate,
 } from './types';
 
-export type WatchRealtimeListener = () => void;
+export type WatchRealtimeListener = (update: WatchStatsUpdate) => void;
 export type WatchSummaryListener = (lookup: Record<string, number>) => void;
 
 const DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25_000;
@@ -115,6 +116,7 @@ export class WatchStatsTracker {
   private savedSeq = 0;
   private forceNextSave = false;
   private historyRevision = 0;
+  private syncSequence = 0;
   private inFlightFlush: Promise<boolean> | null = null;
 
   private realtimeListeners = new Set<WatchRealtimeListener>();
@@ -286,6 +288,7 @@ export class WatchStatsTracker {
       solo: p.solo,
     }));
     return {
+      sequence: this.syncSequence,
       store: this.store,
       readError: this.readError,
       historyRevision: this.historyRevision,
@@ -858,16 +861,18 @@ export class WatchStatsTracker {
       return;
     }
 
+    const previousDaily = this.store.daily;
+    const previousRevision = this.historyRevision;
     const recorded = this.recordEligibleSlice(eligible, rawElapsed, now);
     if (!recorded) return;
 
-    if (this.realtimeListeners.size > 0) {
-      this.notifyRealtime();
-    }
-
-    if (now - this.lastSummaryBroadcastAt >= this.summaryBroadcastIntervalMs) {
+    const refreshSummary = now - this.lastSummaryBroadcastAt >= this.summaryBroadcastIntervalMs;
+    if (refreshSummary) {
       this.refreshLookupAndNotifySummary(now);
     }
+    // First tick of the day may prune old buckets and change the archived totals.
+    const ordinaryTick = previousRevision === this.historyRevision && previousDaily === this.store.daily;
+    this.notifyRealtime(ordinaryTick, refreshSummary);
 
     if (this.hydrated && now - this.lastFlushAt >= this.autoFlushIntervalMs) {
       void this.flushAsync();
@@ -899,9 +904,27 @@ export class WatchStatsTracker {
     }
   }
 
-  private notifyRealtime(): void {
+  private notifyRealtime(ordinaryTick = false, includeSummary = false): void {
+    this.syncSequence++;
+    if (!this.realtimeListeners.size) return;
+    const snapshot = this.getSyncSnapshot();
+    const today = this.store.daily[this.lastObservedDateKey];
+    let update: WatchStatsUpdate = snapshot;
+    if (ordinaryTick && today) {
+      const { store, lookup, ...live } = snapshot;
+      const { wallClockSeconds, streamSeconds, unmutedSeconds, hourlyWallSeconds } = store.totals;
+      const streamers: WatchStatsStore['streamers'] = {};
+      for (const key of live.activeStreamerKeys) {
+        if (store.streamers[key]) streamers[key] = store.streamers[key];
+      }
+      update = {
+        ...live, updatedAt: store.updatedAt, today, streamers,
+        totals: { wallClockSeconds, streamSeconds, unmutedSeconds, hourlyWallSeconds },
+        ...(includeSummary ? { lookup } : {}),
+      };
+    }
     for (const fn of this.realtimeListeners) {
-      fn();
+      fn(update);
     }
   }
 }

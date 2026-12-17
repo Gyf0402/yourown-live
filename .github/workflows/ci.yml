@@ -121,6 +121,37 @@ jobs:
       - name: Run unit tests
         run: pnpm test
 
+  verify-windows:
+    name: Windows playback and native fallback
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:rust
+      - run: pnpm build
+      - name: Exercise offline desktop playback
+        run: pnpm test:playback
+      - name: Test the bundled GNU addon before compiling MSVC
+        run: node --test tests/*.test.cjs
+        env:
+          LIVEHUB_EXPECT_ADDON: livehub-core.win32-x64-gnu.node
+      - run: cargo build --manifest-path crates/livehub-core/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+      - name: Test with required MSVC addon
+        run: pnpm test
+        env:
+          LIVEHUB_EXPECT_ADDON: livehub-core.win32-x64-msvc.node
+      - name: Test JS fallback
+        run: node --test tests/*.test.cjs
+        env:
+          LIVEHUB_DISABLE_NATIVE: '1'
+
   rust-check:
     name: Rust Core Check
     runs-on: ubuntu-latest

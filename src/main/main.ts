@@ -225,22 +225,14 @@ function invalidateMainFrameSends(): void {
   mainFrameSendValidity = new AbortController();
 }
 
-function emitWatchStatsSnapshotToRenderer(force = false): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const windowHidden = !mainWindow.isVisible() || mainWindow.isMinimized();
-  if (!force && (isBossHidden || windowHidden)) return;
+mainWatchStatsTracker.subscribeRealtime(update => {
+  if (!mainWindow || mainWindow.isDestroyed() || isBossHidden ||
+      !mainWindow.isVisible() || mainWindow.isMinimized()) return;
   try {
-    mainWindow.webContents.send(
-      'livehub:watch-stats-updated',
-      mainWatchStatsTracker.getSyncSnapshot()
-    );
+    mainWindow.webContents.send('livehub:watch-stats-updated', update);
   } catch {
     // Ignore if webContents is not ready
   }
-}
-
-mainWatchStatsTracker.subscribeRealtime(() => {
-  emitWatchStatsSnapshotToRenderer(false);
 });
 
 app.on('second-instance', () => { if (!isQuitting) showMainWindow(); });
@@ -275,6 +267,8 @@ function createDefaultSettings(): AppSettings {
     globalMuted: false,
     soloSlotIndex: null,
     autoHighestQuality: true,
+    stageQualityMode: 'quality',
+    compactFlvBuffer: false,
     hideGiftEffects: true,
     volumeNormalize: false,
     danmakuEnabled: true,
@@ -342,6 +336,9 @@ async function readPersistedState(): Promise<PersistedState | null> {
         layout,
         stageDockCount,
         stageMainSlotIndex,
+        stageQualityMode: parsed.settings?.stageQualityMode === 'balanced' || parsed.settings?.stageQualityMode === 'economy'
+          ? parsed.settings.stageQualityMode : 'quality',
+        compactFlvBuffer: parsed.settings?.compactFlvBuffer === true,
         ...(layout === 'stage' ? {
           splitRatios: {
             col: parsed.settings?.splitRatios?.col ?? 50,
@@ -973,13 +970,11 @@ function syncDanmakuVisibility(): void {
     mainWindow.isMinimized();
   const effectiveHidden = isBossHidden || windowHidden;
   danmakuManager.setRendererHidden(effectiveHidden);
+  // The tracker emits one full snapshot on restore, even if both show and restore fire.
   mainWatchStatsTracker.setWindowVisibility({
     hidden: windowHidden,
     bossHidden: isBossHidden,
   });
-  if (!effectiveHidden) {
-    emitWatchStatsSnapshotToRenderer(true);
-  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
       mainWindow.webContents.send('livehub:window-visibility', {

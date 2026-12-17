@@ -15,7 +15,8 @@ import type {
   LiveHubAPI,
   WatchStatsSaveOptions,
   WatchStatsStore,
-  WatchStatsSyncSnapshot,
+  WatchStatsTick,
+  WatchStatsUpdate,
 } from '../shared/types';
 
 export type { ActiveLiveWatchSnapshot, WatchStatsTrackerOptions };
@@ -38,6 +39,8 @@ class RendererWatchStatsBridge {
   private store: WatchStatsStore = createEmptyWatchStatsStore();
   private readError: string | null = null;
   private historyRevision = 0;
+  private sequence = -1;
+  private pendingTick: WatchStatsTick | null = null;
   private lookup: Record<string, number> = {};
   private activeStreamerKeys = new Set<string>();
   private activeSessionSecondsByKey = new Map<string, number>();
@@ -76,14 +79,25 @@ class RendererWatchStatsBridge {
     });
   }
 
-  private applySnapshot(snap: WatchStatsSyncSnapshot): void {
-    if (!snap || typeof snap !== 'object') return;
-    const prevLookupJson = JSON.stringify(this.lookup);
-    this.store = sanitizeWatchStatsStore(snap.store);
+  private applySnapshot(snap: WatchStatsUpdate): void {
+    if (!snap || typeof snap !== 'object' || snap.sequence < this.sequence) return;
+    if ('store' in snap) {
+      this.store = sanitizeWatchStatsStore(snap.store);
+    } else {
+      if (snap.sequence === this.sequence) return;
+      if (this.sequence < 0 || snap.sequence !== this.sequence + 1 || snap.historyRevision !== this.historyRevision) {
+        if (!this.pendingTick || snap.sequence > this.pendingTick.sequence) this.pendingTick = snap;
+        if (!this.hydrateInFlight) void this.hydrate().catch(() => {});
+        return;
+      }
+      this.store.updatedAt = snap.updatedAt;
+      this.store.daily[snap.today.date] = snap.today;
+      Object.assign(this.store.streamers, snap.streamers);
+      Object.assign(this.store.totals, snap.totals);
+    }
+    this.sequence = snap.sequence;
     this.readError = snap.readError ?? null;
-    this.historyRevision =
-      typeof snap.historyRevision === 'number' ? snap.historyRevision : this.historyRevision + 1;
-    this.lookup = snap.lookup || {};
+    this.historyRevision = snap.historyRevision;
     this.activeStreamerKeys = new Set(snap.activeStreamerKeys || []);
     this.activeSessionSecondsByKey = new Map(
       Object.entries(snap.activeSessionSecondsByKey || {})
@@ -102,14 +116,14 @@ class RendererWatchStatsBridge {
       solo: p.solo,
     }));
 
-    const nextLookupJson = JSON.stringify(this.lookup);
-    if (nextLookupJson !== prevLookupJson) {
+    if (snap.lookup && JSON.stringify(this.lookup) !== JSON.stringify(snap.lookup)) {
+      this.lookup = snap.lookup;
       for (const fn of this.summaryListeners) {
         fn(this.lookup);
       }
     }
     for (const fn of this.realtimeListeners) {
-      fn();
+      fn(snap);
     }
   }
 
@@ -130,11 +144,20 @@ class RendererWatchStatsBridge {
           await api.reportDesktopWatchSlot?.(slotIdx, payload);
         }
       }
-      const snap = await api.getWatchStatsSnapshot!();
-      this.applySnapshot(snap);
-      for (const fn of this.summaryListeners) {
-        fn(this.lookup);
-      }
+      // Keep only the latest tick across a resync. A second gap during the read
+      // requires another snapshot, but a contiguous tick can be applied directly.
+      do {
+        const requested = this.pendingTick;
+        this.applySnapshot(await api.getWatchStatsSnapshot!());
+        const pending = this.pendingTick;
+        this.pendingTick = null;
+        if (!pending || pending.sequence <= this.sequence) break;
+        if (pending.sequence === this.sequence + 1 && pending.historyRevision === this.historyRevision) {
+          this.applySnapshot(pending);
+          break;
+        }
+        if (pending === requested) break;
+      } while (true);
       return this.store;
     })().finally(() => {
       this.hydrateInFlight = null;

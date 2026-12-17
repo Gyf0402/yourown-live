@@ -550,6 +550,56 @@ html[data-theme='dark'] .layout-pill.active {
   background: var(--bg-hover);
 }
 
+.playback-preferences {
+  width: 302px;
+  max-height: calc(100vh - var(--topbar-h) - 20px);
+  overflow-y: auto;
+}
+
+.dock-quality {
+  margin: 4px 8px;
+  padding: 10px 0;
+  border-block: 1px solid var(--divider);
+}
+
+.dock-quality strong {
+  font-size: var(--text-body);
+  font-weight: 500;
+}
+
+.dock-quality > span {
+  font-size: var(--text-caption);
+  color: var(--text-2);
+}
+
+.dock-quality-options {
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  margin: 7px 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--bg-track);
+}
+
+.dock-quality-options button {
+  flex: 1;
+  border-radius: var(--r-xs);
+  line-height: 27px;
+  font-size: var(--text-body);
+  color: var(--text-2);
+}
+
+.dock-quality-options button:hover {
+  background: var(--bg-hover);
+}
+
+.dock-quality-options button[aria-checked="true"] {
+  color: var(--accent-text);
+  font-weight: 600;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+}
+
 .menu-switch-icon {
   width: 28px;
   height: 28px;

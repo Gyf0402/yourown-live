@@ -27,6 +27,21 @@ const {
 } = require('../dist-electron/shared/superchat.js');
 
 const { DanmakuManager } = require('../dist-electron/main/danmaku-manager.js');
+const { getNativeCore, getRustCoreStatus } = require('../dist-electron/main/native-core.js');
+
+// Exercise the same wire fixtures through actual N-API entry points when available.
+function checkNative(platform, method, packet, expected) {
+  if (!getRustCoreStatus().decoders[platform]) return;
+  const actual = getNativeCore()[method](packet);
+  const normalize = batch => ({
+    messages: batch.messages.map(({ text, user, color, uid }) => ({ text, user, color, uid: uid?.toString() })),
+    superChats: batch.superChats.map(({ id, text, user, price, durationSec, uid, isJpn }) =>
+      ({ id, text, user, price, durationSec, uid: uid?.toString(), isJpn: !!isJpn })),
+    deleted: batch.deletedSuperChatIds,
+    refresh: !!batch.huyaBoardRefreshHint,
+  });
+  assert.deepEqual(normalize(actual), normalize(expected), method);
+}
 
 function packDouyuStt(bodyStr) {
   const body = Buffer.from(`${bodyStr}\0`, 'utf-8');
@@ -111,7 +126,9 @@ test('Douyu decoder extracts nested comm_chatmsg, decimal cprice, and double-esc
   const pkt2 = packDouyuStt(`type@=voice_trlt/list@=${voiceListEncoded}/`);
   const pkt3 = packDouyuStt('type@=chatmsg/nn@=路人/txt@=普通弹幕/col@=2/uid@=123/');
 
-  const res = decodeDouyuFrameWithSc(Buffer.concat([pkt1, pkt2, pkt3]), 1700000000000);
+  const packet = Buffer.concat([pkt1, pkt2, pkt3]);
+  const res = decodeDouyuFrameWithSc(packet, 1700000000000);
+  checkNative('douyu', 'decodeDouyuFrameV2', packet, res);
   assert.equal(res.messages.length, 1);
   assert.equal(res.messages[0].text, '普通弹幕');
   assert.equal(res.messages[0].color, '#38bdf8');
@@ -174,6 +191,7 @@ test('Bilibili decoder handles Brotli SC, _JPN precedence, _DELETE, and HTTP sna
   const outer = packBili(5, brotliBody, 3);
 
   const res = await decodeBilibiliPacketWithSc(outer, 1700000005000);
+  checkNative('bilibili', 'decodeBilibiliPacketV2', outer, res);
   assert.equal(res.superChats.length, 2);
   assert.equal(res.superChats[0].id, 'bili:778899');
   assert.equal(res.superChats[0].text.length, 150);
@@ -249,6 +267,7 @@ test('Huya decoder parses exact protocol cmd=22 (HYPushMessageV2 tag 0=groupId, 
   const outerV2 = Buffer.concat([tarsInt(0, 22), tarsBytes(1, pushV2)]);
 
   const resV2 = await decodeHuyaFrameWithSc(outerV2, 1700000000000);
+  checkNative('huya', 'decodeHuyaFrameV2', outerV2, resV2);
   assert.equal(resV2.messages.length, 1);
   assert.equal(resV2.messages[0].user, '虎牙普通观众');
   assert.equal(resV2.messages[0].text, '这波操作秀');
@@ -267,6 +286,7 @@ test('Huya decoder parses exact protocol cmd=22 (HYPushMessageV2 tag 0=groupId, 
   const pushV1 = Buffer.concat([tarsInt(1, 2001314), tarsBytes(2, notifyPayload), tarsInt(3, 1)]);
   const outerV1 = Buffer.concat([tarsInt(0, 7), tarsBytes(1, pushV1)]);
   const resNotify = await decodeHuyaFrameWithSc(outerV1, 1700000000000);
+  checkNative('huya', 'decodeHuyaFrameV2', outerV1, resNotify);
   assert.equal(resNotify.superChats.length, 0);
   assert.equal(resNotify.huyaBoardRefreshHint, true);
 

@@ -17,6 +17,7 @@ import {
   sanitizeXiaohongshuLiveRoomUrl,
 } from '../shared/platforms';
 import { recordDiagnostic } from './diagnostics';
+import { previewTier } from './preview-quality';
 import { probeVerifiedPublicUrl } from './cast-stream-proxy';
 import { normalizeLiveTarget, restrictedFetch, type RestrictedFetcher, type RestrictedReadOptions } from './restricted-http';
 
@@ -255,18 +256,18 @@ function md5(input: string): string {
   return crypto.createHash('md5').update(String(input)).digest('hex');
 }
 
-async function fetchWithTimeout(
+// A fetch promise resolves at the headers. Keep the deadline alive through body consumption.
+function readPlatformResponse<T>(
   url: string,
-  init: RequestInit = {},
-  timeoutMs = 7000
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFromPlatform(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  read: (response: Response) => Promise<T>,
+  { session, timeoutMs = 7000, ...init }: RequestInit & { session?: Session; timeoutMs?: number } = {}
+): Promise<T> {
+  return withRequestDeadline(timeoutMs, async signal => {
+    const response = session
+      ? await sessionFetchForPlatform(session, url, { ...init, signal })
+      : await fetchFromPlatform(url, { ...init, signal });
+    return read(response);
+  }, init.signal ?? extractorTransport.getStore()?.signal);
 }
 
 async function fetchFreshAnonymousDouyinTtwid(): Promise<string> {
@@ -389,10 +390,9 @@ async function resolveHuyaNumericRid(roomId: string): Promise<string> {
   const cached = huyaRidCache.get(cacheKey);
   if (cached) return cached;
 
-  const resp = await fetchWithTimeout(`https://m.huya.com/${encodeURIComponent(roomId)}`, {
+  const html = await readPlatformResponse(`https://m.huya.com/${encodeURIComponent(roomId)}`, r => r.text(), {
     headers: { 'User-Agent': MOBILE_UA, Referer: 'https://m.huya.com/' },
   });
-  const html = await resp.text();
   const match =
     html.match(/"lProfileRoom"\s*:\s*(\d+)/) ||
     html.match(/"lp"\s*:\s*(\d+)/) ||
@@ -432,14 +432,12 @@ async function fetchHuyaDesktopStream(
   rateArray: HuyaBitRate[];
 } | null> {
   try {
-    const resp = await sessionFetchWithTimeout(
-      liveSession,
+    const html = await readPlatformResponse(
       `https://www.huya.com/${encodeURIComponent(roomId)}`,
-      5500,
-      { headers: { 'User-Agent': DESKTOP_UA, Referer: 'https://www.huya.com/' } }
+      async r => r.ok ? r.text() : null,
+      { session: liveSession, timeoutMs: 5500, headers: { 'User-Agent': DESKTOP_UA, Referer: 'https://www.huya.com/' } }
     );
-    if (!resp.ok) return null;
-    const html = await resp.text();
+    if (!html) return null;
     const marker = /\bhyPlayerConfig\s*=\s*\{[\s\S]*?\bstream\s*:\s*(?=\{)/.exec(html);
     if (!marker) return null;
 
@@ -503,16 +501,16 @@ async function extractHuya(
   const referer = 'https://www.huya.com/';
   const numericRid = await resolveHuyaNumericRid(req.roomId);
 
-  const resp = await fetchWithTimeout(
+  const json = await readPlatformResponse(
     `https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=${encodeURIComponent(numericRid)}`,
+    r => r.json(),
     {
       headers: {
         'User-Agent': MOBILE_UA,
         Referer: 'https://m.huya.com/',
       },
     }
-  );
-  const json = (await resp.json()) as {
+  ) as {
     status?: number;
     message?: string;
     data?: {
@@ -623,12 +621,10 @@ async function extractHuya(
     rawQualities.unshift(synthZero);
   }
 
-  const selectedQualityId =
-    req.qualityId && rawQualities.some((q) => q.id === req.qualityId)
-      ? req.qualityId
-      : req.autoHighestQuality !== false
-        ? rawQualities[0].id
-        : (rawQualities[1]?.id ?? rawQualities[0].id);
+  const preview = previewTier(req.previewHeight, rawQualities.filter(q =>
+    q.hasAvc || (supportsFlv && hevcSupported && q.hevcBitrate !== undefined)));
+  const selectedQualityId = rawQualities.find(q => q.id === req.qualityId)?.id ?? preview?.id ??
+    (req.autoHighestQuality !== false ? rawQualities[0].id : (rawQualities[1]?.id ?? rawQualities[0].id));
 
   const selectedCdn =
     (req.lineId && cdnList.find((c) => c.sCdnType === req.lineId)) || cdnList[0];
@@ -855,21 +851,6 @@ const BILI_WBI_MIXIN = [
 const biliWbiCache = new Map<string, { imgKey: string; subKey: string; expiresAt: number }>();
 const biliWarmAt = new Map<string, number>();
 
-async function sessionFetchWithTimeout(
-  liveSession: Session,
-  url: string,
-  timeoutMs = 5500,
-  init: RequestInit = {}
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await sessionFetchForPlatform(liveSession, url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function sessionFetchForPlatform(liveSession: Session, url: string, init: RequestInit): Promise<Response> {
   if (!extractorTransport.getStore()) return liveSession.fetch(url, { ...init, credentials: 'include' });
   const headers = new Headers(init.headers);
@@ -908,12 +889,11 @@ async function getBilibiliWbiKeys(
     return { imgKey: cachedBiliWbiKeys.imgKey, subKey: cachedBiliWbiKeys.subKey };
   }
   try {
-    const resp = await sessionFetchWithTimeout(
-      liveSession,
+    const json = await readPlatformResponse(
       'https://api.bilibili.com/x/web-interface/nav',
-      2200
-    );
-    const json = (await resp.json()) as {
+      r => r.json(),
+      { session: liveSession, timeoutMs: 2200 }
+    ) as {
       data?: { wbi_img?: { img_url?: string; sub_url?: string } };
     };
     const imgKey = (json?.data?.wbi_img?.img_url || '').split('/').pop()?.split('.')[0] || '';
@@ -973,8 +953,8 @@ async function ensureBilibiliLiveCookies(liveSession: Session): Promise<boolean>
     if (hasSessdata && (!hasBuvid3 || !hasLiveBuvid) && Date.now() - (biliWarmAt.get(transportKey()) ?? 0) > 30_000) {
       biliWarmAt.set(transportKey(), Date.now());
       await Promise.allSettled([
-        sessionFetchWithTimeout(liveSession, 'https://api.bilibili.com/x/frontend/finger/spi', 1400)
-          .then((r) => r.json())
+        readPlatformResponse('https://api.bilibili.com/x/frontend/finger/spi', r => r.json(),
+          { session: liveSession, timeoutMs: 1400 })
           .then(async (j: { data?: { b_3?: string; b_4?: string } }) => {
             if (!hasBuvid3 && j?.data?.b_3) {
               await liveSession.cookies.set({
@@ -995,9 +975,8 @@ async function ensureBilibiliLiveCookies(liveSession: Session): Promise<boolean>
               });
             }
           }),
-        sessionFetchWithTimeout(liveSession, 'https://live.bilibili.com/', 1500).then((r) =>
-          r.body?.cancel().catch(() => {})
-        ),
+        readPlatformResponse('https://live.bilibili.com/', async r => r.body?.cancel(),
+          { session: liveSession, timeoutMs: 1500 }),
       ]);
     }
     return hasSessdata;
@@ -1011,17 +990,17 @@ async function getBilibiliAnchorName(uid: number | undefined): Promise<string | 
   const cached = bilibiliAnchorCache.get(transportKey(uid));
   if (cached) return cached;
   try {
-    const resp = await fetchWithTimeout(
+    const json = await readPlatformResponse(
       `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${uid}`,
+      r => r.json(),
       {
+        timeoutMs: 1200,
         headers: {
           'User-Agent': DESKTOP_UA,
           Referer: 'https://live.bilibili.com/',
         },
-      },
-      1200
-    );
-    const json = (await resp.json()) as { data?: { info?: { uname?: string } } };
+      }
+    ) as { data?: { info?: { uname?: string } } };
     const uname = json?.data?.info?.uname?.trim();
     if (uname) {
       bilibiliAnchorCache.set(transportKey(uid), uname);
@@ -1038,19 +1017,19 @@ async function extractBilibili(
   liveSession: Session
 ): Promise<DirectStreamResult> {
   const referer = `https://live.bilibili.com/${req.roomId}`;
-  const targetQn = req.qualityId || (req.autoHighestQuality !== false ? '30000' : '400');
+  const previewQn = req.previewHeight === 720 ? '250' : req.previewHeight === 480 ? '150' : undefined;
+  let targetQn = req.qualityId || previewQn || (req.autoHighestQuality !== false ? '30000' : '400');
 
   // Step 1: Ensure live session cookies (SESSDATA/buvid3/LIVE_BUVID), resolve real long room_id, and fetch WBI keys in parallel.
   // Using liveSession.fetch() uses real Chromium TLS + the full persist:livehub cookie jar (including bili_ticket/_uuid/LIVE_BUVID).
   const [hasSessdata, wbiKeys, infoResp] = await Promise.all([
     ensureBilibiliLiveCookies(liveSession),
     getBilibiliWbiKeys(liveSession),
-    sessionFetchWithTimeout(
-      liveSession,
+    readPlatformResponse(
       `https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${encodeURIComponent(req.roomId)}`,
-      2000
+      async r => r.ok ? r.json() : null,
+      { session: liveSession, timeoutMs: 2000 }
     )
-      .then((r) => r.ok ? r.json() : null)
       .catch(() => null),
   ]);
 
@@ -1130,11 +1109,11 @@ async function extractBilibili(
       wbiKeys
     );
     try {
-      const playResp = await sessionFetchWithTimeout(
-        liveSession,
+      const playResp = await readPlatformResponse(
         `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?${playQuery}`,
-        5500
-      ).then((r) => r.json());
+        r => r.json(),
+        { session: liveSession, timeoutMs: 5500 }
+      );
       return (playResp as { code?: number; message?: string; data?: BiliPlayInfoData }) || null;
     } catch {
       return null;
@@ -1151,17 +1130,15 @@ async function extractBilibili(
     drm: boolean;
   };
 
-  const requestedQnNum = req.qualityId ? Number(req.qualityId) : NaN;
-  const hasExplicitReqQn = Number.isFinite(requestedQnNum) && requestedQnNum > 0;
+  const requestedQnNum = Number(req.qualityId || previewQn);
+  const hasTargetQn = Number.isFinite(requestedQnNum) && requestedQnNum > 0;
+  const hasExplicitReqQn = hasTargetQn && !previewQn;
   const codecPriority = (c: string) => (c === 'avc' ? 0 : c === 'hevc' ? 1 : c === 'av1' ? 2 : 3);
-  const sortBestEntry = (entries: CodecEntry[], preferFmp4: boolean) =>
+  const sortBestEntry = (entries: CodecEntry[], preferFmp4: boolean, desiredQn = requestedQnNum) =>
     [...entries].sort((a, b) => {
-      if (hasExplicitReqQn) {
-        const aExact = a.currentQn === requestedQnNum ? 0 : 1;
-        const bExact = b.currentQn === requestedQnNum ? 0 : 1;
-        if (aExact !== bExact) return aExact - bExact;
-        const aDiff = Math.abs(a.currentQn - requestedQnNum);
-        const bDiff = Math.abs(b.currentQn - requestedQnNum);
+      if (hasTargetQn) {
+        const aDiff = Math.abs(a.currentQn - desiredQn);
+        const bDiff = Math.abs(b.currentQn - desiredQn);
         if (aDiff !== bDiff) return aDiff - bDiff;
       }
       if (b.currentQn !== a.currentQn) return b.currentQn - a.currentQn;
@@ -1235,10 +1212,20 @@ async function extractBilibili(
     const usableFlvEntries = allowHdrExplicit ? codecCompatibleFlv : sdrFlv;
     const usableHlsEntries = allowHdrExplicit ? codecCompatibleHls : sdrHls;
 
-    const flvCodec = sortBestEntry(usableFlvEntries, false)[0];
-    const hlsCodec = sortBestEntry(usableHlsEntries, true)[0];
-    const flvExactMatch = Boolean(hasExplicitReqQn && flvCodec && flvCodec.currentQn === requestedQnNum);
-    const hlsExactMatch = Boolean(hasExplicitReqQn && hlsCodec && hlsCodec.currentQn === requestedQnNum);
+    // A room can return different tiers on FLV and HLS. Select a playable tier first.
+    let desiredQn = requestedQnNum;
+    if (req.previewHeight) {
+      const qns = [...new Set([...usableFlvEntries, ...usableHlsEntries].map(e => e.currentQn))];
+      const labels: Record<number, string> = { 80: '360p', 150: '480p', 250: '720p', 400: '1080p' };
+      const tier = previewTier(req.previewHeight, qns.sort((a, b) => b - a).map(qn => ({
+        id: String(qn), label: descMap.get(qn) || labels[qn] || '',
+      })));
+      if (tier) desiredQn = Number(tier.id);
+    }
+    const flvCodec = sortBestEntry(usableFlvEntries, false, desiredQn)[0];
+    const hlsCodec = sortBestEntry(usableHlsEntries, true, desiredQn)[0];
+    const flvExactMatch = Boolean(hasTargetQn && flvCodec && flvCodec.currentQn === desiredQn);
+    const hlsExactMatch = Boolean(hasTargetQn && hlsCodec && hlsCodec.currentQn === desiredQn);
     const useHlsAsPrimary = Boolean(
       hlsCodec &&
         (!flvCodec ||
@@ -1274,7 +1261,13 @@ async function extractBilibili(
   };
 
   // Step 2: Request getRoomPlayInfo with real long room_id, supported codecs, WBI signature, and full Chromium session cookies.
-  const firstPlayEnvelope = await fetchBiliPlayInfo(targetQn);
+  let firstPlayEnvelope = await fetchBiliPlayInfo(targetQn);
+  // A preview is optional. Retry a rejected quality parameter once with the regular SDR
+  // request, without doubling timeouts, login challenges or confirmed offline responses.
+  if (previewQn && infoData?.live_status === 1 && firstPlayEnvelope?.code === -400) {
+    targetQn = '400';
+    firstPlayEnvelope = await fetchBiliPlayInfo(targetQn);
+  }
   let playData = firstPlayEnvelope?.data;
 
   const title = infoData?.title;
@@ -1308,7 +1301,7 @@ async function extractBilibili(
   // accept_qn only goes up to 10000/20000 (or 250/400 when logged out, or where 30000 is PQ HDR) can drop
   // to qn=150/250 or return only HDR. Retry with the highest supported SDR playable qn from accept_qn!
   if (
-    !hasExplicitReqQn &&
+    !hasTargetQn &&
     req.autoHighestQuality !== false &&
     parsedStreams.allAcceptQns.length > 0
   ) {
@@ -1586,26 +1579,23 @@ async function extractDouyu(
     init: RequestInit = {},
     timeoutMs = 6500
   ): Promise<T> => {
-    const sessionJson = async () => {
-      const response = await sessionFetchWithTimeout(liveSession, url, timeoutMs, init);
-      return (await response.json()) as T;
-    };
+    const sessionJson = () => readPlatformResponse<T>(url, r => r.json(), { ...init, session: liveSession, timeoutMs });
     try {
       return await sessionJson();
     } catch {
       if (restricted) return sessionJson();
-      const resp = await fetchWithTimeout(
+      return readPlatformResponse<T>(
         url,
+        r => r.json(),
         {
           ...init,
+          timeoutMs,
           headers: {
             ...commonHeaders,
             ...(init.headers as Record<string, string> | undefined),
           },
-        },
-        timeoutMs
+        }
       );
-      return (await resp.json()) as T;
     }
   };
 
@@ -1682,7 +1672,8 @@ async function extractDouyu(
   const did = cookieDid || '10000000000000000000000000001501';
   let signQuery = runDouyuSignWithContext(signerCtx, rid, did, Math.floor(Date.now() / 1000));
 
-  const targetRate = req.qualityId ?? (req.autoHighestQuality !== false ? '0' : '2');
+  const initialRate = req.qualityId ?? (req.previewHeight || req.autoHighestQuality === false ? '2' : '0');
+  let targetRate = initialRate;
   const targetCdn = req.lineId || '';
 
   type DouyuPlayRes = {
@@ -1710,6 +1701,13 @@ async function extractDouyu(
   };
 
   let playRes = signQuery ? await requestDouyuPlay(targetRate) : null;
+  // Some rooms reject the usual preview rate outright. Ask for the room's default
+  // before selecting from its actual multirates, without probing additional high tiers.
+  if (req.previewHeight && playRes && playRes.error !== -5 &&
+      (playRes.error !== 0 || !playRes.data?.rtmp_url || !playRes.data.rtmp_live)) {
+    targetRate = '0';
+    playRes = await requestDouyuPlay(targetRate);
+  }
   if (usedCachedEnc && (!playRes || (playRes.error !== 0 && playRes.error !== -5))) {
     douyuSignerCache.delete(transportKey(rid));
     const refreshed = await getDouyuSigner(true);
@@ -1741,7 +1739,7 @@ async function extractDouyu(
 
   // If rate=0 (原画) was restricted and Douyu dropped all the way down to 高清(rate=2),
   // probe intermediate bitrates from highest to lowest (e.g. 蓝光8M -> 蓝光4M -> 超清) until we unlock the sharpest stream.
-  if (!req.qualityId && req.autoHighestQuality !== false && targetRate === '0') {
+  if (!req.qualityId && !req.previewHeight && req.autoHighestQuality !== false && targetRate === '0') {
     const initialRates = playRes.data.multirates || [];
     const initialRateVal = playRes.data.rate;
     const curIdx = initialRates.findIndex((m) => m.rate === initialRateVal);
@@ -1769,6 +1767,19 @@ async function extractDouyu(
     }
   }
 
+  // Douyu rates vary by room. Try at most one published preview tier, keeping the
+  // first valid URL if switching fails or the platform refuses the requested tier.
+  if (req.previewHeight) {
+    const rates = (playRes.data?.multirates ?? []).filter(m => m.rate !== 0);
+    const tier = previewTier(req.previewHeight, rates.map(m => ({ id: String(m.rate), label: m.name })));
+    if (tier && tier.id !== String(playRes.data?.rate) && tier.id !== initialRate) {
+      const next = await requestDouyuPlay(tier.id).catch(() => null);
+      if (next?.error === 0 && next.data?.rtmp_url && next.data.rtmp_live && String(next.data.rate) === tier.id) {
+        playRes = next;
+        targetRate = tier.id;
+      }
+    }
+  }
   const d = playRes.data!;
   const flvUrl = `${d.rtmp_url}/${d.rtmp_live}`;
 
@@ -1874,14 +1885,14 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
 
   const fetchEnterJson = async (forceRefresh: boolean): Promise<DouyinEnterResponse | null> => {
     const cookieHeader = await getDouyinCookieHeader(forceRefresh);
-    const resp = await fetchWithTimeout(buildDouyinEnterUrl(req.roomId), {
+    const text = await readPlatformResponse(buildDouyinEnterUrl(req.roomId), r => r.text(), {
       headers: {
         'User-Agent': DOUYIN_WEB_UA,
         Referer: referer,
         Cookie: cookieHeader,
       },
     });
-    const raw = (await resp.text()).trim();
+    const raw = text.trim();
     if (!raw || !raw.startsWith('{')) return null;
     try {
       const parsed = JSON.parse(raw) as DouyinEnterResponse;
@@ -1942,6 +1953,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
   const hlsMainMap = new Map<string, string>();
   const hlsBackupMap = new Map<string, string>();
   const bitrateMap = new Map<string, number>();
+  const resolutions = new Map<string, string>();
   const levelMap = new Map<string, number>();
   const labelMap = new Map<string, string>();
   const nonAvcOnlySet = new Set<string>();
@@ -1984,6 +1996,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
       continue;
     }
     optionEnabledKeys.add(q.sdk_key);
+    if (q.resolution) resolutions.set(q.sdk_key, q.resolution);
     if (typeof q.level === 'number' && Number.isFinite(q.level)) {
       levelMap.set(q.sdk_key, q.level);
     }
@@ -2016,6 +2029,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
         if (hasMain || hasBak) sawSdkStreamEntries = true;
         const mainSp = parseSdkParams(val?.main?.sdk_params);
         const bakSp = parseSdkParams(val?.backup?.sdk_params);
+        if (mainSp.resolution && !resolutions.has(key)) resolutions.set(key, mainSp.resolution);
         const mainNonAvc = hasMain && (isHevcCodec(mainSp.VCodec) || isAv1Codec(mainSp.VCodec));
         const bakNonAvc = hasBak && (isHevcCodec(bakSp.VCodec) || isAv1Codec(bakSp.VCodec));
         const mainPlayable = hasMain && canPlayNodeCodec(mainSp.VCodec);
@@ -2138,12 +2152,11 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     };
   }
 
-  const selectedKey =
-    req.qualityId && allKeys.includes(req.qualityId)
-      ? req.qualityId
-      : req.autoHighestQuality !== false
-        ? allKeys[0]
-        : (allKeys[1] ?? allKeys[0]);
+  const tiers = allKeys.map(id => ({
+    id, label: labelMap.get(id) || DOUYIN_QUALITY_LABELS[id] || id, resolution: resolutions.get(id),
+  }));
+  const selectedKey = tiers.find(q => q.id === req.qualityId)?.id ?? previewTier(req.previewHeight, tiers)?.id ??
+    (req.autoHighestQuality !== false ? allKeys[0] : (allKeys[1] ?? allKeys[0]));
 
   const rawFlvMain = flvMainMap.get(selectedKey);
   const rawFlvBackup = flvBackupMap.get(selectedKey);
@@ -2207,11 +2220,7 @@ async function extractDouyin(req: DirectStreamRequest): Promise<DirectStreamResu
     }
   }
 
-  const qualities: StreamOptionItem[] = allKeys.map((k) => ({
-    id: k,
-    label: labelMap.get(k) || DOUYIN_QUALITY_LABELS[k] || k,
-    active: k === selectedKey,
-  }));
+  const qualities: StreamOptionItem[] = tiers.map(({ id, label }) => ({ id, label, active: id === selectedKey }));
 
   const lines: StreamOptionItem[] = [];
   if (rawFlvMain && !forceHlsForHevc) {
@@ -3070,6 +3079,7 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
       : orderedBuckets[0];
   const activeBucket =
     (req.qualityId ? orderedBuckets.find((b) => b.id === req.qualityId) : undefined) ||
+    previewTier(req.previewHeight, orderedBuckets) ||
     defaultBucket;
 
   const orderedFlvLines = Array.from(activeBucket.flvByLine.values()).sort(
@@ -3171,6 +3181,9 @@ async function resolveDirectStreamInternal(
       if (!target) throw new Error('请选择有效的直播间');
       req = { ...req, ...target };
     }
+    if (req.previewHeight !== undefined && (req.qualityId || ![480, 720].includes(req.previewHeight))) {
+      req = { ...req, previewHeight: undefined };
+    }
     const { lineId, supportedContainers } = req;
     if (lineId && supportedContainers &&
         ((!supportedContainers.hls && /^hls(?:-|$)/i.test(lineId)) ||
@@ -3247,17 +3260,17 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
     switch (item.platform) {
       case 'huya': {
         const numericRid = await resolveHuyaNumericRid(item.roomId);
-        const resp = await fetchWithTimeout(
+        const json = await readPlatformResponse(
           `https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=${encodeURIComponent(numericRid)}`,
+          r => r.json(),
           {
+            timeoutMs: 8500,
             headers: {
               'User-Agent': MOBILE_UA,
               Referer: 'https://m.huya.com/',
             },
-          },
-          8500
-        );
-        const json = (await resp.json()) as {
+          }
+        ) as {
           data?: {
             liveStatus?: string;
             realLiveStatus?: string;
@@ -3300,17 +3313,16 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
       }
 
       case 'bilibili': {
-        const resp = await fetchWithTimeout(
+        const json = await readPlatformResponse(
           `https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${encodeURIComponent(item.roomId)}`,
+          r => r.json(),
           {
             headers: {
               'User-Agent': DESKTOP_UA,
               Referer: `https://live.bilibili.com/${item.roomId}`,
             },
-          },
-          7000
-        );
-        const json = (await resp.json()) as {
+          }
+        ) as {
           code?: number;
           data?: {
             uid?: number;
@@ -3343,19 +3355,19 @@ async function checkSingleLiveStatus(item: VersionedStatusCheckItem): Promise<Li
 
         const queryEnter = async (forceRefreshCookie: boolean) => {
           const cookieHeader = await getDouyinCookieHeader(forceRefreshCookie);
-          const resp = await fetchWithTimeout(
+          const text = await readPlatformResponse(
             buildDouyinEnterUrl(item.roomId),
+            r => r.text(),
             {
+              timeoutMs: 5500,
               headers: {
                 'User-Agent': DOUYIN_WEB_UA,
                 Referer: `https://live.douyin.com/${item.roomId}`,
                 Accept: 'application/json, text/plain, */*',
                 Cookie: cookieHeader,
               },
-            },
-            5500
+            }
           );
-          const text = await resp.text();
           if (!text.trim()) return null;
           return JSON.parse(text) as {
             data?: {
@@ -3462,17 +3474,16 @@ async function checkBilibiliStatusesBatch(
       const qs = validChunk
         .map((i) => `room_ids=${encodeURIComponent(i.roomId.trim())}`)
         .join('&');
-      const resp = await fetchWithTimeout(
+      const json = await readPlatformResponse(
         `https://api.live.bilibili.com/xlive/web-room/v1/index/getRoomBaseInfo?req_biz=web_room_componet&${qs}`,
+        r => r.json(),
         {
           headers: {
             'User-Agent': DESKTOP_UA,
             Referer: 'https://live.bilibili.com/',
           },
-        },
-        7000
-      );
-      const json = (await resp.json()) as {
+        }
+      ) as {
         code?: number;
         data?: {
           by_room_ids?: Record<

@@ -82,14 +82,9 @@ export function TvApp() {
 
   const runtimeCompat = useMemo(() => {
     const codecs = probeCodecCapabilities();
-    const v = document.createElement('video');
-    const nativeHls = Boolean(v.canPlayType('application/vnd.apple.mpegurl'));
-    const hasReadableStream = typeof ReadableStream !== 'undefined';
     return {
       codecs,
-      nativeHls,
-      hasReadableStream,
-      canPlayAny: Boolean((codecs.mseH264 && hasReadableStream) || nativeHls),
+      canPlayAny: Boolean(codecs.flvMse || codecs.hlsJs || codecs.nativeHls),
     };
   }, []);
 
@@ -572,6 +567,7 @@ export function TvApp() {
             flvFallbackUrl={toSameOriginMediaUrl(stream.flvFallbackProxyUrl)}
             hlsUrl={toSameOriginMediaUrl(stream.hlsProxyUrl)}
             loaderType={stream.loaderType}
+            streamCodec={stream.codec}
             tvMode
             muted={effectiveMuted}
             volume={effectiveVolume}

@@ -92,14 +92,34 @@ export interface LiveHubNativeBinding {
 let cachedBinding: LiveHubNativeBinding | null | undefined;
 let cachedStatus: RustCoreStatus | null = null;
 
+export function nativeDanmakuDecoders(
+  mod: Partial<LiveHubNativeBinding> | null, capabilities: readonly string[]
+): RustCoreStatus['decoders'] {
+  const sc = capabilities.includes('superchat-v1');
+  const uid = capabilities.includes('danmaku-author-uid');
+  return {
+    douyu: sc && uid && typeof mod?.decodeDouyuFrameV2 === 'function',
+    bilibili: sc && uid && typeof mod?.decodeBilibiliPacketV2 === 'function',
+    huya: sc && typeof mod?.decodeHuyaFrameV2 === 'function',
+    douyin: typeof mod?.decodeDouyinFrame === 'function',
+  };
+}
+
+function fallbackStatus(fallbackReason: RustCoreStatus['fallbackReason']): RustCoreStatus {
+  return {
+    active: false, name: 'js-fallback', capabilities: [],
+    decoders: nativeDanmakuDecoders(null, []), fallbackReason,
+  };
+}
+
 function resolveCandidatePaths(): string[] {
   const arch = process.arch;
   const fileNames =
     process.platform === 'win32' && arch === 'x64'
       ? [
           'livehub-core.win32-x64-msvc.node',
-          'livehub-core.win32-x64-gnu.node',
           `livehub-core.${process.platform}-${arch}.node`,
+          'livehub-core.win32-x64-gnu.node',
         ]
       : process.platform === 'win32' && arch === 'arm64'
         ? ['livehub-core.win32-arm64-msvc.node', `livehub-core.${process.platform}-${arch}.node`]
@@ -128,7 +148,7 @@ function resolveCandidatePaths(): string[] {
 export function getNativeCore(): LiveHubNativeBinding | null {
   if (process.env.LIVEHUB_DISABLE_NATIVE === '1') {
     cachedBinding = null;
-    cachedStatus = { active: false, name: 'js-fallback', capabilities: [] };
+    cachedStatus = fallbackStatus('disabled');
     return null;
   }
   if (cachedBinding !== undefined) {
@@ -164,6 +184,8 @@ export function getNativeCore(): LiveHubNativeBinding | null {
         }
       }
       const info = mod.getCoreInfo();
+      if (!Array.isArray(info.capabilities)) throw new Error('原生模块能力列表无效');
+      const decoders = nativeDanmakuDecoders(mod, info.capabilities);
       cachedBinding = mod;
       cachedStatus = {
         active: true,
@@ -171,6 +193,8 @@ export function getNativeCore(): LiveHubNativeBinding | null {
         version: info.version,
         arch: `${info.os}-${info.arch}`,
         capabilities: info.capabilities,
+        decoders,
+        fallbackReason: Object.values(decoders).every(Boolean) ? undefined : 'partial',
         addonFile: path.basename(candidate),
       };
       recordDiagnostic(
@@ -185,11 +209,7 @@ export function getNativeCore(): LiveHubNativeBinding | null {
   }
 
   cachedBinding = null;
-  cachedStatus = {
-    active: false,
-    name: 'js-fallback',
-    capabilities: [],
-  };
+  cachedStatus = fallbackStatus(lastErr ? 'load-error' : 'not-found');
   recordDiagnostic(
     'warn',
     'system',
@@ -204,13 +224,7 @@ export function getRustCoreStatus(): RustCoreStatus {
   if (!cachedStatus) {
     getNativeCore();
   }
-  return (
-    cachedStatus ?? {
-      active: false,
-      name: 'js-fallback',
-      capabilities: [],
-    }
-  );
+  return cachedStatus ?? fallbackStatus('not-found');
 }
 
 // ==================== Fair Side-by-Side JS Baseline Benchmark ====================

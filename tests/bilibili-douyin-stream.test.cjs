@@ -67,6 +67,65 @@ function mockBiliGlobalFetch(t) {
   });
 }
 
+test('B 站副屏优先选择匹配的可播档，不重新探测最高档或覆盖手选画质', async t => {
+  mockBiliGlobalFetch(t);
+  const { session, playCalls } = createBilibiliSession({ playHandler: () => {
+    const stream = [[10000, 'flv'], [250, 'fmp4'], [150, 'flv']].map(([qn, format_name]) => ({
+      format: [{ format_name, codec: [{
+        codec_name: 'avc', current_qn: qn, accept_qn: [qn],
+        base_url: '/room-' + qn, url_info: [{ host: 'https://cdn.example.org', extra: '' }],
+      }] }],
+    }));
+    return Response.json({ code: 0, data: { live_status: 1, playurl_info: { playurl: { stream } } } });
+  } });
+  const request = { platform: 'bilibili', roomId: '3037', autoHighestQuality: true };
+  const hd = await resolveDirectStream({ ...request, previewHeight: 720 }, session);
+  assert.match(hd.hlsUrl, /room-250/);
+  assert.equal(hd.flvUrl, undefined);
+  const sd = await resolveDirectStream({ ...request, previewHeight: 480 }, session);
+  assert.match(sd.flvUrl, /room-150/);
+  const manual = await resolveDirectStream({ ...request, previewHeight: 480, qualityId: '10000' }, session);
+  assert.match(manual.flvUrl, /room-10000/);
+  assert.deepEqual(playCalls.map(url => url.searchParams.get('qn')), ['250', '150', '10000']);
+});
+
+test('B 站副屏缺少目标档时跨容器选择最接近的清晰度，忽略 HDR', async t => {
+  mockBiliGlobalFetch(t);
+  const { session } = createBilibiliSession({ playHandler: () => {
+    const tiers = [[10000, 'fmp4', '原画'], [400, 'flv', '1080P'], [150, 'flv', '480P'], [250, 'fmp4', 'HDR']];
+    const stream = tiers.map(([qn, format_name]) => ({
+      format: [{ format_name, codec: [{
+        codec_name: 'avc', current_qn: qn, accept_qn: [qn],
+        base_url: '/room-' + qn, url_info: [{ host: 'https://cdn.example.org', extra: '' }],
+      }] }],
+    }));
+    const g_qn_desc = tiers.map(([qn, , desc]) => ({ qn, desc, eotf: qn === 250 ? 1 : 0 }));
+    return Response.json({ code: 0, data: { live_status: 1, playurl_info: { playurl: { stream, g_qn_desc } } } });
+  } });
+  const result = await resolveDirectStream({ platform: 'bilibili', roomId: '3601', previewHeight: 720 }, session);
+  assert.equal(result.qualities.find(q => q.active)?.id, '150');
+  assert.match(result.flvUrl, /room-150/);
+});
+
+test('B 站确认在播却拒绝建议画质时，可用常规档开播，离线和手选不额外请求', async t => {
+  mockBiliGlobalFetch(t);
+  const { session, playCalls } = createBilibiliSession({ playHandler(url) {
+    const qn = url.searchParams.get('qn');
+    if (qn === '150') return Response.json({ code: 0, data: { live_status: 0 } });
+    if (qn !== '400') return Response.json({ code: -400, message: '该画质不可用' });
+    const stream = [{ format: [{ format_name: 'flv', codec: [{
+      codec_name: 'avc', current_qn: 400, accept_qn: [400],
+      base_url: '/compatible.flv', url_info: [{ host: 'https://cdn.example.org', extra: '' }],
+    }] }] }];
+    return Response.json({ code: 0, data: { live_status: 1, playurl_info: { playurl: { stream } } } });
+  } });
+  const request = { platform: 'bilibili', roomId: '3602', previewHeight: 720 };
+  assert.match((await resolveDirectStream(request, session)).flvUrl, /compatible\.flv/);
+  assert.equal((await resolveDirectStream({ ...request, previewHeight: 480 }, session)).status, 'offline');
+  assert.equal((await resolveDirectStream({ ...request, qualityId: '250' }, session)).status, 'error');
+  assert.deepEqual(playCalls.map(u => u.searchParams.get('qn')), ['250', '400', '150', '250']);
+});
+
 test('Bilibili sends exact codec parameter matching MSE capabilities and strictly filters unsupported codecs', async (t) => {
   mockBiliGlobalFetch(t);
   for (const [supportedCodecs, expectedCodecParam] of [
@@ -278,6 +337,25 @@ function mockDouyinEnter(t, enterData) {
     });
   });
 }
+
+test('抖音副屏按竖屏短边选档，跳过禁用档位且不会干扰手动选择', async t => {
+  const qualities = [
+    { sdk_key: 'top', name: '原画', resolution: '1080x1920', level: 4 },
+    { sdk_key: 'locked', name: '超清', resolution: '720x1280', level: 3, disable: 1 },
+    { sdk_key: 'middle', name: '清晰', resolution: '720x1280', level: 2 },
+    { sdk_key: 'low', name: '普通', resolution: '854x480', level: 1 },
+  ];
+  const data = Object.fromEntries(qualities.map(q => [q.sdk_key, {
+    main: { flv: 'https://cdn.example.org/' + q.sdk_key + '.flv', sdk_params: '{"VCodec":"h264"}' },
+  }]));
+  const pull_data = { stream_data: JSON.stringify({ data }), options: { qualities } };
+  mockDouyinEnter(t, { data: [{ status: 2, stream_url: { live_core_sdk_data: { pull_data } } }] });
+  const req = { platform: 'douyin', roomId: '81456', autoHighestQuality: true };
+  for (const [previewHeight, qualityId, expected] of [[720, undefined, 'middle'], [480, undefined, 'low'], [480, 'top', 'top']]) {
+    const result = await resolveDirectStream({ ...req, previewHeight, qualityId }, {});
+    assert.equal(result.flvUrl, 'https://cdn.example.org/' + expected + '.flv');
+  }
+});
 
 test('Douyin honors disable=1, exact 50/60fps labels, HEVC->AVC flvFallbackUrl, and stale lineId=hls safety on FLV-only tiers', async (t) => {
   const sdkStreamData = {

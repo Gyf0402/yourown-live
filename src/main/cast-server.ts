@@ -83,6 +83,7 @@ const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/shared/stage-layout',
   '/src/shared/room-playback-delay',
   '/src/shared/playback-danmaku-queue',
+  '/src/shared/playback-policy',
   '/src/shared/watch-stats',
   '/src/tv/',
   '/src/remote/',
@@ -289,6 +290,7 @@ export class CastServer {
   private lastResolvedRoomSig = '';
   private resolveInFlightToken = 0;
   private lastReconnectAt = 0;
+  private pendingTvReconnect?: { timer: NodeJS.Timeout; reason: string };
   private recentFailTimestamps: number[] = [];
   private triedLineIds = new Set<string>();
   private forcedLineId: string | undefined;
@@ -703,6 +705,8 @@ export class CastServer {
   }
 
   private async stopHttpServer(): Promise<void> {
+    this.cancelTvReconnect();
+    this.lastReconnectAt = 0;
     this.serverGen++;
     this.padBootstrap = null;
     clearTimeout(this.padAuthTimer);
@@ -895,6 +899,8 @@ export class CastServer {
     }
 
     if (dev.role === 'tv') {
+      this.cancelTvReconnect();
+      this.lastReconnectAt = 0;
       this.resolveInFlightToken += 1;
       this.streamProxy.revokeTicketsForReceiver(dev.deviceId);
       this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
@@ -1612,6 +1618,7 @@ export class CastServer {
           return;
         case 'tv':
           if (dev.wsClients.size) return;
+          if (this.getActiveTvInternal() === dev) this.cancelTvReconnect();
           this.deps.watchStatsTracker.updateExternalLease(`tv:${dev.deviceId}`, null);
           this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
           break;
@@ -1741,6 +1748,11 @@ export class CastServer {
     this.broadcastToRole('remote', this.buildRemoteStateMessage());
   }
 
+  private cancelTvReconnect(): void {
+    clearTimeout(this.pendingTvReconnect?.timer);
+    this.pendingTvReconnect = undefined;
+  }
+
   private handleTvWsMessage(
     dev: PairedDeviceInternal,
     _ws: WebSocket,
@@ -1755,9 +1767,12 @@ export class CastServer {
           h264: Boolean(probe.h264),
           hevc: Boolean(probe.hevc),
           av1: Boolean(probe.av1),
-          mseH264: Boolean(probe.mseH264),
-          mseHevc: Boolean(probe.mseHevc),
-          mseAv1: Boolean(probe.mseAv1),
+          mseH264: probe.mseH264 === true,
+          mseHevc: probe.mseHevc === true,
+          mseAv1: probe.mseAv1 === true,
+          flvMse: probe.flvMse === undefined ? undefined : probe.flvMse === true,
+          hlsJs: probe.hlsJs === undefined ? undefined : probe.hlsJs === true,
+          nativeHls: probe.nativeHls === undefined ? undefined : probe.nativeHls === true,
           workerMse: Boolean(probe.workerMse),
           userAgent: typeof probe.userAgent === 'string' ? probe.userAgent.slice(0, 180) : '',
         };
@@ -1859,11 +1874,30 @@ export class CastServer {
         return;
       }
       const now = Date.now();
-      if (now - this.lastReconnectAt < RECONNECT_MIN_INTERVAL_MS) {
+      const reason = typeof msg.reason === 'string' ? msg.reason : 'tv-reconnect';
+      const remaining = this.lastReconnectAt + RECONNECT_MIN_INTERVAL_MS - now;
+      if (remaining > 0) {
+        // A player emits only one reconnect per media instance. Keep the trailing request,
+        // giving an explicit decoder fallback precedence over another generic failure.
+        if (this.pendingTvReconnect) {
+          if (reason === 'hevc-decode-error' || reason === 'prefer-hls') {
+            this.pendingTvReconnect.reason = reason;
+          }
+          return;
+        }
+        const timer = setTimeout(() => {
+          const pending = this.pendingTvReconnect;
+          this.pendingTvReconnect = undefined;
+          if (!pending || !dev.connected || this.getActiveTvInternal() !== dev ||
+              this.epoch !== msgEpoch || this.targetSlotIndex !== msgSlot) return;
+          this.handleTvWsMessage(dev, _ws, {
+            type, epoch: msgEpoch, slotIndex: msgSlot, reason: pending.reason,
+          });
+        }, remaining);
+        this.pendingTvReconnect = { timer, reason };
         return;
       }
       this.lastReconnectAt = now;
-      const reason = typeof msg.reason === 'string' ? msg.reason : 'tv-reconnect';
 
       // Runtime codec/container downgrade reported by TV player
       if (reason === 'hevc-decode-error' && this.currentStream?.platform && this.currentStream?.roomId) {
@@ -2130,6 +2164,7 @@ export class CastServer {
       return;
     }
     this.lastResolvedRoomSig = sig;
+    this.cancelTvReconnect();
 
     const state = this.deps.getPersistedState();
     const pane = state.settings.panes[this.targetSlotIndex];
@@ -2207,11 +2242,18 @@ export class CastServer {
     }
 
     const tvCodecs = activeTv.codecs;
-    const tvSupportsMse = Boolean(tvCodecs ? tvCodecs.mseH264 : true);
-    const tvSupportsHevc = Boolean(
-      tvCodecs?.mseHevc && activeTv.hevcDisabledForRoomKey !== roomKey
-    );
-    const tvSupportsAv1 = Boolean(tvCodecs?.mseAv1);
+    // Old receivers sent only the MSE flags. Prefer explicit container probes when present.
+    const hls = !tvCodecs || (tvCodecs.hlsJs === undefined && tvCodecs.nativeHls === undefined) ||
+      tvCodecs.hlsJs === true || tvCodecs.nativeHls === true;
+    const flv = (tvCodecs?.flvMse ?? tvCodecs?.mseH264 ?? true) &&
+      !(hls && activeTv.preferHlsForRoomKey === roomKey);
+    // DirectPlayer uses hls.js before native HLS. The latter can decode formats absent from MSE.
+    const nativeHls = tvCodecs?.nativeHls && !tvCodecs.hlsJs;
+    const allowHevc = activeTv.hevcDisabledForRoomKey !== roomKey;
+    const hlsHevc = allowHevc && Boolean(nativeHls ? tvCodecs.hevc : tvCodecs?.mseHevc);
+    const hlsAv1 = Boolean(nativeHls ? tvCodecs.av1 : tvCodecs?.mseAv1);
+    const tvSupportsHevc = flv ? allowHevc && Boolean(tvCodecs?.mseHevc) : hls && hlsHevc;
+    const tvSupportsAv1 = flv ? Boolean(tvCodecs?.mseAv1) : hls && hlsAv1;
 
     const streamReq: DirectStreamRequest = {
       platform: target.platform,
@@ -2220,6 +2262,7 @@ export class CastServer {
       qualityId: pane?.preferredQualityId,
       lineId: this.forcedLineId || pane?.preferredLineId,
       autoHighestQuality: state.settings.autoHighestQuality,
+      supportedContainers: { flv, hls },
       supportsHevc: tvSupportsHevc,
       supportedCodecs: {
         hevcFlv: tvSupportsHevc,
@@ -2289,14 +2332,18 @@ export class CastServer {
 
     // Decouple primary container preference from AVC fallback ticket minting:
     // Bilibili/Douyin HEVC rooms may return primary `hlsUrl` + backup AVC `flvFallbackUrl` (with empty `flvUrl`).
-    const forceHlsOnly = !tvSupportsMse || activeTv.preferHlsForRoomKey === roomKey;
+    const canPlayFlv = flv && (res.flvCodec !== 'hevc' || tvSupportsHevc) &&
+      (res.flvCodec !== 'av1' || tvSupportsAv1);
+    const canPlayHls = hls && (res.hlsCodec !== 'hevc' || hlsHevc) &&
+      (res.hlsCodec !== 'av1' || hlsAv1);
+    let flvCodec = res.flvCodec;
 
     let flvProxyUrl: string | undefined;
     let flvFallbackProxyUrl: string | undefined;
     let hlsProxyUrl: string | undefined;
 
     try {
-      if (res.flvUrl && !forceHlsOnly) {
+      if (res.flvUrl && canPlayFlv) {
         flvProxyUrl = this.streamProxy.registerRootTicket({
           kind: 'flv',
           receiverId: activeTv.deviceId,
@@ -2306,7 +2353,7 @@ export class CastServer {
           referer: res.referer,
         });
       }
-      if (res.flvFallbackUrl && !forceHlsOnly) {
+      if (res.flvFallbackUrl && flv) {
         flvFallbackProxyUrl = this.streamProxy.registerRootTicket({
           kind: 'flv',
           receiverId: activeTv.deviceId,
@@ -2316,7 +2363,7 @@ export class CastServer {
           referer: res.referer,
         });
       }
-      if (res.hlsUrl) {
+      if (res.hlsUrl && canPlayHls) {
         hlsProxyUrl = this.streamProxy.registerRootTicket({
           kind: 'hls-manifest',
           receiverId: activeTv.deviceId,
@@ -2326,17 +2373,12 @@ export class CastServer {
           referer: res.referer,
         });
       }
-      // If client lacked MSE and room has only FLV (e.g. Douyu), still expose flvProxyUrl so client can surface clear codec hint or attempt MSE
-      if (!flvProxyUrl && !hlsProxyUrl && res.flvUrl) {
-        flvProxyUrl = this.streamProxy.registerRootTicket({
-          kind: 'flv',
-          receiverId: activeTv.deviceId,
-          slotIndex: this.targetSlotIndex,
-          epoch: nextEpoch,
-          targetUrl: res.flvUrl,
-          referer: res.referer,
-        });
+      if (!flvProxyUrl && !hlsProxyUrl && flvFallbackProxyUrl) {
+        flvProxyUrl = flvFallbackProxyUrl;
+        flvFallbackProxyUrl = undefined;
+        flvCodec = 'avc';
       }
+      if (!flvProxyUrl && !hlsProxyUrl) throw new Error('电视浏览器不支持该房间的直播格式');
     } catch (err) {
       // Atomic ticket rollback if any candidate stream URL failed SSRF syntax/port/IP validation
       this.streamProxy.revokeTicketsForReceiver(activeTv.deviceId, undefined, nextEpoch);
@@ -2368,7 +2410,7 @@ export class CastServer {
       target.platform === 'huya' &&
         res.flvUrl &&
         flvProxyUrl &&
-        (/[?&]codec=265\b/i.test(res.flvUrl) || Boolean(res.flvFallbackUrl))
+        (flvCodec === 'hevc' || (!flvCodec && /[?&]codec=265\b/i.test(res.flvUrl)))
     );
 
     this.currentStream = {
@@ -2384,7 +2426,7 @@ export class CastServer {
       category: res.category,
       status: 'live',
       container: flvProxyUrl ? 'flv' : 'hls',
-      codec: isHuyaHevc || res.flvFallbackUrl ? 'hevc' : 'avc',
+      codec: flvProxyUrl ? (isHuyaHevc ? 'hevc' : flvCodec) : res.hlsCodec,
       loaderType: isHuyaHevc ? 'huya-annexb-hevc' : 'standard',
       flvProxyUrl,
       flvFallbackProxyUrl,

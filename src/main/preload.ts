@@ -23,7 +23,7 @@ import type {
   UpdateDownloadProgress,
   WatchStatsSaveOptions,
   WatchStatsStore,
-  WatchStatsSyncSnapshot,
+  WatchStatsUpdate,
 } from '../shared/types';
 
 const api: LiveHubAPI = {
@@ -258,8 +258,8 @@ const api: LiveHubAPI = {
       ipcRenderer.removeListener('livehub:update-download-progress', listener);
     };
   },
-  onWatchStatsUpdated: (callback: (snapshot: WatchStatsSyncSnapshot) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, snapshot: WatchStatsSyncSnapshot) => {
+  onWatchStatsUpdated: (callback: (snapshot: WatchStatsUpdate) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, snapshot: WatchStatsUpdate) => {
       callback(snapshot);
     };
     ipcRenderer.on('livehub:watch-stats-updated', listener);

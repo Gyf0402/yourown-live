@@ -48,11 +48,13 @@ import type {
   DanmakuArea,
   DanmakuMode,
   DanmakuStatusEvent,
+  DirectStreamRequest,
   DirectStreamResult,
   LibraryOperationResult,
   PaneSlot,
   PaneViewMode,
   PlatformId,
+  StageQualityMode,
   StreamOptionsInfo,
   VideoFitMode,
   WebUserAgentMode,
@@ -354,6 +356,8 @@ interface LivePaneProps {
   channelOptions: ReadonlyArray<ChannelQuickOption>;
   webviewPreloadPath: string;
   autoHighestQuality: boolean;
+  stageQualityMode?: StageQualityMode;
+  compactFlvBuffer?: boolean;
   hideGiftEffects: boolean;
   volumeNormalize?: boolean;
   danmakuEnabled: boolean;
@@ -454,6 +458,8 @@ export const LivePane = memo(function LivePane({
   channelOptions,
   webviewPreloadPath,
   autoHighestQuality,
+  stageQualityMode = 'quality',
+  compactFlvBuffer,
   hideGiftEffects,
   volumeNormalize = false,
   danmakuEnabled,
@@ -526,7 +532,7 @@ export const LivePane = memo(function LivePane({
   });
   const [probing, setProbing] = useState(false);
   const [paneHint, setPaneHint] = useState<string | null>(null);
-  const [directStream, setDirectStream] = useState<DirectStreamResult | null>(null);
+  const [resolvedStream, setDirectStream] = useState<DirectStreamResult | null>(null);
   const [directReloadTick, setDirectReloadTick] = useState(0);
   const [directStreamSeq, setDirectStreamSeq] = useState(0);
   const [fallbackResetSeq, setFallbackResetSeq] = useState(0);
@@ -540,7 +546,8 @@ export const LivePane = memo(function LivePane({
   const [directPlayError, setDirectPlayError] = useState<string | null>(null);
   const [danmakuStatus, setDanmakuStatus] = useState<DanmakuStatusEvent | null>(null);
   const [hiddenSuspended, setHiddenSuspended] = useState(false);
-  const hiddenSuspendedRef = useRef(false);
+  const [userPaused, setUserPaused] = useState(false);
+  const playbackSuspended = hiddenSuspended || isCastSuspended;
   const autoRetryCountRef = useRef(0);
   const recentFailTimestampsRef = useRef<number[]>([]);
   const triedLinesRef = useRef<Set<string>>(new Set());
@@ -590,7 +597,8 @@ export const LivePane = memo(function LivePane({
   const webUaMode: WebUserAgentMode = pane.webUserAgentMode ?? 'desktop';
   const webZoomSetting = pane.webZoom ?? 'auto';
   const isWebPane = Boolean(pane.url && pane.platform === 'web');
-  const compactDock = stageRole === 'dock' && !isMaximized && !isPlayerFullscreen && !isMiniTarget;
+  const dockPreview = stageRole === 'dock' && !isMaximized && !isPlayerFullscreen;
+  const compactDock = dockPreview && !isMiniTarget;
   const isDockInteractiveSwitch = compactDock && Boolean(pane.url);
 
   const platformMeta = pane.platform ? getChannelPlatformMeta(pane.platform) : null;
@@ -616,9 +624,12 @@ export const LivePane = memo(function LivePane({
   const requestedDelayKey = useDirectStream && parsedTarget
     ? getStreamerWatchKey(parsedTarget.platform, parsedTarget.roomId)
     : null;
-  const directRoomMatches = directStream?.platform === parsedTarget?.platform &&
-    directStream?.roomId === parsedTarget?.roomId;
-  const roomDelayKey = requestedDelayKey && parsedTarget && directRoomMatches && directStream?.canonicalRoomId
+  // A channel switch renders before the old state is cleared. Never start media or chat for
+  // the next room using the previous room's successful resolution.
+  const directStream = parsedTarget && resolvedStream?.platform === parsedTarget.platform &&
+    resolvedStream.roomId.trim().toLowerCase() === parsedTarget.roomId.trim().toLowerCase()
+    ? resolvedStream : null;
+  const roomDelayKey = requestedDelayKey && parsedTarget && directStream?.canonicalRoomId
     ? getStreamerWatchKey(parsedTarget.platform, directStream.canonicalRoomId)
     : requestedDelayKey;
   const delayAliasKey = requestedDelayKey && requestedDelayKey !== roomDelayKey ? requestedDelayKey : undefined;
@@ -923,8 +934,7 @@ export const LivePane = memo(function LivePane({
     setDirectStats(null);
     setDirectPlayError(null);
     setDanmakuStatus(null);
-    hiddenSuspendedRef.current = false;
-    setHiddenSuspended(false);
+    setUserPaused(false);
     autoRetryCountRef.current = 0;
     recentFailTimestampsRef.current = [];
     triedLinesRef.current = new Set();
@@ -985,46 +995,34 @@ export const LivePane = memo(function LivePane({
     }
   }, [slotReloadTick, pane.url, useDirectStream]);
 
-  // Gracefully suspend invisible + muted streams after an 8s grace period (saves 100% bandwidth & decode
-  // during long single-pane maximize / fullscreen / boss-key hide while keeping brief switches instant
-  // and NEVER cutting audio for unmuted background listening).
+  // 手动暂停由播放器自己的计时器处理，避免窗口恢复时把暂停变成播放。
   const shouldSuspendHidden = Boolean(
-    useDirectStream && isObscured && (effectiveMuted || bossHidden)
+    useDirectStream && !userPaused && isObscured && (effectiveMuted || bossHidden)
   );
   useEffect(() => {
     if (!shouldSuspendHidden) {
-      if (hiddenSuspendedRef.current) {
-        hiddenSuspendedRef.current = false;
-        setHiddenSuspended(false);
-        silentReconnectRef.current = true;
-        setDirectPlayError(null);
-        setDirectReloadTick((n) => n + 1);
-      }
+      setHiddenSuspended(false);
       return;
     }
-    const timer = window.setTimeout(() => {
-      hiddenSuspendedRef.current = true;
-      setHiddenSuspended(true);
-    }, 8000);
+    const timer = window.setTimeout(() => setHiddenSuspended(true), 8000);
     return () => window.clearTimeout(timer);
   }, [shouldSuspendHidden]);
 
-  const wasCastSuspendedRef = useRef(false);
   useEffect(() => {
-    if (isCastSuspended) {
-      wasCastSuspendedRef.current = true;
-      stopMediaWatchTracking();
-      return;
+    if (!playbackSuspended) return;
+    stopMediaWatchTracking();
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
     }
-    if (wasCastSuspendedRef.current) {
-      wasCastSuspendedRef.current = false;
-      if (useDirectStream && !hiddenSuspendedRef.current) {
-        silentReconnectRef.current = true;
-        setDirectPlayError(null);
-        setDirectReloadTick((n) => n + 1);
-      }
+    // 释放旧的签名地址。恢复只触发下方的解析 effect，避免先用旧地址再重建一次播放器。
+    if (useDirectStream) {
+      silentReconnectRef.current = false;
+      setDirectStream(null);
+      setDirectPlayError(null);
+      setIsLoading(true);
     }
-  }, [isCastSuspended, useDirectStream, stopMediaWatchTracking]);
+  }, [playbackSuspended, useDirectStream, stopMediaWatchTracking]);
 
   // Shallow-compare stats updates so LivePane does not re-render when badge text is unchanged
   const handleDirectStats = useCallback(
@@ -1108,6 +1106,7 @@ export const LivePane = memo(function LivePane({
   useEffect(() => {
     const isErrorState =
       useDirectStream &&
+      !playbackSuspended &&
       !isLoading &&
       Boolean(pane.url) &&
       (Boolean(directPlayError) || (directStream !== null && !directStream.ok)) &&
@@ -1122,20 +1121,36 @@ export const LivePane = memo(function LivePane({
       }
     }, 12000);
     return () => window.clearTimeout(timer);
-  }, [useDirectStream, isLoading, pane.url, directPlayError, directStream]);
+  }, [useDirectStream, playbackSuspended, isLoading, pane.url, directPlayError, directStream]);
 
-  // Direct low-latency FLV/HLS stream extraction when in Pure (Direct) mode
+  // A role change should not interrupt a stream while the user is switching between previews.
+  // Keep the regular reload/line/credential generation separate from the dock's soft target.
+  const previewHeight = dockPreview && !directQualityId
+    ? stageQualityMode === 'balanced' ? 720 : stageQualityMode === 'economy' ? 480 : undefined
+    : undefined;
+  // Don't replace an audible background stream or a floating window for a pending role change.
+  const holdAutoQuality = userPaused || isMiniTarget || isObscured;
+  const streamRequest = useMemo<DirectStreamRequest | null>(() => {
+    if (!useDirectStream || !parsedTarget || playbackSuspended) return null;
+    return {
+      platform: parsedTarget.platform, roomId: parsedTarget.roomId, qualityId: directQualityId,
+      lineId: directLineId, autoHighestQuality, supportsHevc,
+    };
+  }, [useDirectStream, parsedTarget?.platform, parsedTarget?.roomId, directQualityId, directLineId,
+    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended]);
+  const resolvedRequest = useRef<{ request: DirectStreamRequest; previewHeight?: number } | null>(null);
+
   useEffect(() => {
-    if (!useDirectStream || !parsedTarget || hiddenSuspendedRef.current || isCastSuspended) return;
+    if (!streamRequest || !parsedTarget) return;
+    const adjusting = resolvedRequest.current?.request === streamRequest;
+    if (adjusting && (holdAutoQuality || resolvedRequest.current?.previewHeight === previewHeight)) return;
     let cancelled = false;
-    const isSilent = silentReconnectRef.current;
+    const isSilent = adjusting || silentReconnectRef.current;
     silentReconnectRef.current = false;
     if (!isSilent) {
       setIsLoading(true);
     }
     setDirectPlayError(null);
-
-    const effectiveLineId = directLineId || stableLineIdRef.current || undefined;
 
     const timer = window.setTimeout(() => {
       const binding = paneBindingRef.current;
@@ -1148,18 +1163,21 @@ export const LivePane = memo(function LivePane({
       const isCurrentPlayback = () => !cancelled && matchesPanePlayback(paneBindingRef.current, binding);
       void window.livehub
         .resolveStream({
-          platform: parsedTarget.platform,
-          roomId: parsedTarget.roomId,
+          ...streamRequest,
+          previewHeight,
           ...(parsedTarget.platform === 'xiaohongshu' ? { roomUrl: expectedUrl } : {}),
           ...(binding.channelId ? { playerBinding: { channelId: binding.channelId, expectedUrl } } : {}),
-          qualityId: directQualityId,
-          lineId: effectiveLineId,
-          autoHighestQuality,
-          supportsHevc,
+          lineId: streamRequest.lineId || stableLineIdRef.current || undefined,
           supportedCodecs: getClientFlvCodecCapabilities(),
         })
         .then((res) => {
           if (!isCurrentPlayback()) return;
+          if (adjusting && !res.ok && res.status !== 'offline') return;
+          resolvedRequest.current = res.ok ? { request: streamRequest, previewHeight } : null;
+          if (adjusting && res.ok) {
+            const current = directStreamRef.current?.qualities.find(q => q.active);
+            if (current && current.id === res.qualities.find(q => q.active)?.id) return;
+          }
           setDirectStream(res);
           setDirectStreamSeq((s) => s + 1);
           const fbId = fallbackQualityIdRef.current;
@@ -1237,7 +1255,7 @@ export const LivePane = memo(function LivePane({
           }
         })
         .catch((err) => {
-          if (!isCurrentPlayback()) return;
+          if (!isCurrentPlayback() || adjusting) return;
           if (autoRetryCountRef.current < 3) {
             autoRetryCountRef.current += 1;
             const delayMs = autoRetryCountRef.current * 1200;
@@ -1263,26 +1281,13 @@ export const LivePane = memo(function LivePane({
           });
           setIsLoading(false);
         });
-    }, 60);
+    }, adjusting ? 1800 : 60);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [
-    useDirectStream,
-    parsedTarget?.platform,
-    parsedTarget?.roomId,
-    directQualityId,
-    directLineId,
-    autoHighestQuality,
-    directReloadTick,
-    supportsHevc,
-    platformReloadEpoch,
-    pane.slotIndex,
-    isCastSuspended,
-    getPaneNavigationGeneration,
-  ]);
+  }, [streamRequest, previewHeight, holdAutoQuality, getPaneNavigationGeneration]);
 
   // Attach Electron webview lifecycle & IPC listeners (both live Web mode and Free-Web mode)
   useEffect(() => {
@@ -2109,6 +2114,11 @@ export const LivePane = memo(function LivePane({
       silentReconnectRef.current = false;
       fallbackQualityIdRef.current = null;
       setFallbackResetSeq((s) => s + 1);
+      if (!labelOrId) {
+        pendingQualityRef.current = null;
+        onUpdatePanePrefs(pane.slotIndex, { preferredQualityId: undefined });
+        return;
+      }
       pendingQualityRef.current = chosen
         ? { id: chosen.id, label: chosen.label }
         : { id: labelOrId, label: labelOrId };
@@ -2809,10 +2819,14 @@ export const LivePane = memo(function LivePane({
                 {streamOptions.qualities.length > 0 ? (
                   <select
                     className="pane-btn pane-select"
-                    value={activeQualityValue}
+                    value={useDirectStream && !directQualityId ? '' : activeQualityValue}
                     onChange={(e) => handleSelectQuality(e.target.value)}
                     title="切换直播画质（原画 / 蓝光 / 超清 / 高清）"
                   >
+                    {useDirectStream && (
+                      <option value="">{directQualityId ? '恢复自动画质' :
+                        `自动 · ${streamOptions.qualities.find(q => q.active)?.label ?? '跟随画面偏好'}`}</option>
+                    )}
                     {streamOptions.qualities.map((q) => (
                       <option key={q.id} value={q.id}>
                         画质: {q.label}{q.locked ? ' (需登录)' : ''}
@@ -3035,6 +3049,7 @@ export const LivePane = memo(function LivePane({
                 : undefined}
               streamKey={parsedTarget ? `${parsedTarget.platform}:${parsedTarget.roomId}` : pane.url || ''}
               playbackDelaySeconds={playbackDelaySeconds}
+              compactFlvBuffer={compactFlvBuffer}
               positionRoomKey={roomDelayKey ?? undefined}
               positionRoomAliasKey={delayAliasKey}
               flvUrl={directStream.flvUrl}
@@ -3046,7 +3061,8 @@ export const LivePane = memo(function LivePane({
               fitMode={paneFitMode}
               isObscured={isObscured}
               isPriorityPane={isMiniTarget || isActive || isMaximized || isPlayerFullscreen || !canMaximize}
-              suspended={Boolean(hiddenSuspended || isCastSuspended)}
+              suspended={playbackSuspended}
+              onUserPausedChange={setUserPaused}
               reloadToken={directStreamSeq}
               fallbackResetToken={fallbackResetSeq}
               danmakuEnabled={localDanmakuOn}

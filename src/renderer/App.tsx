@@ -199,8 +199,9 @@ export function App() {
   const [liveStatuses, setLiveStatuses] = useState<Record<string, LiveRoomStatus>>({});
   const [checkingStatuses, setCheckingStatuses] = useState(false);
   const [bossHidden, setBossHidden] = useState(false);
-  const bossHiddenRef = useRef(false);
-  bossHiddenRef.current = bossHidden;
+  const [windowHidden, setWindowHidden] = useState(false);
+  const backgroundRef = useRef(false);
+  backgroundRef.current = bossHidden || windowHidden;
   const bossVisibility = useRef(new BossVisibilityCoordinator()).current;
   const lastStatusCheckAtRef = useRef(0);
   const prevAuthRef = useRef<AuthStatusMap>(DEFAULT_AUTH_STATUS);
@@ -333,20 +334,7 @@ export function App() {
       setAuthStatus(nextStatus);
 
       if (platformsToReload.length > 0) {
-        // Clear any previously pinned low quality on newly authenticated platforms so
-        // autoHighestQuality immediately upgrades Bilibili/etc. from 720P to 1080P 原画.
-        setSettings((prev) => {
-          if (!prev.autoHighestQuality) return prev;
-          let changed = false;
-          const nextPanes = prev.panes.map((p) => {
-            if (isLivePlatform(p.platform) && platformsToReload.includes(p.platform) && p.preferredQualityId) {
-              changed = true;
-              return { ...p, preferredQualityId: undefined };
-            }
-            return p;
-          });
-          return changed ? { ...prev, panes: nextPanes } : prev;
-        });
+        // Refresh credentials while preserving explicit selections. Automatic tiers are never pinned.
         setReloadEpochs((epochs) => {
           const updated = { ...epochs };
           platformsToReload.forEach((pid) => {
@@ -460,6 +448,7 @@ export function App() {
     ]).then(([state, preloadPath, initialAuth, initialVisibility]) => {
       if (!mounted || !state) return;
       if (initialVisibility && bossVisibility.applyInitialSnapshot(visibilityToken, initialVisibility.bossHidden)) {
+        setWindowHidden(initialVisibility.hidden);
         watchStatsTracker.setWindowVisibility(initialVisibility);
         setBossHidden(bossVisibility.getBossHidden());
       }
@@ -511,6 +500,7 @@ export function App() {
     const unlistenWindowVisibility =
       typeof window.livehub.onWindowVisibilityChanged === 'function'
         ? window.livehub.onWindowVisibilityChanged((payload) => {
+            setWindowHidden(payload.hidden);
             watchStatsTracker.setWindowVisibility(payload);
             setBossHidden(bossVisibility.applyLiveEvent(payload.bossHidden));
           })
@@ -749,9 +739,9 @@ export function App() {
   // Auto-check all channels on startup and every 60s (pauses when window is hidden or sidebar is collapsed)
   useEffect(() => {
     if (!hydrated) return;
-    void refreshLiveStatuses();
+    if (!backgroundRef.current && !document.hidden) void refreshLiveStatuses();
     const timer = window.setInterval(() => {
-      if (document.hidden || bossHiddenRef.current || settingsRef.current.sidebarCollapsed) {
+      if (document.hidden || backgroundRef.current || settingsRef.current.sidebarCollapsed) {
         return;
       }
       void refreshLiveStatuses();
@@ -759,7 +749,7 @@ export function App() {
     const onVisibility = () => {
       if (
         !document.hidden &&
-        !bossHiddenRef.current &&
+        !backgroundRef.current &&
         !settingsRef.current.sidebarCollapsed &&
         Date.now() - lastStatusCheckAtRef.current >= 45_000
       ) {
@@ -775,11 +765,11 @@ export function App() {
 
   // Refresh immediately when sidebar is reopened or boss-key returns after a pause
   useEffect(() => {
-    if (!hydrated || bossHidden || settings.sidebarCollapsed || document.hidden) return;
+    if (!hydrated || bossHidden || windowHidden || settings.sidebarCollapsed || document.hidden) return;
     if (Date.now() - lastStatusCheckAtRef.current >= 45_000) {
       void refreshLiveStatuses();
     }
-  }, [hydrated, bossHidden, settings.sidebarCollapsed, refreshLiveStatuses]);
+  }, [hydrated, bossHidden, windowHidden, settings.sidebarCollapsed, refreshLiveStatuses]);
 
   const visibleCount = getVisibleSlotCount(settings);
   const stageMainSlotIndex = resolveStageMainSlotIndex(settings);
@@ -2002,6 +1992,8 @@ export function App() {
           setSettings((prev) => ({ ...prev, globalMuted: !prev.globalMuted }))
         }
         onToggleAlwaysOnTop={() => void handleToggleAlwaysOnTop()}
+        onChangeStageQuality={(stageQualityMode) => setSettings(prev => ({ ...prev, stageQualityMode }))}
+        onToggleCompactBuffer={() => setSettings(prev => ({ ...prev, compactFlvBuffer: !prev.compactFlvBuffer }))}
         canEnterMiniMode={canEnterMiniMode}
         onEnterMiniMode={() => void handleEnterMiniMode()}
         onToggleAutoQuality={() =>
@@ -2119,6 +2111,7 @@ export function App() {
           stageDockOrder={stageDockOrder}
           onPromoteStageMain={handlePromoteStageMain}
           bossHidden={bossHidden}
+          windowHidden={windowHidden}
           authStatus={authStatus}
           reloadEpochs={reloadEpochs}
           slotReloadTicks={slotReloadTicks}

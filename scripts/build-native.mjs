@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const crateDir = path.join(rootDir, 'crates', 'livehub-core');
-const nativeOutDir = path.join(rootDir, 'src', 'native');
+const targetDir = path.resolve(crateDir, process.env.CARGO_TARGET_DIR || 'target');
+const prebuiltDir = path.join(rootDir, 'src', 'native');
 const distNativeDir = path.join(rootDir, 'dist-electron', 'native');
 const syncOnly = process.argv.includes('--sync-only');
 const allowFallback = process.argv.includes('--allow-fallback');
@@ -32,15 +33,15 @@ function getAddonCandidates() {
   if (platform === 'win32' && arch === 'x64') {
     return [
       {
-        built: path.join(crateDir, 'target', 'x86_64-pc-windows-msvc', 'release', 'livehub_core.dll'),
+        built: path.join(targetDir, 'x86_64-pc-windows-msvc', 'release', 'livehub_core.dll'),
         nodeName: 'livehub-core.win32-x64-msvc.node',
       },
       {
-        built: path.join(crateDir, 'target', 'x86_64-pc-windows-gnu', 'release', 'livehub_core.dll'),
+        built: path.join(targetDir, 'x86_64-pc-windows-gnu', 'release', 'livehub_core.dll'),
         nodeName: 'livehub-core.win32-x64-gnu.node',
       },
       {
-        built: path.join(crateDir, 'target', 'release', 'livehub_core.dll'),
+        built: path.join(targetDir, 'release', 'livehub_core.dll'),
         nodeName: `livehub-core.${platform}-${arch}.node`,
       },
     ];
@@ -49,11 +50,11 @@ function getAddonCandidates() {
   if (platform === 'win32' && arch === 'arm64') {
     return [
       {
-        built: path.join(crateDir, 'target', 'aarch64-pc-windows-msvc', 'release', 'livehub_core.dll'),
+        built: path.join(targetDir, 'aarch64-pc-windows-msvc', 'release', 'livehub_core.dll'),
         nodeName: 'livehub-core.win32-arm64-msvc.node',
       },
       {
-        built: path.join(crateDir, 'target', 'release', 'livehub_core.dll'),
+        built: path.join(targetDir, 'release', 'livehub_core.dll'),
         nodeName: `livehub-core.${platform}-${arch}.node`,
       },
     ];
@@ -61,7 +62,7 @@ function getAddonCandidates() {
 
   return [
     {
-      built: path.join(crateDir, 'target', 'release', hostLib),
+      built: path.join(targetDir, 'release', hostLib),
       nodeName: `livehub-core.${platform}-${arch}.node`,
     },
   ];
@@ -93,22 +94,14 @@ function syncAddonFile(src, dest) {
 }
 
 function copyBuiltAddons() {
-  mkdirSync(nativeOutDir, { recursive: true });
   mkdirSync(distNativeDir, { recursive: true });
 
-  const candidates = getAddonCandidates();
-  for (const c of candidates) {
-    if (existsSync(c.built)) {
-      syncAddonFile(c.built, path.join(nativeOutDir, c.nodeName));
-    }
-  }
-
-  const syncNames = new Set(candidates.map((c) => c.nodeName));
-  for (const name of syncNames) {
-    const srcNode = path.join(nativeOutDir, name);
-    if (existsSync(srcNode)) {
-      syncAddonFile(srcNode, path.join(distNativeDir, name));
-    }
+  // Keep the checked-in fallback intact and never package a previous build's stale addon.
+  for (const { built, nodeName } of getAddonCandidates()) {
+    const source = existsSync(built) ? built : path.join(prebuiltDir, nodeName);
+    const dest = path.join(distNativeDir, nodeName);
+    if (existsSync(source)) syncAddonFile(source, dest);
+    else if (existsSync(dest)) rmSync(dest);
   }
 }
 

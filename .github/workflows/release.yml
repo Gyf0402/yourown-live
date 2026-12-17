@@ -58,6 +58,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test Rust codecs
+        run: pnpm test:rust
+
       - name: Build Rust native N-API core (MSVC x64)
         shell: pwsh
         run: |
@@ -68,7 +71,16 @@ jobs:
           }
 
       - run: pnpm build
-      - run: pnpm test
+
+      - name: Test with required MSVC addon
+        run: pnpm test
+        env:
+          LIVEHUB_EXPECT_ADDON: livehub-core.win32-x64-msvc.node
+
+      - name: Test JS fallback
+        run: node --test tests/*.test.cjs
+        env:
+          LIVEHUB_DISABLE_NATIVE: '1'
 
       - name: Build & Package Windows Release (NSIS + Portable ZIP)
         run: pnpm dist:win
@@ -106,11 +118,21 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test Rust codecs
+        run: pnpm test:rust
+
       - name: Build & Package Apple Silicon DMG
         run: pnpm dist:mac
 
-      - name: Run tests
+      - name: Test with required Apple Silicon addon
         run: pnpm test
+        env:
+          LIVEHUB_EXPECT_ADDON: livehub-core.darwin-arm64.node
+
+      - name: Test JS fallback
+        run: node --test tests/*.test.cjs
+        env:
+          LIVEHUB_DISABLE_NATIVE: '1'
 
       - name: Upload macOS Apple Silicon DMG
         uses: actions/upload-artifact@v4

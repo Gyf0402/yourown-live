@@ -30,6 +30,7 @@ import {
   getRoomPlaybackDelaySeconds,
 } from '../../shared/room-playback-delay';
 import { PlaybackDanmakuQueue } from '../../shared/playback-danmaku-queue';
+import { flvBackBuffer, startupTimeoutTicks } from '../../shared/playback-policy';
 import { getStreamerWatchKey } from '../../shared/watch-stats';
 import { normalizeMiniChatRoomKey } from '../../shared/mini-chat-position';
 import {
@@ -180,6 +181,7 @@ interface DirectPlayerProps {
   flvFallbackUrl?: string;
   hlsUrl?: string;
   playbackDelaySeconds?: number;
+  compactFlvBuffer?: boolean;
   positionRoomKey?: string;
   positionRoomAliasKey?: string;
   loaderType?: 'auto' | CastStreamLoaderType;
@@ -285,6 +287,7 @@ export function DirectPlayer({
   flvFallbackUrl,
   hlsUrl,
   playbackDelaySeconds = 0,
+  compactFlvBuffer = false,
   positionRoomKey,
   positionRoomAliasKey,
   loaderType = 'auto',
@@ -294,7 +297,6 @@ export function DirectPlayer({
   touchLocked = false,
   onToggleTouchLock,
   canControlVolume = true,
-  mediaEpoch,
   onSendDanmaku,
   onScreenshotDataUrl,
   superChatSubscribe,
@@ -314,6 +316,7 @@ export function DirectPlayer({
   isPriorityPane = true,
   suspended = false,
   reloadToken,
+  mediaEpoch = reloadToken,
   fallbackResetToken = 0,
   danmakuEnabled = true,
   danmakuArea = 'half',
@@ -382,6 +385,9 @@ export function DirectPlayer({
   const pausedAtRef = useRef<number | null>(null);
   const isObscuredRef = useRef(isObscured);
   isObscuredRef.current = isObscured;
+  // Buffer limits belong to a media instance. Changing preferences must not interrupt playback.
+  const compactBufferRef = useRef(compactFlvBuffer);
+  compactBufferRef.current = compactFlvBuffer;
   const [localFullscreen, setLocalFullscreen] = useState(false);
   const isFullscreen = onToggleFullscreen ? Boolean(controlledFullscreen) : localFullscreen;
   const [controlsIdle, setControlsIdle] = useState(false);
@@ -432,9 +438,10 @@ export function DirectPlayer({
   const autoplayBlockedRef = useRef(false);
   const mediaInstanceRef = useRef<object | null>(null);
   const unlockingInstanceRef = useRef<object | null>(null);
-  const latestEpochRef = useRef(mediaEpoch);
+  const latestEpochRef = useRef<number | undefined>(mediaEpoch);
   useLayoutEffect(() => {
     latestEpochRef.current = mediaEpoch;
+    return () => { latestEpochRef.current = undefined; };
   }, [mediaEpoch]);
   const updateAutoplayBlock = useCallback((blocked: boolean) => {
     autoplayBlockedRef.current = blocked;
@@ -870,7 +877,10 @@ export function DirectPlayer({
     const resetRequested = lastFallbackResetRef.current !== fallbackResetToken;
     lastStreamKeyRef.current = streamKey;
     lastFallbackResetRef.current = fallbackResetToken;
-    if (!padMode) userPausedRef.current = false;
+    if (!padMode) {
+      userPausedRef.current = false;
+      onUserPausedChange?.(false);
+    }
     pausedAtRef.current = null;
     if (pauseSuspendTimerRef.current !== null) {
       window.clearTimeout(pauseSuspendTimerRef.current);
@@ -1133,14 +1143,18 @@ export function DirectPlayer({
         pauseSuspendTimerRef.current = null;
       }
       const wasSuspended = pauseSuspendedRef.current;
+      if (wasSuspended && pausedAtRef.current === null) return;
       const pausedMs = pausedAtRef.current ? Date.now() - pausedAtRef.current : 0;
       userPausedRef.current = false;
+      onUserPausedChange?.(false);
       pausedAtRef.current = null;
       setIsPaused(false);
       if (wasSuspended) {
-        setPauseSuspended(false);
-        if (pausedMs > 60_000) {
-          onAutoReconnectRef.current?.('resume-from-pause', mediaEpoch);
+        if (pausedMs > 60_000 && onAutoReconnectRef.current) {
+          // Keep the old address detached until the refreshed stream resets pauseSuspended.
+          onAutoReconnectRef.current('resume-from-pause', mediaEpoch);
+        } else {
+          setPauseSuspended(false);
         }
         return;
       }
@@ -1172,6 +1186,7 @@ export function DirectPlayer({
       void video.play().catch(() => {});
     } else {
       userPausedRef.current = true;
+      onUserPausedChange?.(true);
       pausedAtRef.current = Date.now();
       video.playbackRate = 1;
       video.pause();
@@ -1236,7 +1251,7 @@ export function DirectPlayer({
     const instance = {};
     mediaInstanceRef.current = instance;
     let disposed = false;
-    const isCurrent = () => !disposed && (!padMode || latestEpochRef.current === mediaEpoch);
+    const isCurrent = () => !disposed && latestEpochRef.current === mediaEpoch;
     const applyAudio = () => {
       video.muted = mutedRef.current || (padMode && autoplayBlockedRef.current && unlockingInstanceRef.current !== instance);
       if (canControlVolume) video.volume = volumeRef.current;
@@ -1255,6 +1270,9 @@ export function DirectPlayer({
     let lastObservedTime = -1;
     let stalledTicks = 0;
     let startupTicks = 0;
+    let startupBufferedEnd = 0;
+    let lastProgressTick = 0;
+    let playedOnce = false;
     let healthyTicks = 0;
     let delayPrepared = delaySeconds === 0;
     let delayUnavailable = false;
@@ -1329,7 +1347,7 @@ export function DirectPlayer({
         code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
       ) {
         if (preferPadFallback(true) || tryFlvFallback()) return;
-        if (tvMode && loaderType === 'huya-annexb-hevc') {
+        if (tvMode && !useFlvFallback && (loaderType === 'huya-annexb-hevc' || streamCodec === 'hevc')) {
           triggerSeamlessReconnect('hevc-decode-error');
           return;
         }
@@ -1544,6 +1562,7 @@ export function DirectPlayer({
           setDelayStatus(null);
         }
         setDelayFreezeFrame(null);
+        playedOnce = true;
         stalledTicks = 0;
         if (!userPausedRef.current) {
           setIsPaused(false);
@@ -1654,9 +1673,7 @@ export function DirectPlayer({
             // Disable aggressive hard-seek latency chasing so a stable stream never jumps/skips frames
             liveBufferLatencyChasing: false,
             autoCleanupSourceBuffer: true,
-            // Keep 25-45s backward buffer: safely larger than 10-16s GOPs while halving MSE RAM usage
-            autoCleanupMaxBackwardDuration: 45,
-            autoCleanupMinBackwardDuration: 25,
+            ...flvBackBuffer(compactBufferRef.current, delaySeconds, useHuyaHevcLoader),
           }
         );
 
@@ -1893,6 +1910,7 @@ export function DirectPlayer({
 
         if (v.readyState >= 2 && (v.videoWidth > 0 || hasAudioOnlyProgress)) {
           startupTicks = 0;
+          lastProgressTick = 0;
           if (lastObservedTime >= 0 && Math.abs(v.currentTime - lastObservedTime) < 0.05) {
             stalledTicks += 1;
             setDelayedDanmakuPlaying(false);
@@ -1924,8 +1942,18 @@ export function DirectPlayer({
         } else {
           // Stream has not decoded its first frame or audio progress yet: guard against blackhole CDN nodes
           startupTicks += 1;
-          if (startupTicks >= 5) {
+          const stats = flvPlayer?.statisticsInfo;
+          // mpegts.js reports KiB/s. The initial FLV header alone registers a small nonzero speed.
+          const advancing = v.seeking || bufEnd > startupBufferedEnd + 0.05 ||
+            (stats && 'speed' in stats && (stats.speed ?? 0) >= 1);
+          if (advancing) lastProgressTick = startupTicks;
+          startupBufferedEnd = bufEnd;
+          if (startupTicks >= startupTimeoutTicks({
+            flv: activeProtocol === 'FLV', played: playedOnce,
+            delaySeconds, lastProgressTick,
+          })) {
             startupTicks = 0;
+            lastProgressTick = 0;
             if (preferPadFallback(false) || tryFlvFallback()) return;
             if (!padMode && canFallbackToHls) {
               setUseHlsFallback(true);
@@ -1938,6 +1966,7 @@ export function DirectPlayer({
       } else {
         stalledTicks = 0;
         startupTicks = 0;
+        lastProgressTick = 0;
         if (userPausedRef.current && v.playbackRate !== 1) {
           v.playbackRate = 1;
         }

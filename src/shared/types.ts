@@ -104,6 +104,8 @@ export interface PaneSlot {
 
 export interface AppSettings {
   layout: LayoutMode;
+  stageQualityMode?: StageQualityMode;
+  compactFlvBuffer?: boolean;
   stageDockCount?: number;
   stageMainSlotIndex?: number;
   sidebarCollapsed: boolean;
@@ -193,6 +195,8 @@ export interface RustCoreStatus {
   arch?: string;
   capabilities: string[];
   addonFile?: string;
+  decoders: Record<Exclude<PlatformId, 'xiaohongshu'>, boolean>;
+  fallbackReason?: 'disabled' | 'not-found' | 'load-error' | 'partial';
 }
 
 export interface CoreBenchmarkComparison {
@@ -225,12 +229,16 @@ export interface ResolvedLiveInput {
   reason?: string;
 }
 
+export type StageQualityMode = 'quality' | 'balanced' | 'economy';
+
 export interface DirectStreamRequest {
   platform: PlatformId;
   roomId: string;
   roomUrl?: string;
   playerBinding?: { channelId: string; expectedUrl: string };
   qualityId?: string;
+  /** Soft target for automatic desktop dock playback, never persisted as a room selection. */
+  previewHeight?: 480 | 720;
   lineId?: string;
   autoHighestQuality?: boolean;
   supportsHevc?: boolean;
@@ -656,6 +664,7 @@ export interface ActiveWatchPanePayload {
 }
 
 export interface WatchStatsSyncSnapshot {
+  sequence: number;
   store: WatchStatsStore;
   readError: string | null;
   historyRevision: number;
@@ -664,6 +673,17 @@ export interface WatchStatsSyncSnapshot {
   activeSessionSecondsByKey: Record<string, number>;
   activePanes: ActiveWatchPanePayload[];
 }
+
+/** One ordinary tick. All values are absolute, never replay elapsed time in the renderer. */
+export type WatchStatsTick = Omit<WatchStatsSyncSnapshot, 'store' | 'lookup'> & {
+  updatedAt: number;
+  today: DailyWatchBucket;
+  streamers: Record<string, StreamerWatchRecord>;
+  totals: Pick<WatchStatsTotals, 'wallClockSeconds' | 'streamSeconds' | 'unmutedSeconds' | 'hourlyWallSeconds'>;
+  lookup?: Record<string, number>;
+};
+
+export type WatchStatsUpdate = WatchStatsSyncSnapshot | WatchStatsTick;
 
 export interface CastNetworkInterfaceInfo {
   id: string;
@@ -932,7 +952,7 @@ export interface LiveHubAPI {
   onWindowFullScreenChanged: (callback: (isFullScreen: boolean) => void) => () => void;
   onMiniModeChanged: (callback: (state: MiniWindowState) => void) => () => void;
   onUpdateDownloadProgress: (callback: (progress: UpdateDownloadProgress) => void) => () => void;
-  onWatchStatsUpdated: (callback: (snapshot: WatchStatsSyncSnapshot) => void) => () => void;
+  onWatchStatsUpdated: (callback: (snapshot: WatchStatsUpdate) => void) => () => void;
   onCastStatusChanged: (callback: (status: CastServerStatus) => void) => () => void;
   onCastRemoteCommand: (
     callback: (cmd: CastRemoteControlCommand, authoritativeState?: PersistedState) => void

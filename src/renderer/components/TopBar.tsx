@@ -8,6 +8,7 @@ import {
   KeyRound,
   MessageSquare,
   MessageSquareOff,
+  MemoryStick,
   Monitor,
   Moon,
   PanelLeftClose,
@@ -30,6 +31,7 @@ import type {
   DanmakuArea,
   DanmakuMode,
   LayoutMode,
+  StageQualityMode,
   ThemeMode,
 } from '../../shared/types';
 import { DANMAKU_AREA_OPTIONS, DanmakuSettingsPopover } from './DanmakuSettingsPopover';
@@ -46,6 +48,8 @@ interface TopBarProps {
   canEnterMiniMode?: boolean;
   onEnterMiniMode: () => void;
   onToggleAutoQuality: () => void;
+  onChangeStageQuality: (mode: StageQualityMode) => void;
+  onToggleCompactBuffer: () => void;
   onToggleHideGifts: () => void;
   onToggleVolumeNormalize: () => void;
   onToggleDanmaku: () => void;
@@ -131,6 +135,8 @@ export function TopBar({
   canEnterMiniMode = false,
   onEnterMiniMode,
   onToggleAutoQuality,
+  onChangeStageQuality,
+  onToggleCompactBuffer,
   onToggleHideGifts,
   onToggleVolumeNormalize,
   onToggleDanmaku,
@@ -180,7 +186,9 @@ export function TopBar({
   usePopoverDismiss(dmMenuOpen, dmPopoverRef, () => setDmMenuOpen(false));
   usePopoverDismiss(prefsOpen, prefsRef, () => setPrefsOpen(false));
 
-  const prefsActiveCount = Number(settings.autoHighestQuality) + Number(settings.hideGiftEffects);
+  const qualityMode = settings.stageQualityMode ?? 'quality';
+  const prefsActiveCount = [settings.autoHighestQuality, settings.hideGiftEffects, settings.volumeNormalize,
+    settings.compactFlvBuffer, qualityMode !== 'quality'].filter(Boolean).length;
 
   return (
     <header className="topbar">
@@ -307,14 +315,14 @@ export function TopBar({
             }}
             aria-expanded={prefsOpen}
             data-tip={`画面偏好 · 已开启 ${prefsActiveCount} 项`}
-            aria-label="画面偏好：自动最高画质、屏蔽礼物特效"
+            aria-label="画面偏好"
           >
             <Wand2 size={17} />
             {prefsActiveCount > 0 && !prefsOpen && <span className="tb-badge" />}
           </button>
 
           {prefsOpen && (
-            <div className="menu-popover" role="menu">
+            <div className="menu-popover playback-preferences" role="menu" aria-label="画面偏好">
               <div className="menu-popover-title">画面偏好</div>
               <button
                 type="button"
@@ -331,6 +339,38 @@ export function TopBar({
                   <span>进房自动切原画 / 蓝光</span>
                 </span>
                 <span className={`switch ${settings.autoHighestQuality ? 'on' : ''}`} />
+              </button>
+              <div className="dock-quality" role="group" aria-label="导播台副屏画质">
+                <strong>导播台副屏画质</strong>
+                <div className="dock-quality-options">
+                  {([['quality', '画质优先'], ['balanced', '均衡'], ['economy', '节能']] as const).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={qualityMode === mode}
+                      data-quality-mode={mode}
+                      onClick={() => onChangeStageQuality(mode)}
+                    >{label}</button>
+                  ))}
+                </div>
+                <span>{qualityMode === 'quality' ? '副屏与主屏使用相同的自动选档规则'
+                  : `副屏优先 ${qualityMode === 'balanced' ? '720p' : '480p'}，主屏和手选画质不变`}</span>
+              </div>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                data-compact-buffer
+                aria-checked={Boolean(settings.compactFlvBuffer)}
+                className={`menu-switch-row ${settings.compactFlvBuffer ? 'on' : ''}`}
+                onClick={onToggleCompactBuffer}
+              >
+                <span className="menu-switch-icon"><MemoryStick size={15} /></span>
+                <span className="menu-switch-text">
+                  <strong>精简已播缓存</strong>
+                  <span>下次加载 FLV 生效，延迟播放除外</span>
+                </span>
+                <span className={`switch ${settings.compactFlvBuffer ? 'on' : ''}`} />
               </button>
               <button
                 type="button"

@@ -51,6 +51,14 @@ interface LoginModalProps {
 
 type ModalTab = 'auth' | 'backup' | 'diagnostics';
 
+const DECODER_LABELS = { douyu: '斗鱼', bilibili: 'B 站', huya: '虎牙', douyin: '抖音' };
+const FALLBACK_LABELS = {
+  disabled: '已禁用原生核心',
+  'not-found': '未安装原生模块',
+  'load-error': '原生模块加载失败',
+  partial: '当前模块缺少部分解码能力，已按平台回退',
+};
+
 function formatTime(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -96,6 +104,7 @@ export function LoginModal({
   const [benchResult, setBenchResult] = useState<CoreBenchmarkComparison | null>(null);
 
   const codecInfo = useMemo(() => probeCodecCapabilities(), []);
+  const core = appInfo?.rustCore;
 
   useEffect(() => {
     void onRefreshAuth();
@@ -481,10 +490,19 @@ export function LoginModal({
               <div className={`diag-pill ${codecInfo.mseAv1 ? 'ok' : 'warn'}`}>
                 AV1 FLV: {codecInfo.mseAv1 ? '支持' : '回退 HLS'}
               </div>
-              <div className={`diag-pill ${appInfo?.rustCore?.active ? 'ok' : 'warn'}`}>
-                原生协议: {appInfo?.rustCore?.active ? `${appInfo.rustCore.capabilities.length} 项就绪` : 'JS 兼容'}
+              <div className={`diag-pill ${core?.active && !core.fallbackReason ? 'ok' : 'warn'}`}>
+                原生弹幕解码 {core ? Object.values(core.decoders).filter(Boolean).length : '–'}/4
               </div>
             </div>
+
+            {core && (
+              <div className="info-box">
+                <strong>弹幕解码</strong>　{(Object.keys(DECODER_LABELS) as Array<keyof typeof DECODER_LABELS>)
+                  .map(key => `${DECODER_LABELS[key]} ${core.decoders[key] ? 'Rust' : 'JS'}`).join('　')}
+                {core.addonFile && <div>{core.addonFile} · {core.arch}</div>}
+                {core.fallbackReason && <div>{FALLBACK_LABELS[core.fallbackReason]}</div>}
+              </div>
+            )}
 
             <div
               className="info-box"

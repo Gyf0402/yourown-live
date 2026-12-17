@@ -34,7 +34,7 @@ import { recordDiagnostic } from './diagnostics';
 import {
   DANMAKU_SEND_CANCELLED, DouyuDanmakuSender, isDanmakuSendValid, type DanmakuSendOptions,
 } from './douyu-danmaku-sender';
-import { getNativeCore, type LiveHubNativeBinding, type NativeSuperChatItem } from './native-core';
+import { getNativeCore, getRustCoreStatus, type NativeSuperChatItem } from './native-core';
 import { resolveDouyuRealRid, withRequestDeadline } from './stream-extractor';
 import {
   decodeBilibiliPacketWithSc,
@@ -480,23 +480,6 @@ interface PendingSuperChatLeaseBucket {
 const MAX_RETAINED_SC_ROOMS = 16;
 const MAX_CANONICAL_ALIASES = 128;
 const SC_ROOM_RETENTION_MS = 30 * 60 * 1000;
-
-function hasNativeSuperChatDecoder(native: LiveHubNativeBinding | null, requireAuthorUid = false): boolean {
-  if (!native) return false;
-  try {
-    const caps = native.getCoreInfo().capabilities;
-    return (
-      Array.isArray(caps) &&
-      caps.includes('superchat-v1') &&
-      (!requireAuthorUid || caps.includes('danmaku-author-uid')) &&
-      typeof native.decodeDouyuFrameV2 === 'function' &&
-      typeof native.decodeBilibiliPacketV2 === 'function' &&
-      typeof native.decodeHuyaFrameV2 === 'function'
-    );
-  } catch {
-    return false;
-  }
-}
 
 function convertNativeSuperChats(
   raw: NativeSuperChatItem[],
@@ -1527,7 +1510,7 @@ export class DanmakuManager {
     this.bindCanonicalRoomKey(entry, 'douyu', rid);
 
     const native = getNativeCore();
-    const useNativeSc = hasNativeSuperChatDecoder(native, true);
+    const useNativeSc = getRustCoreStatus().decoders.douyu;
     const pack = (str: string) => {
       if (native) return native.encodeDouyuStt(str);
       const body = Buffer.from(`${str}\0`, 'utf-8');
@@ -1670,7 +1653,7 @@ export class DanmakuManager {
       this.bindCanonicalRoomKey(entry, 'bilibili', String(cachedRid));
     }
     const native = getNativeCore();
-    const useNativeSc = hasNativeSuperChatDecoder(native, true);
+    const useNativeSc = getRustCoreStatus().decoders.bilibili;
     const qs = native
       ? native.signBilibiliWbi(
           { id: String(realRid), type: '0' },
@@ -1817,7 +1800,7 @@ export class DanmakuManager {
     this.bindCanonicalRoomKey(entry, 'huya', numericRid);
 
     const native = getNativeCore();
-    const useNativeSc = hasNativeSuperChatDecoder(native);
+    const useNativeSc = getRustCoreStatus().decoders.huya;
     const ws = new WebSocket('wss://cdnws.api.huya.com/');
     entry.ws = ws;
 

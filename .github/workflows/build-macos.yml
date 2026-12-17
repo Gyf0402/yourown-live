@@ -30,11 +30,21 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test Rust codecs
+        run: pnpm test:rust
+
       - name: Build Apple Silicon DMG
         run: pnpm dist:mac
 
-      - name: Run tests
+      - name: Test with required Apple Silicon addon
         run: pnpm test
+        env:
+          LIVEHUB_EXPECT_ADDON: livehub-core.darwin-arm64.node
+
+      - name: Test JS fallback
+        run: node --test tests/*.test.cjs
+        env:
+          LIVEHUB_DISABLE_NATIVE: '1'
 
       - name: Upload Apple Silicon DMG
         uses: actions/upload-artifact@v4

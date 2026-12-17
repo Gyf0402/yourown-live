@@ -31,6 +31,7 @@ interface SplitGridProps {
   stageDockOrder: ReadonlyArray<number>;
   onPromoteStageMain: (slotIndex: number) => void;
   bossHidden: boolean;
+  windowHidden: boolean;
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
   slotReloadTicks: number[];
@@ -126,6 +127,7 @@ export function SplitGrid({
   stageDockOrder,
   onPromoteStageMain,
   bossHidden,
+  windowHidden,
   authStatus,
   reloadEpochs,
   slotReloadTicks,
@@ -421,7 +423,7 @@ export function SplitGrid({
               onSwitchMiniSlot={onSwitchMiniSlot}
               onMiniToggleMute={onMiniToggleMute}
               onMiniChangeVolume={onMiniChangeVolume}
-              isObscured={miniPaneState.isObscured}
+              isObscured={windowHidden || miniPaneState.isObscured}
               bossHidden={bossHidden}
               isPlayerFullscreen={isPlayerFullscreen}
               effectiveMuted={audioState.effectiveMuted}
@@ -433,6 +435,8 @@ export function SplitGrid({
               channelOptions={channelOptions}
               webviewPreloadPath={webviewPreloadPath}
               autoHighestQuality={settings.autoHighestQuality}
+              stageQualityMode={settings.stageQualityMode}
+              compactFlvBuffer={settings.compactFlvBuffer}
               hideGiftEffects={settings.hideGiftEffects}
               volumeNormalize={Boolean(settings.volumeNormalize)}
               danmakuEnabled={settings.danmakuEnabled}

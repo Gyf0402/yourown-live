@@ -53,6 +53,17 @@ function mockSources(t, { mobile = mobileResponse(), desktop = desktopPage(), de
 }
 const request = { platform: 'huya', roomId: '10188' };
 
+test('虎牙副屏从公布的实际码率选择画质，保留用户手选原画', async t => {
+  const { session } = mockSources(t, { desktop: desktopPage([...desktopRates,
+    { iBitRate: 1137, sDisplayName: '480P' },
+  ]) });
+  for (const [previewHeight, qualityId, expected] of [[720, undefined, '2000'], [480, undefined, '1137'], [480, '0', '0']]) {
+    const result = await resolveDirectStream({ ...request, previewHeight, qualityId }, session);
+    assert.equal(result.qualities.find(q => q.active)?.id, expected);
+    assert.equal(new URL(result.flvUrl).searchParams.get('ratio') ?? '0', expected);
+  }
+});
+
 test('desktop config restores origin label and PC-only tiers using the login session', async (t) => {
   const { session, calls } = mockSources(t);
   const result = await resolveDirectStream(request, session);
