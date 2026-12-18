@@ -423,7 +423,55 @@ test('Bug 3 & Bug 4: DirectPlayer checks DouyuFlvLoader.isSupported(), scopes ra
   assert.equal(stageCssSource.includes('.pane-toolbar:focus-within'), false);
   assert.ok(stageCssSource.includes('.pane-toolbar:has(:focus-visible),'));
   assert.ok(stageCssSource.includes('.pane-toolbar:has(.pane-delay-editor) {'));
-  assert.ok(stageCssSource.includes('.pane-toolbar:has(:focus-visible) > *,'));
-  assert.ok(stageCssSource.includes('.pane-toolbar:has(.pane-delay-editor) > *,'));
   assert.ok(stageCssSource.includes('.pane-toolbar:has(select:open) {'));
+  assert.match(
+    stageCssSource,
+    /\.pane-toolbar:has\(:focus-visible\),\s*\.pane-toolbar:has\(\.pane-delay-editor\)\s*\{[^}]*--pane-toolbar-control-pe:\s*auto;/
+  );
+  assert.match(
+    stageCssSource,
+    /\.pane-toolbar:has\(select:open\)\s*\{[^}]*--pane-toolbar-control-pe:\s*auto;/
+  );
+});
+
+test('Top pane toolbar scrim wrappers pass clicks through to lane-0 danmaku while keeping actual controls interactive', () => {
+  const stageCssSource = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'renderer', 'styles', 'stage.css'),
+    'utf-8'
+  );
+  const playerCssSource = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'renderer', 'styles', 'player.css'),
+    'utf-8'
+  );
+
+  // Flex wrappers (.pane-toolbar-left / .pane-toolbar-right) must never get pointer-events: auto via .pane-toolbar > *
+  assert.equal(stageCssSource.includes('.pane-toolbar > *'), false);
+  assert.match(
+    stageCssSource,
+    /\.pane-toolbar-left,\s*\.pane-toolbar-right\s*\{[^}]*pointer-events:\s*none;/
+  );
+  assert.match(
+    stageCssSource,
+    /\.pane-toolbar-left\s*>\s*\*,\s*\.pane-toolbar-right\s*>\s*\*\s*\{\s*pointer-events:\s*var\(--pane-toolbar-control-pe\);/
+  );
+  assert.match(
+    stageCssSource,
+    /\.pane-wrapper\.empty\s+\.pane-toolbar\s*\{[^}]*--pane-toolbar-control-pe:\s*auto;/
+  );
+
+  // Non-interactive badges must remain pointer-events: none after .pane-toolbar-right > * so higher specificity wins
+  const controlRuleIdx = stageCssSource.indexOf('.pane-toolbar-right > *');
+  const directBadgeIdx = stageCssSource.indexOf('.pane-btn.direct-badge {');
+  const transientHintIdx = stageCssSource.indexOf('span.pane-btn.login-hint:not(:has(svg)) {');
+  assert.ok(controlRuleIdx >= 0 && directBadgeIdx > controlRuleIdx && transientHintIdx > controlRuleIdx);
+  assert.match(stageCssSource, /\.pane-btn\.direct-badge\s*\{[^}]*pointer-events:\s*none;/);
+  assert.match(stageCssSource, /span\.pane-btn\.login-hint:not\(:has\(svg\)\)\s*\{[^}]*pointer-events:\s*none;/);
+
+  // When danmaku settings/composer is open (dm-menu-open), hidden toolbar controls must also disable pointer-events
+  assert.match(
+    playerCssSource,
+    /\.pane-wrapper:has\(\.direct-player-root\.dm-menu-open\)\s+\.pane-toolbar\s*\{[^}]*--pane-toolbar-control-pe:\s*none\s*!important;/
+  );
+  assert.ok(playerCssSource.includes('.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar-left > *,'));
+  assert.ok(playerCssSource.includes('.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar-right > * {'));
 });

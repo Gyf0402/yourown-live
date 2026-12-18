@@ -666,9 +666,12 @@ button.danmaku-chat-row:focus-visible {
 
 .pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar {
   opacity: 0 !important;
+  --pane-toolbar-control-pe: none !important;
 }
 
-.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar > * {
+.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar > *,
+.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar-left > *,
+.pane-wrapper:has(.direct-player-root.dm-menu-open) .pane-toolbar-right > * {
   pointer-events: none !important;
 }
 

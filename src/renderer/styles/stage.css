@@ -304,6 +304,7 @@
   color: var(--hud-text);
   opacity: 0;
   pointer-events: none;
+  --pane-toolbar-control-pe: none;
   transition: opacity 0.22s var(--ease);
 }
 
@@ -312,32 +313,28 @@
 .pane-toolbar:has(:focus-visible),
 .pane-toolbar:has(.pane-delay-editor) {
   opacity: 1;
-}
-
-/* The scrim itself never swallows clicks meant for the video; only its controls do */
-.pane-wrapper:hover .pane-toolbar > *,
-.pane-toolbar.pinned-bar > *,
-.pane-toolbar:has(:focus-visible) > *,
-.pane-toolbar:has(.pane-delay-editor) > *,
-.pane-wrapper.empty .pane-toolbar > * {
-  pointer-events: auto;
+  --pane-toolbar-control-pe: auto;
 }
 
 /* Keep the toolbar visible while a native <select> dropdown is open (isolated rule for CSS compat) */
 .pane-toolbar:has(select:open) {
   opacity: 1;
+  --pane-toolbar-control-pe: auto;
 }
 
-.pane-toolbar:has(select:open) > * {
-  pointer-events: auto;
-}
-
+/* The scrim and flex wrappers never swallow clicks meant for the video; only actual controls do */
 .pane-toolbar-left,
 .pane-toolbar-right {
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
+  pointer-events: none;
+}
+
+.pane-toolbar-left > *,
+.pane-toolbar-right > * {
+  pointer-events: var(--pane-toolbar-control-pe);
 }
 
 .pane-toolbar-left {
@@ -609,6 +606,7 @@ select.pane-btn option {
 /* Empty pane: toolbar sits on the canvas instead of video */
 .pane-wrapper.empty .pane-toolbar {
   opacity: 1;
+  --pane-toolbar-control-pe: auto;
   background: none;
   padding-bottom: 8px;
 }
