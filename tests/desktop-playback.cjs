@@ -86,6 +86,7 @@ function installBridge() {
     active: slotIndex !== null, phase: slotIndex === null ? 'normal' : 'mini', slotIndex, alwaysOnTop: false,
   });
   window.checks = 0;
+  window.loginItemWrites = [];
   window.chatRooms = [];
   const interval = window.setInterval;
   window.setInterval = (fn, ms, ...args) => {
@@ -94,6 +95,11 @@ function installBridge() {
   };
   window.livehub = new Proxy({
     platform: 'win32',
+    getLaunchAtLogin: async () => ({ enabled: window.loginItemWrites.at(-1) ?? false }),
+    setLaunchAtLogin: async enabled => {
+      window.loginItemWrites.push(enabled);
+      return { enabled };
+    },
     loadState: async () => ({ settings, channels: ['3001', '3005', '3006', '3007'].map(roomId => ({
       id: roomId, platform: 'bilibili', name: 'Test ' + roomId, roomId,
       url: 'https://live.bilibili.com/' + roomId, group: '综合',
@@ -182,6 +188,20 @@ async function exercise(BrowserWindow) {
   assert.ok(await run('document.querySelector(".channel-list").textContent.includes("Test 3001")'),
     '旧状态包不能覆盖最新列表');
   await run('document.querySelector(".live-filter-pill").click()');
+  const loginToggle = 'document.querySelector("input[name=launchAtLogin]:enabled")';
+  await run('document.querySelector(".account-btn").click()');
+  await until(() => run(loginToggle + '?.checked === false'), '开机自启默认不勾选');
+  assert.deepEqual(await run('window.loginItemWrites'), [], '打开设置不应修改登录项');
+  await run(loginToggle + '.click()');
+  await until(() => run(loginToggle + '?.checked === true'), '勾选后应开启自启');
+  await run('document.querySelector(".modal-header .mini-btn").click()');
+  await until(() => run('!document.querySelector(".modal-card-wide")'), '设置应关闭');
+  await run('document.querySelector(".account-btn").click()');
+  await until(() => run(loginToggle + '?.checked === true'), '重新打开设置应读取系统状态');
+  await run(loginToggle + '.click()');
+  await until(() => run(loginToggle + '?.checked === false'), '取消勾选应关闭自启');
+  assert.deepEqual(await run('window.loginItemWrites'), [true, false]);
+  await run('document.querySelector(".modal-header .mini-btn").click()');
   await run('document.querySelector("button[aria-label=画面偏好]").click()');
   await until(() => run('!!document.querySelector("[data-quality-mode=balanced]")'), '画面偏好应当打开');
   await run('document.querySelector("[data-quality-mode=balanced]").click();document.querySelector("[data-compact-buffer]").click()');

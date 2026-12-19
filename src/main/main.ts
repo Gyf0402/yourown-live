@@ -68,6 +68,7 @@ import { MiniWindowController } from './mini-window-controller';
 import { projectPadAuthSummary } from './pad-projection';
 import { CastServer } from './cast-server';
 import { applyAuthoritativeLibraryOperation } from './library-operation';
+import { launchAtLogin } from './launch-at-login';
 import { LiveStatusCoordinator } from './live-status-coordinator';
 import { normalizeLiveTarget, projectRestrictedLiveInputFailure, requestRestrictedHttp, validateRestrictedLiveUrl, type RestrictedFetcher, type RestrictedHttpOptions } from './restricted-http';
 import { WatchStatsDiskPersistence } from './watch-stats-persistence';
@@ -3117,6 +3118,17 @@ async function resolveShortLiveInputRestricted(
 
   const isMainFrame = (event: Electron.IpcMainInvokeEvent) => mainWindow &&
     event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame;
+
+  ipcMain.handle('livehub:get-launch-at-login', (event) => {
+    if (!isMainFrame(event)) throw new Error('仅主窗口可读取开机自启设置');
+    return launchAtLogin(app, process.platform);
+  });
+  ipcMain.handle('livehub:set-launch-at-login', (event, enabled: unknown) => {
+    if (!isMainFrame(event) || isQuitting || typeof enabled !== 'boolean') {
+      throw new Error('无法更改开机自启设置');
+    }
+    return launchAtLogin(app, process.platform, enabled);
+  });
 
   const sendDownloadProgress = (progress: UpdateDownloadProgress) => {
     if (mainWindow && !mainWindow.isDestroyed()) {

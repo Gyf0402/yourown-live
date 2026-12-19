@@ -79,6 +79,8 @@ const api: LiveHubAPI = {
   toggleBossHide: () => ipcRenderer.invoke('livehub:toggle-boss-hide'),
   setBossKeyShortcut: (shortcut: string) =>
     ipcRenderer.invoke('livehub:set-boss-key', shortcut),
+  getLaunchAtLogin: () => ipcRenderer.invoke('livehub:get-launch-at-login'),
+  setLaunchAtLogin: (enabled) => ipcRenderer.invoke('livehub:set-launch-at-login', enabled),
   openPlatformLogin: (platform: PlatformId) =>
     ipcRenderer.invoke('livehub:open-login', platform),
   getAuthStatus: () => ipcRenderer.invoke('livehub:get-auth-status'),

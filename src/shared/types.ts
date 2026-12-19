@@ -477,6 +477,12 @@ export interface UpdateDownloadOptions {
   checksumsUrl?: string;
 }
 
+export interface LaunchAtLoginState {
+  enabled: boolean;
+  unavailable?: boolean;
+  message?: string;
+}
+
 export interface AppInfo {
   version: string;
   electron: string;
@@ -881,6 +887,8 @@ export interface LiveHubAPI {
   getWindowVisibility: () => Promise<{ hidden: boolean; bossHidden: boolean }>;
   toggleBossHide: () => Promise<boolean>;
   setBossKeyShortcut: (shortcut: string) => Promise<{ ok: boolean; error?: string }>;
+  getLaunchAtLogin: () => Promise<LaunchAtLoginState>;
+  setLaunchAtLogin: (enabled: boolean) => Promise<LaunchAtLoginState>;
   openPlatformLogin: (platform: PlatformId) => Promise<void>;
   getAuthStatus: () => Promise<AuthStatusMap>;
   clearPlatformCookies: (platform?: PlatformId) => Promise<AuthStatusMap>;
