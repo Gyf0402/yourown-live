@@ -18,6 +18,7 @@ import {
   formatBossKeyShortcut,
   parseBackupChannels,
 } from '../../shared/platforms';
+import { sanitizeLayoutPresets } from '../../shared/layout-presets';
 import type {
   AppInfo,
   AppUpdateCheckResult,
@@ -26,6 +27,7 @@ import type {
   CoreBenchmarkComparison,
   DiagnosticLogEntry,
   LaunchAtLoginState,
+  LayoutPreset,
   PlatformId,
 } from '../../shared/types';
 import { probeCodecCapabilities } from '../codec-probe';
@@ -34,6 +36,7 @@ interface LoginModalProps {
   bossKeyShortcut: string;
   authStatus: AuthStatusMap;
   channels: Channel[];
+  layoutPresets: LayoutPreset[];
   customGroups: string[];
   updateInfo: AppUpdateCheckResult | null;
   checkingUpdate: boolean;
@@ -47,7 +50,12 @@ interface LoginModalProps {
   onRefreshAuth: () => Promise<void>;
   onClearPlatformCookies: (platform: PlatformId) => Promise<void>;
   onReloadAllPanes: () => void;
-  onImportChannels: (imported: Channel[], importedGroups?: string[]) => Promise<{ added: number; skipped: number; persisted?: boolean }>;
+  onImportChannels: (imported: Channel[], importedGroups?: string[]) => Promise<{
+    added: number; skipped: number; persisted?: boolean; channels: Channel[];
+  }>;
+  onImportLayoutPresets: (raw: unknown, latestChannels?: Channel[]) => {
+    added: number; skipped: number; limitSkipped: number;
+  };
 }
 
 type ModalTab = 'auth' | 'backup' | 'diagnostics';
@@ -108,6 +116,7 @@ export function LoginModal({
   bossKeyShortcut,
   authStatus,
   channels,
+  layoutPresets,
   customGroups,
   updateInfo,
   checkingUpdate,
@@ -122,6 +131,7 @@ export function LoginModal({
   onClearPlatformCookies,
   onReloadAllPanes,
   onImportChannels,
+  onImportLayoutPresets,
 }: LoginModalProps) {
   const platform = window.livehub.platform;
   const shortcutLabel = formatBossKeyShortcut(bossKeyShortcut, platform);
@@ -134,6 +144,7 @@ export function LoginModal({
   }, [shortcutLabel]);
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importing, setImporting] = useState(false);
   const updateCheckMounted = useRef(false);
   useEffect(() => {
     updateCheckMounted.current = true;
@@ -186,47 +197,56 @@ export function LoginModal({
 
   const handleExportJson = () => {
     const payload = {
-      schema: 'yourown-live-backup-v1',
+      schema: 'yourown-live-backup-v2',
       exportedAt: new Date().toISOString(),
       customGroups,
       channels,
+      layoutPresets: sanitizeLayoutPresets(layoutPresets),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     const dateTag = new Date().toISOString().slice(0, 10);
     a.href = url;
-    a.download = `yourown-live-channels-${dateTag}.json`;
+    a.download = `yourown-live-backup-${dateTag}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setStatusMsg(`已导出 ${channels.length} 个收藏直播间与 ${customGroups.length} 个自定义分组`);
+    setStatusMsg(`已导出 ${channels.length} 个收藏直播间、${customGroups.length} 个自定义分组和 ${payload.layoutPresets.length} 个看播分组`);
   };
 
   const handleImportFile = async (file: File) => {
+    setImporting(true);
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as
         | Channel[]
-        | { channels?: Channel[]; customGroups?: string[] };
+        | { channels?: Channel[]; customGroups?: string[]; layoutPresets?: unknown };
       const rawChannels = Array.isArray(parsed)
         ? parsed
         : Array.isArray(parsed?.channels)
           ? parsed.channels
           : [];
       const rawGroups = !Array.isArray(parsed) && Array.isArray(parsed?.customGroups)
-        ? parsed.customGroups
+        ? parsed.customGroups.filter((group) => typeof group === 'string')
         : [];
+      const rawPresets = Array.isArray(parsed) ? undefined : parsed?.layoutPresets;
       const validChannels = parseBackupChannels(rawChannels);
-      if (validChannels.length === 0) {
-        setStatusMsg('未在文件中找到有效的直播间数据');
+      if (!validChannels.length && !sanitizeLayoutPresets(rawPresets).length) {
+        setStatusMsg('未在文件中找到有效的直播间或看播分组');
         return;
       }
-      const res = await onImportChannels(validChannels, rawGroups);
-      setStatusMsg(res.persisted === false
-        ? `已导入 ${res.added} 个直播间，跳过 ${res.skipped} 个，正在重试写入磁盘`
-        : `导入完成：新增 ${res.added} 个直播间，跳过已存在 ${res.skipped} 个`);
+      const res = validChannels.length || rawGroups.length ? await onImportChannels(validChannels, rawGroups) : null;
+      const merged = onImportLayoutPresets(rawPresets, res?.channels);
+      const skipped = rawChannels.length - validChannels.length + (res?.skipped ?? 0);
+      setStatusMsg(
+        `直播间新增 ${res?.added ?? 0} 个，跳过 ${skipped} 个。` +
+        `看播分组新增 ${merged.added} 个，跳过 ${merged.skipped} 个，超出上限跳过 ${merged.limitSkipped} 个。` +
+        (res?.persisted === false ? '正在重试写入磁盘。' : '')
+      );
     } catch {
       setStatusMsg('导入失败，请确认文件格式正确后重试');
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -278,7 +298,7 @@ export function LoginModal({
             }}
           >
             <Download size={13} />
-            <span>收藏导入/导出</span>
+            <span>备份与恢复</span>
           </button>
           <button
             type="button"
@@ -481,22 +501,24 @@ export function LoginModal({
         {activeTab === 'backup' && (
           <div className="modal-section-stack">
             <div className="info-box">
-              <div>• 当前共有 <strong>{channels.length}</strong> 个收藏直播间、<strong>{customGroups.length}</strong> 个自定义分组。</div>
-              <div>• 导出文件为标准 JSON，导入时会自动按「平台 + 房间号 / 网页完整链接」去重合并，不会覆盖已有备注。</div>
+              <div>• 备份包含 <strong>{channels.length}</strong> 个收藏直播间、<strong>{customGroups.length}</strong> 个自定义分组和 <strong>{layoutPresets.length}</strong> 个看播分组。</div>
+              <div>• 备份文件包含已保存的网页地址及访问参数，请妥善保管。</div>
+              <div>• 导入时会自动合并收藏和看播分组，跳过重复内容，保留已有备注。</div>
             </div>
 
             <div style={{ display: 'flex', gap: 10 }}>
               <button className="primary-btn" style={{ flex: 1, height: 36 }} onClick={handleExportJson}>
                 <Download size={14} />
-                <span>导出收藏列表 JSON</span>
+                <span>导出 JSON 备份</span>
               </button>
               <button
                 className="icon-btn"
                 style={{ flex: 1, height: 36, borderRadius: 10 }}
                 onClick={() => fileInputRef.current?.click()}
+                disabled={importing}
               >
                 <Upload size={14} />
-                <span>从 JSON 导入合并</span>
+                <span>{importing ? '正在导入…' : '从 JSON 导入合并'}</span>
               </button>
               <input
                 ref={fileInputRef}

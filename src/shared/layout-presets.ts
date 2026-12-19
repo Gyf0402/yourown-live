@@ -1,0 +1,579 @@
+import {
+  buildCanonicalUrl, buildWebRoomId, getChannelDedupKey, isLivePlatform,
+  isSafeChannelId, isValidLayoutMode, isValidLiveRoomId, LAYOUT_CONFIGS, parseLiveInput,
+  sanitizeXiaohongshuHostId,
+} from './platforms';
+import {
+  clampStageDockCount, clampStageRowRatio, getVisibleSlotCount, MAX_PANE_SLOTS,
+  resolveStageMainSlotIndex, syncStageDockOrder,
+} from './stage-layout';
+import type {
+  AppSettings, Channel, LayoutMode, LayoutPreset, LayoutPresetSlot, LiveRoomStatus, PaneSlot, PlatformId, SplitRatios,
+} from './types';
+
+export const MAX_LAYOUT_PRESETS = 30;
+export const MAX_LAYOUT_PRESET_NAME_LENGTH = 24;
+export const LAYOUT_PRESET_VERSION = 1;
+
+function cleanName(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ');
+}
+
+function shortenName(name: string, limit: number): string {
+  return Array.from(name).slice(0, limit).join('').trimEnd();
+}
+
+export function normalizeLayoutPresetName(raw: string): string {
+  return shortenName(cleanName(raw), MAX_LAYOUT_PRESET_NAME_LENGTH);
+}
+
+export function validateLayoutPresetName(
+  rawName: string, existingPresets: ReadonlyArray<LayoutPreset>, excludeId?: string
+): { ok: true; name: string } | {
+  ok: false; reason: 'empty' | 'too-long' | 'duplicate'; message: string; duplicatePresetId?: string;
+} {
+  const name = cleanName(rawName);
+  if (!name) return { ok: false, reason: 'empty', message: '请输入看播分组名称' };
+  if (Array.from(name).length > MAX_LAYOUT_PRESET_NAME_LENGTH) {
+    return { ok: false, reason: 'too-long', message: `看播分组名称最多 ${MAX_LAYOUT_PRESET_NAME_LENGTH} 个字符` };
+  }
+  const duplicate = existingPresets.find((p) => p.id !== excludeId && cleanName(p.name).toLowerCase() === name.toLowerCase());
+  if (duplicate) {
+    return { ok: false, reason: 'duplicate', message: '已有同名看播分组', duplicatePresetId: duplicate.id };
+  }
+  return { ok: true, name };
+}
+
+function uniqueName(raw: string, existing: ReadonlyArray<LayoutPreset>): string {
+  const names = new Set(existing.map((p) => cleanName(p.name).toLowerCase()));
+  const base = normalizeLayoutPresetName(raw);
+  let name = base;
+  for (let n = 2; names.has(name.toLowerCase()); n++) {
+    const suffix = ` (${n})`;
+    name = shortenName(base, MAX_LAYOUT_PRESET_NAME_LENGTH - suffix.length) + suffix;
+  }
+  return name;
+}
+
+function uniqueId(raw: unknown, used: ReadonlySet<string>, now: number): string {
+  if (isSafeChannelId(raw) && !used.has(raw)) return raw;
+  const base = `preset-${now.toString(36)}`;
+  let id = base;
+  for (let n = 2; used.has(id); n++) id = `${base}-${n}`;
+  return id;
+}
+
+function nonNegativeInteger(raw: unknown, fallback: number): number {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : fallback;
+}
+
+export function sanitizeLayoutPresetsRevision(raw: unknown): number {
+  return nonNegativeInteger(raw, 0);
+}
+
+function clamp(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
+
+function splitRatios(layout: LayoutMode, raw: unknown): SplitRatios {
+  const ratios = isRecord(raw) ? raw : {};
+  return {
+    col: clamp(ratios.col, 20, 80, layout === '1+2' ? 64 : 50),
+    row: layout === 'stage' ? clampStageRowRatio(ratios.row) : clamp(ratios.row, 20, 80, 50),
+  };
+}
+
+type LayoutFields = Pick<AppSettings, 'layout' | 'stageDockCount' | 'stageMainSlotIndex'>;
+
+function stageFields(settings: LayoutFields, order: ReadonlyArray<number> = []) {
+  const stageDockCount = clampStageDockCount(settings.stageDockCount);
+  const stageMainSlotIndex = resolveStageMainSlotIndex(settings);
+  const stageDockOrder = syncStageDockOrder(order, getVisibleSlotCount(settings), stageMainSlotIndex);
+  return { stageDockCount, stageMainSlotIndex, stageDockOrder };
+}
+
+function validSolo(index: unknown, slots: ReadonlyArray<LayoutPresetSlot | null>): number | null {
+  return typeof index === 'number' && Number.isInteger(index) && slots[index] ? index : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validRoom(platform: PlatformId, roomId: unknown): roomId is string {
+  if (roomId === 'home') return platform === 'xiaohongshu' || platform === 'douyin';
+  return isValidLiveRoomId(platform, roomId) && roomId !== '.' && roomId !== '..';
+}
+
+function isHttpUrl(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return !!new URL(url).hostname;
+  } catch {
+    return false;
+  }
+}
+
+function readTarget(raw: Record<string, unknown>) {
+  const platform = raw.platform as Channel['platform'];
+  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+  if (platform === 'web') {
+    // 显式网页即使指向直播域名，也必须保留完整的查询参数和片段。
+    return isHttpUrl(url) ? { platform, roomId: buildWebRoomId(url), url } as const : null;
+  }
+  if (!isLivePlatform(platform)) return null;
+  const parsed = parseLiveInput(url, platform);
+  const parsedRoomId = parsed.ok && parsed.platform === platform ? parsed.roomId : null;
+  const roomId = validRoom(platform, raw.roomId) ? raw.roomId : parsedRoomId;
+  if (!validRoom(platform, roomId)) return null;
+  // 存档房号有效时，冲突或损坏的链接只能退回该房间的规范地址，并排除 directory/topic 等非直播间保留路径。
+  const aligned = parsed.ok && parsedRoomId?.toLowerCase() === roomId.toLowerCase();
+  const canonicalUrl = aligned ? parsed.url : buildCanonicalUrl(platform, roomId);
+  if (!aligned) {
+    const verified = parseLiveInput(canonicalUrl, platform);
+    if (!verified.ok || verified.platform !== platform || verified.roomId.toLowerCase() !== roomId.toLowerCase()) {
+      return null;
+    }
+  }
+  return {
+    platform, roomId,
+    hostId: platform === 'xiaohongshu' && roomId !== 'home' ? sanitizeXiaohongshuHostId(raw.hostId) : undefined,
+    url: canonicalUrl,
+  };
+}
+
+function sanitizeSlot(raw: unknown, index: number): LayoutPresetSlot | null {
+  if (!isRecord(raw)) return null;
+  const target = readTarget(raw);
+  if (!target) return null;
+  const web = target.platform === 'web';
+  const ua = raw.webUserAgentMode;
+  const zoom = raw.webZoom;
+  return {
+    ...target,
+    channelId: isSafeChannelId(raw.channelId) ? raw.channelId : null,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : target.roomId,
+    mode: raw.mode === 'full' ? 'full' : 'pure',
+    muted: typeof raw.muted === 'boolean' ? raw.muted : index !== 0,
+    volume: clamp(raw.volume, 0, 1, 1),
+    fitMode: raw.fitMode === 'cover' ? 'cover' : 'contain',
+    danmakuEnabled: typeof raw.danmakuEnabled === 'boolean' ? raw.danmakuEnabled : undefined,
+    webZoom: web && zoom === 'auto' ? 'auto'
+      : web && typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0 ? clamp(zoom, 0.25, 3, 1) : undefined,
+    webUserAgentMode: web && (ua === 'desktop' || ua === 'mobile') ? ua : undefined,
+  };
+}
+
+function sanitizePreset(raw: unknown, used: ReadonlySet<string>, now: number): LayoutPreset | null {
+  if (!isRecord(raw) || raw.version !== LAYOUT_PRESET_VERSION || !isValidLayoutMode(raw.layout) ||
+      typeof raw.name !== 'string' || !Array.isArray(raw.slots)) return null;
+  const name = normalizeLayoutPresetName(raw.name);
+  if (!name) return null;
+  const { layout, slots: items } = raw;
+  const fields = {
+    layout, stageDockCount: clampStageDockCount(raw.stageDockCount),
+    stageMainSlotIndex: typeof raw.stageMainSlotIndex === 'number' ? raw.stageMainSlotIndex : undefined,
+  };
+  const slots = Array.from({ length: getVisibleSlotCount(fields) }, (_, i) => sanitizeSlot(items[i], i));
+  if (!slots.some(Boolean)) return null;
+  const createdAt = nonNegativeInteger(raw.createdAt, now);
+  return {
+    id: uniqueId(raw.id, used, now), name, version: LAYOUT_PRESET_VERSION, layout,
+    splitRatios: splitRatios(layout, raw.splitRatios),
+    ...(layout === 'stage' ? stageFields(fields, Array.isArray(raw.stageDockOrder) ? raw.stageDockOrder : []) : {}),
+    soloSlotIndex: validSolo(raw.soloSlotIndex, slots), slots,
+    createdAt, updatedAt: nonNegativeInteger(raw.updatedAt, createdAt),
+  };
+}
+
+export function sanitizeLayoutPresets(raw: unknown): LayoutPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const result: LayoutPreset[] = [];
+  const used = new Set<string>();
+  for (const item of raw) {
+    const preset = sanitizePreset(item, used, 0);
+    if (!preset) continue;
+    preset.name = uniqueName(preset.name, result);
+    used.add(preset.id);
+    result.push(preset);
+    if (result.length === MAX_LAYOUT_PRESETS) break;
+  }
+  return result;
+}
+
+type Target = Pick<LayoutPresetSlot, 'channelId' | 'platform' | 'roomId' | 'hostId' | 'url' | 'title'>;
+type Room = Pick<Target, 'platform' | 'roomId' | 'url'>;
+
+function sameRoom(a: Room, b: Room): boolean {
+  return a.platform === b.platform && getChannelDedupKey(a) === getChannelDedupKey(b);
+}
+
+function matchesBookmark(slot: Target, channel: Channel): boolean {
+  if (sameRoom(slot, channel)) return true;
+  if (slot.platform !== 'xiaohongshu' || channel.platform !== 'xiaohongshu' ||
+      slot.roomId === 'home' || channel.roomId === 'home') return false;
+  const hostId = sanitizeXiaohongshuHostId(slot.hostId);
+  return !!hostId && hostId === sanitizeXiaohongshuHostId(channel.hostId);
+}
+
+// 旧收藏备份允许房号和网址独立写入，不能让错误链接绕过快照校验。
+function hasConsistentUrl(channel: Channel): boolean {
+  if (!isHttpUrl(channel.url)) return false;
+  if (channel.platform === 'web') return true;
+  const parsed = parseLiveInput(channel.url, channel.platform);
+  return parsed.ok && sameRoom(parsed, channel) && validRoom(channel.platform, parsed.roomId);
+}
+
+function bookmarkTarget(channel: Channel): Target {
+  return {
+    channelId: channel.id, platform: channel.platform, roomId: channel.roomId,
+    hostId: channel.platform === 'xiaohongshu' ? sanitizeXiaohongshuHostId(channel.hostId) : undefined,
+    url: channel.url, title: channel.name,
+  };
+}
+
+interface ChannelLookupIndex {
+  byId: Map<string, Channel>;
+  byDedupKey: Map<string, Channel>;
+  byXhsHostId: Map<string, Channel>;
+}
+
+const channelIndexCache = new WeakMap<ReadonlyArray<Channel>, ChannelLookupIndex>();
+
+function isResolvableChannel(channel: unknown): channel is Channel {
+  return isRecord(channel) &&
+    typeof channel.id === 'string' &&
+    typeof channel.platform === 'string' &&
+    (channel.platform === 'web' || isLivePlatform(channel.platform as Channel['platform'])) &&
+    typeof channel.roomId === 'string' &&
+    typeof channel.url === 'string' &&
+    typeof channel.name === 'string';
+}
+
+function getChannelIndex(channels: ReadonlyArray<Channel>): ChannelLookupIndex {
+  const cached = channelIndexCache.get(channels);
+  if (cached) return cached;
+  const byId = new Map<string, Channel>();
+  const byDedupKey = new Map<string, Channel>();
+  const byXhsHostId = new Map<string, Channel>();
+  for (const channel of channels) {
+    if (!isResolvableChannel(channel)) continue;
+    if (!byId.has(channel.id)) byId.set(channel.id, channel);
+    const key = getChannelDedupKey(channel);
+    if (!byDedupKey.has(key)) byDedupKey.set(key, channel);
+    if (channel.platform === 'xiaohongshu' && channel.roomId.trim().toLowerCase() !== 'home') {
+      const hostId = sanitizeXiaohongshuHostId(channel.hostId);
+      if (hostId && !byXhsHostId.has(hostId)) byXhsHostId.set(hostId, channel);
+    }
+  }
+  const index = { byId, byDedupKey, byXhsHostId };
+  channelIndexCache.set(channels, index);
+  return index;
+}
+
+function hasSignedXiaohongshuUrl(rawUrl: string, roomId: string): boolean {
+  try {
+    const parsedUrl = new URL(rawUrl);
+    if (!parsedUrl.searchParams.has('xsec_token')) return false;
+    const parsed = parseLiveInput(parsedUrl.href, 'xiaohongshu');
+    return parsed.ok && parsed.platform === 'xiaohongshu' && parsed.roomId.toLowerCase() === roomId.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function resolvePresetSlot(
+  slot: LayoutPresetSlot, channels: ReadonlyArray<Channel>
+): Target & { matchedChannel: Channel | null; usedFallbackSnapshot: boolean } {
+  const index = getChannelIndex(channels);
+  const byId = slot.channelId ? index.byId.get(slot.channelId) : undefined;
+  let matchedChannel: Channel | undefined = byId && matchesBookmark(slot, byId) ? byId : undefined;
+  if (!matchedChannel) {
+    matchedChannel = index.byDedupKey.get(getChannelDedupKey(slot));
+  }
+  if (!matchedChannel && slot.platform === 'xiaohongshu' && slot.roomId.trim().toLowerCase() !== 'home') {
+    const hostId = sanitizeXiaohongshuHostId(slot.hostId);
+    if (hostId) matchedChannel = index.byXhsHostId.get(hostId);
+  }
+  if (matchedChannel && hasConsistentUrl(matchedChannel)) {
+    const target = bookmarkTarget(matchedChannel);
+    if (
+      target.platform === 'xiaohongshu' &&
+      target.roomId.toLowerCase() === slot.roomId.toLowerCase() &&
+      hasSignedXiaohongshuUrl(slot.url, target.roomId) &&
+      !hasSignedXiaohongshuUrl(target.url, target.roomId)
+    ) {
+      target.url = slot.url;
+    }
+    return { ...target, matchedChannel, usedFallbackSnapshot: false };
+  }
+  const { platform, roomId, hostId, url, title } = slot;
+  return { channelId: null, platform, roomId, hostId, url, title, matchedChannel: null, usedFallbackSnapshot: true };
+}
+
+function captureSlot(pane: PaneSlot, channels: ReadonlyArray<Channel>): LayoutPresetSlot | null {
+  if (!pane?.url) return null;
+  const slot = sanitizeSlot(pane, pane.slotIndex);
+  if (!slot) return null;
+  const { channelId, hostId, title } = resolvePresetSlot(slot, channels);
+  // 快照保留当前入口，旧网页收藏的短房号及其他场次的签名地址不能覆盖它。
+  return { ...slot, channelId, hostId, title };
+}
+
+export function suggestLayoutPresetName(
+  settings: AppSettings, stageDockOrder: ReadonlyArray<number>, channels: ReadonlyArray<Channel>,
+  existingPresets: ReadonlyArray<LayoutPreset>
+): string {
+  const stage = stageFields(settings, stageDockOrder);
+  const order = settings.layout === 'stage' ? [stage.stageMainSlotIndex, ...stage.stageDockOrder]
+    : Array.from({ length: getVisibleSlotCount(settings) }, (_, i) => i);
+  const names = order.map((i) => captureSlot(settings.panes[i], channels)?.title).filter(Boolean);
+  return uniqueName(names.join(' / ') || LAYOUT_CONFIGS[settings.layout].label, existingPresets);
+}
+
+export function captureLayoutPreset({
+  name, settings, stageDockOrder, channels, existingId, createdAt, now = Date.now(),
+}: {
+  name: string; settings: AppSettings; stageDockOrder: ReadonlyArray<number>; channels: ReadonlyArray<Channel>;
+  existingId?: string; createdAt?: number; now?: number;
+}): { ok: true; preset: LayoutPreset } | { ok: false; error: string } {
+  const { layout, layoutPresets = [] } = settings;
+  const slots = Array.from({ length: getVisibleSlotCount(settings) }, (_, i) => captureSlot(settings.panes[i], channels));
+  if (!slots.some(Boolean)) {
+    return { ok: false, error: '当前没有正在打开的直播间或网页，无法保存看播分组' };
+  }
+  const checked = validateLayoutPresetName(name, layoutPresets, existingId);
+  if (!checked.ok) return { ok: false, error: checked.message };
+  return {
+    ok: true,
+    preset: {
+      id: uniqueId(existingId, new Set(layoutPresets.filter((p) => p.id !== existingId).map((p) => p.id)), now),
+      name: checked.name, version: LAYOUT_PRESET_VERSION, layout,
+      splitRatios: splitRatios(layout, settings.splitRatios),
+      ...(layout === 'stage' ? stageFields(settings, stageDockOrder) : {}),
+      soloSlotIndex: validSolo(settings.soloSlotIndex, slots), slots,
+      createdAt: createdAt ?? now, updatedAt: now,
+    },
+  };
+}
+
+export interface LayoutPresetApplyPlan {
+  settings: AppSettings;
+  stageDockOrder: number[];
+  visibleSlotCount: number;
+  activeSlotIndex: number;
+  invalidatedSlots: number[];
+  preservedPlaybackSlots: number[];
+  fallbackSlotCount: number;
+  castImpact: { affected: boolean; slotIndex: number; fromTitle: string; toTitle: string | null } | null;
+}
+
+function emptyPane(slotIndex: number): PaneSlot {
+  return {
+    slotIndex, channelId: null, url: null, platform: null, title: `画面 ${slotIndex + 1}`,
+    muted: slotIndex !== 0, mode: 'pure', volume: 1, fitMode: 'contain',
+  };
+}
+
+export function buildLayoutPresetPlan({
+  currentSettings, preset, channels, castTargetSlotIndex, castActive,
+}: {
+  currentSettings: AppSettings; currentStageDockOrder: ReadonlyArray<number>; preset: LayoutPreset;
+  channels: ReadonlyArray<Channel>; castTargetSlotIndex?: number | null; castActive?: boolean;
+}): LayoutPresetApplyPlan {
+  const visibleSlotCount = getVisibleSlotCount(preset);
+  const stage = preset.layout === 'stage' ? stageFields(preset, preset.stageDockOrder) : null;
+  const preservedPlaybackSlots: number[] = [];
+  let fallbackSlotCount = 0;
+  let castImpact: LayoutPresetApplyPlan['castImpact'] = null;
+  const invalidatedSlots = Array.from({ length: MAX_PANE_SLOTS }, (_, i) => i);
+  const panes = invalidatedSlots.map((slotIndex): PaneSlot => {
+    const current = currentSettings.panes[slotIndex] ?? emptyPane(slotIndex);
+    if (slotIndex >= visibleSlotCount) return current;
+    const slot = preset.slots[slotIndex];
+    const target = slot && resolvePresetSlot(slot, channels);
+    // 主播可以续接新场次，但播放线路和投屏目标必须按实际房间判断。
+    const previous = sanitizeSlot(current, slotIndex);
+    const unchanged = target ? !!previous && sameRoom(previous, target) : !current.url;
+    if (castActive && castTargetSlotIndex === slotIndex && !unchanged) {
+      castImpact = { affected: true, slotIndex, fromTitle: current.title, toTitle: target?.title ?? null };
+    }
+    if (!slot || !target) return emptyPane(slotIndex);
+    if (target.usedFallbackSnapshot) fallbackSlotCount++;
+    const { channelId, url, platform, title } = target;
+    const { mode, muted, volume, fitMode, danmakuEnabled, webZoom, webUserAgentMode } = slot;
+    const pane: PaneSlot = {
+      slotIndex, channelId, url, platform, title, mode, muted, volume, fitMode, danmakuEnabled, webZoom, webUserAgentMode,
+    };
+    if (unchanged && current.mode === mode) {
+      preservedPlaybackSlots.push(slotIndex);
+      pane.preferredQualityId = current.preferredQualityId;
+      pane.preferredLineId = current.preferredLineId;
+    }
+    return pane;
+  });
+  return {
+    settings: {
+      ...currentSettings, layout: preset.layout, panes,
+      splitRatios: splitRatios(preset.layout, preset.splitRatios),
+      ...(stage && { stageDockCount: stage.stageDockCount, stageMainSlotIndex: stage.stageMainSlotIndex }),
+      soloSlotIndex: validSolo(preset.soloSlotIndex, preset.slots.slice(0, visibleSlotCount)),
+    },
+    stageDockOrder: stage?.stageDockOrder ?? [], visibleSlotCount,
+    activeSlotIndex: stage?.stageMainSlotIndex ?? Math.max(0, panes.slice(0, visibleSlotCount).findIndex((p) => p.url)),
+    invalidatedSlots, preservedPlaybackSlots, fallbackSlotCount, castImpact,
+  };
+}
+
+const SPLIT_AXES: Record<LayoutMode, Array<keyof SplitRatios>> = {
+  '1x1': [], '1x2': ['col'], '2x1': ['row'], '1+2': ['col', 'row'], '2x2': ['col', 'row'], stage: ['row'],
+};
+
+export function matchesLayoutPreset(
+  settings: AppSettings, stageDockOrder: ReadonlyArray<number>, preset: LayoutPreset, channels: ReadonlyArray<Channel>
+): boolean {
+  const { layout } = settings;
+  if (layout !== preset.layout) return false;
+  if (layout === 'stage') {
+    const current = stageFields(settings, stageDockOrder);
+    const expected = stageFields(preset, preset.stageDockOrder);
+    if (current.stageDockCount !== expected.stageDockCount || current.stageMainSlotIndex !== expected.stageMainSlotIndex ||
+        current.stageDockOrder.some((slot, i) => slot !== expected.stageDockOrder[i])) return false;
+  }
+  const current = splitRatios(layout, settings.splitRatios);
+  const expected = splitRatios(layout, preset.splitRatios);
+  if (SPLIT_AXES[layout].some((axis) => Math.abs(current[axis] - expected[axis]) > 1)) return false;
+  for (let i = 0; i < getVisibleSlotCount(settings); i++) {
+    const slot = preset.slots[i];
+    const pane = settings.panes[i];
+    if (!slot && !pane?.url) continue;
+    const room = sanitizeSlot(pane, i);
+    if (!slot || !room || !sameRoom(room, resolvePresetSlot(slot, channels))) return false;
+  }
+  return true;
+}
+
+export interface LayoutPresetSummary {
+  titles: string[];
+  stageMainTitle: string | null;
+  roomCount: number;
+  webCount: number;
+  liveCount?: number;
+  liveTotal?: number;
+}
+
+export function summarizeLayoutPreset(
+  preset: LayoutPreset, channels: ReadonlyArray<Channel>, liveStatuses?: Record<string, LiveRoomStatus>
+): LayoutPresetSummary {
+  const targets = preset.slots.map((slot) => slot && resolvePresetSlot(slot, channels));
+  const main = preset.layout === 'stage' ? resolveStageMainSlotIndex(preset) : null;
+  const titles: string[] = [];
+  let webCount = 0;
+  let liveCount = 0;
+  let known = true;
+  for (const target of targets) {
+    if (!target) continue;
+    titles.push(target.title);
+    if (target.platform === 'web') {
+      webCount++;
+      continue;
+    }
+    const status = target.channelId ? liveStatuses?.[target.channelId] : undefined;
+    if (!status || status.stale || target.roomId === 'home' ||
+        (status.roomId !== undefined && status.roomId.toLowerCase() !== target.roomId.toLowerCase())) known = false;
+    else if (status.status === 'live' || status.status === 'replay') liveCount++;
+    else if (status.status !== 'offline') known = false;
+  }
+  const liveTotal = titles.length - webCount;
+  return {
+    titles, stageMainTitle: main === null ? null : targets[main]?.title ?? null,
+    roomCount: titles.length, webCount,
+    ...(known && liveTotal > 0 ? { liveCount, liveTotal } : {}),
+  };
+}
+
+function withPresets(settings: AppSettings, layoutPresets: LayoutPreset[]): AppSettings {
+  return {
+    ...settings, layoutPresets,
+    layoutPresetsRevision: Math.min(Number.MAX_SAFE_INTEGER, sanitizeLayoutPresetsRevision(settings.layoutPresetsRevision) + 1),
+  };
+}
+
+export function upsertLayoutPreset(settings: AppSettings, preset: LayoutPreset): AppSettings {
+  const existing = settings.layoutPresets ?? [];
+  const previous = existing.find((p) => p.id === preset.id);
+  if (!previous && existing.length >= MAX_LAYOUT_PRESETS) return settings;
+  const checked = validateLayoutPresetName(preset.name, existing, preset.id);
+  if (!checked.ok) return settings;
+  const updated = { ...preset, name: checked.name, createdAt: previous?.createdAt ?? preset.createdAt };
+  return withPresets(settings, [updated, ...existing.filter((p) => p.id !== preset.id)]);
+}
+
+export function renameLayoutPreset(settings: AppSettings, id: string, name: string, now = Date.now()): AppSettings {
+  const preset = settings.layoutPresets?.find((p) => p.id === id);
+  if (!preset || preset.name === cleanName(name)) return settings;
+  return upsertLayoutPreset(settings, { ...preset, name, updatedAt: now });
+}
+
+export function deleteLayoutPreset(settings: AppSettings, id: string): AppSettings {
+  const existing = settings.layoutPresets ?? [];
+  const next = existing.filter((p) => p.id !== id);
+  return next.length === existing.length ? settings : withPresets(settings, next);
+}
+
+// 导入按恢复结果去重。忽略分组名、收藏 ID、标题和时间，保留会影响恢复的槽位偏好。
+function presetContentKey(preset: LayoutPreset, channels: ReadonlyArray<Channel>): string {
+  const { layout } = preset;
+  const slots = preset.slots.map((slot) => slot && [
+    getChannelDedupKey(resolvePresetSlot(slot, channels)), slot.mode, slot.muted, slot.volume,
+    slot.fitMode, slot.danmakuEnabled, slot.webZoom ?? 'auto', slot.webUserAgentMode ?? 'desktop',
+  ]);
+  return JSON.stringify([
+    layout, SPLIT_AXES[layout].map((axis) => preset.splitRatios[axis]),
+    layout === 'stage' && stageFields(preset, preset.stageDockOrder), preset.soloSlotIndex, slots,
+  ]);
+}
+
+export function mergeImportedLayoutPresets(
+  existing: ReadonlyArray<LayoutPreset>, rawImported: unknown, channels: ReadonlyArray<Channel>, now = Date.now()
+): { presets: LayoutPreset[]; added: number; skipped: number; limitSkipped: number } {
+  const presets = [...existing];
+  const used = new Set(existing.map((p) => p.id));
+  const keys = new Set(existing.map((p) => presetContentKey(p, channels)));
+  let skipped = 0;
+  let limitSkipped = 0;
+  // 逐条清洗，避免提前截断导致重复项占用名额或遗漏超限计数。
+  for (const raw of Array.isArray(rawImported) ? rawImported : []) {
+    const preset = sanitizePreset(raw, used, now);
+    if (!preset) {
+      skipped++;
+      continue;
+    }
+    const key = presetContentKey(preset, channels);
+    if (keys.has(key)) {
+      skipped++;
+      continue;
+    }
+    if (presets.length >= MAX_LAYOUT_PRESETS) {
+      limitSkipped++;
+      continue;
+    }
+    preset.slots = preset.slots.map((slot) => slot && ({
+      ...slot, channelId: resolvePresetSlot(slot, channels).channelId,
+    }));
+    preset.name = uniqueName(preset.name, presets);
+    used.add(preset.id);
+    keys.add(key);
+    presets.push(preset);
+  }
+  return { presets, added: presets.length - existing.length, skipped, limitSkipped };
+}
+
+export function applyImportedLayoutPresets(
+  settings: AppSettings, rawImported: unknown, channels: ReadonlyArray<Channel>, now?: number
+): { settings: AppSettings; added: number; skipped: number; limitSkipped: number } {
+  const { presets, added, skipped, limitSkipped } = mergeImportedLayoutPresets(
+    settings.layoutPresets ?? [], rawImported, channels, now
+  );
+  return { settings: added ? withPresets(settings, presets) : settings, added, skipped, limitSkipped };
+}

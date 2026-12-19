@@ -18,6 +18,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { VersionedStateAuthority } from '../shared/cast-command';
+import { sanitizeLayoutPresets, sanitizeLayoutPresetsRevision } from '../shared/layout-presets';
 import {
   buildCanonicalUrl,
   buildWebRoomId,
@@ -264,6 +265,8 @@ function createDefaultPanes(): PaneSlot[] {
 function createDefaultSettings(): AppSettings {
   return {
     layout: '1x2',
+    layoutPresets: [],
+    layoutPresetsRevision: 0,
     sidebarCollapsed: false,
     alwaysOnTop: false,
     globalMuted: false,
@@ -336,6 +339,8 @@ async function readPersistedState(): Promise<PersistedState | null> {
         ...defaults,
         ...parsed.settings,
         layout,
+        layoutPresets: sanitizeLayoutPresets(parsed.settings?.layoutPresets),
+        layoutPresetsRevision: sanitizeLayoutPresetsRevision(parsed.settings?.layoutPresetsRevision),
         stageDockCount,
         stageMainSlotIndex,
         stageQualityMode: parsed.settings?.stageQualityMode === 'balanced' || parsed.settings?.stageQualityMode === 'economy'

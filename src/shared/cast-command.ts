@@ -16,6 +16,7 @@ import {
   getFallbackGroup, getVisibleGroups, isLivePlatform, isSafeChannelId, matchChannelGroup, mergeImportedChannels,
   parseLiveInput, sanitizeXiaohongshuHostId,
 } from './platforms';
+import { sanitizeLayoutPresetsRevision } from './layout-presets';
 
 const VALID_AREAS = new Set<DanmakuArea>(['third', 'half', 'full']);
 const VALID_MODES = new Set<DanmakuMode>(['scroll', 'chat']);
@@ -346,6 +347,13 @@ export class VersionedStateAuthority {
   private libraryPaneRevisions = new Map<string, { revision: number; previous: Channel; forceTitle: boolean }[]>();
   private remoteSoloRevision = 0;
   private remoteSlotRevisions = new Map<number, number>();
+  private remoteSlotFieldRevisions = new Map<number, {
+    volume: number;
+    muted: number;
+    danmakuEnabled: number;
+    preferredQualityId: number;
+    preferredLineId: number;
+  }>();
   private remoteCastTargetRevision = 0;
   private remoteDanmakuPrefsRevision = 0;
 
@@ -636,6 +644,34 @@ export class VersionedStateAuthority {
       this.remoteCastTargetRevision = this.revision;
     } else if (cmd.type === 'update-danmaku-prefs') {
       this.remoteDanmakuPrefsRevision = this.revision;
+    } else if (
+      cmd.type === 'set-volume' ||
+      cmd.type === 'toggle-mute' ||
+      cmd.type === 'toggle-danmaku' ||
+      cmd.type === 'select-quality' ||
+      cmd.type === 'select-line'
+    ) {
+      // 精细化记录仅修改槽位局部字段的遥控指令，避免并发桌面换房/应用看播分组时被旧房间整槽覆盖。
+      const fields = this.remoteSlotFieldRevisions.get(slotIndex) ?? {
+        volume: 0,
+        muted: 0,
+        danmakuEnabled: 0,
+        preferredQualityId: 0,
+        preferredLineId: 0,
+      };
+      if (cmd.type === 'set-volume') {
+        fields.volume = this.revision;
+        if ((updated.settings.panes[slotIndex]?.volume ?? 0) > 0) fields.muted = this.revision;
+      } else if (cmd.type === 'toggle-mute') {
+        fields.muted = this.revision;
+      } else if (cmd.type === 'toggle-danmaku') {
+        fields.danmakuEnabled = this.revision;
+      } else if (cmd.type === 'select-quality') {
+        fields.preferredQualityId = this.revision;
+      } else if (cmd.type === 'select-line') {
+        fields.preferredLineId = this.revision;
+      }
+      this.remoteSlotFieldRevisions.set(slotIndex, fields);
     } else {
       this.remoteSlotRevisions.set(slotIndex, this.revision);
     }
@@ -676,6 +712,27 @@ export class VersionedStateAuthority {
           reconciledStale = true;
           return { ...authSettings.panes[idx], slotIndex: idx };
         }
+        // 仅有局部偏好（声音/静音/弹幕/同房画质线路）变更时，保留桌面刚应用的看播分组房间。
+        const fields = this.remoteSlotFieldRevisions.get(idx);
+        const authPane = authSettings.panes[idx];
+        if (fields && authPane) {
+          const sameStreamTarget = incomingPane.platform === authPane.platform && incomingPane.url === authPane.url;
+          const patch: Partial<PaneSlot> = {};
+          if (fields.volume > incomingRev) patch.volume = authPane.volume;
+          if (fields.muted > incomingRev) patch.muted = authPane.muted;
+          if (fields.danmakuEnabled > incomingRev) patch.danmakuEnabled = authPane.danmakuEnabled;
+          if (sameStreamTarget && fields.preferredQualityId > incomingRev) {
+            patch.preferredQualityId = authPane.preferredQualityId;
+          }
+          if (sameStreamTarget && fields.preferredLineId > incomingRev) {
+            patch.preferredLineId = authPane.preferredLineId;
+          }
+          if (Object.keys(patch).length > 0) {
+            panesChanged = true;
+            reconciledStale = true;
+            return { ...incomingPane, ...patch };
+          }
+        }
         return incomingPane;
       });
       if (panesChanged) {
@@ -710,6 +767,23 @@ export class VersionedStateAuthority {
     }
 
     const { channels, settings: authoritativeSettings } = this.currentState;
+    // 桌面延迟保存可能已拿到新的全局版本，但仍携带旧分组。显式空数组表示删除全部分组。
+    const authPresetRev = sanitizeLayoutPresetsRevision(authoritativeSettings.layoutPresetsRevision);
+    const incomingPresetRev = sanitizeLayoutPresetsRevision(mergedSettings.layoutPresetsRevision);
+    if (!Array.isArray(mergedSettings.layoutPresets) || incomingPresetRev < authPresetRev) {
+      if (mergedSettings.layoutPresets !== authoritativeSettings.layoutPresets ||
+          mergedSettings.layoutPresetsRevision !== authoritativeSettings.layoutPresetsRevision) {
+        reconciledStale = true;
+        mergedSettings = {
+          ...mergedSettings,
+          layoutPresets: authoritativeSettings.layoutPresets,
+          layoutPresetsRevision: authoritativeSettings.layoutPresetsRevision,
+        };
+      }
+    } else {
+      mergedSettings = { ...mergedSettings, layoutPresetsRevision: incomingPresetRev };
+    }
+
     const olderChannels: Channel[] = [];
     const renamedIds = new Set<string>();
     for (const pane of mergedSettings.panes) {

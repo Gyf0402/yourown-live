@@ -950,6 +950,35 @@ export const LivePane = memo(function LivePane({
     stopMediaWatchTracking();
   }, [pane.url, stopMediaWatchTracking]);
 
+  const navigationGeneration = getPaneNavigationGeneration(pane.slotIndex);
+  const previousNavigation = useRef({ generation: navigationGeneration, url: pane.url });
+  useEffect(() => {
+    const previous = previousNavigation.current;
+    previousNavigation.current = { generation: navigationGeneration, url: pane.url };
+    if (previous.generation === navigationGeneration) return;
+    setQuickError(null);
+    setQuickPendingRoomId(null);
+    // 分组保存的是入口地址。若网页内部已跳转而入口没变，React 不会重新设置 webview 的 src。
+    if (!pane.url || pane.url !== previous.url || useDirectStream || !domReady) return;
+    const guest = webviewRef.current;
+    if (!guest) return;
+    try {
+      const current = guest.getURL();
+      if (!current || current === new URL(pane.url).href) return;
+      if (!isWebPane && parsedTarget && parsedTarget.roomId !== 'home') {
+        const live = parseLiveInput(current, parsedTarget.platform);
+        if (live.ok && live.platform === parsedTarget.platform && live.roomId === parsedTarget.roomId) return;
+      }
+      if (isWebPane && webUaResume?.baseUrl === pane.url && webUaResume.targetUrl !== pane.url) {
+        setWebUaResume(null);
+      } else {
+        void guest.loadURL(pane.url).catch(() => {});
+      }
+    } catch {
+      // 网页切换过程中旧 webview 可能已经卸载。
+    }
+  }, [navigationGeneration, pane.url, useDirectStream, domReady, isWebPane, webUaResume, parsedTarget]);
+
   useEffect(() => {
     if (!useDirectStream) {
       lastDirectTargetKeyRef.current = null;
@@ -1763,7 +1792,9 @@ export const LivePane = memo(function LivePane({
           syncRes.platform === 'douyu' ? '正在解析斗鱼真实房间号...' : '正在获取小红书直播间信息...'
         );
         try {
+          const navGen = getPaneNavigationGeneration(pane.slotIndex);
           const resolved = await window.livehub.resolveLiveInput(quickInput);
+          if (getPaneNavigationGeneration(pane.slotIndex) !== navGen) return;
           if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
             setQuickError(null);
             setQuickPendingRoomId(null);
@@ -1802,7 +1833,9 @@ export const LivePane = memo(function LivePane({
       setQuickResolving(true);
       setQuickError(syncRes.reason);
       try {
+        const navGen = getPaneNavigationGeneration(pane.slotIndex);
         const resolved = await window.livehub.resolveLiveInput(quickInput);
+        if (getPaneNavigationGeneration(pane.slotIndex) !== navGen) return;
         if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
           setQuickError(null);
           setQuickPendingRoomId(null);
@@ -1856,7 +1889,9 @@ export const LivePane = memo(function LivePane({
         platform === 'douyu' ? '正在解析斗鱼真实房间号...' : '正在获取小红书直播间信息...'
       );
       try {
+        const navGen = getPaneNavigationGeneration(pane.slotIndex);
         const resolved = await window.livehub.resolveLiveInput(quickPendingRoomId, platform);
+        if (getPaneNavigationGeneration(pane.slotIndex) !== navGen) return;
         if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
           setQuickError(null);
           setQuickPendingRoomId(null);

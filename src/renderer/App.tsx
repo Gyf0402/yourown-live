@@ -2,6 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ShieldCheck, Tv } from 'lucide-react';
 import { applyCastRemoteCommandToSettings, enrichLibraryChannel, mergeCastRemoteSettings, reconcileLibraryPanes } from '../shared/cast-command';
 import { PaneNavigation, pickChannelOpenSlot } from '../shared/pane-navigation';
+import {
+  MAX_LAYOUT_PRESETS, applyImportedLayoutPresets, buildLayoutPresetPlan, captureLayoutPreset,
+  deleteLayoutPreset, renameLayoutPreset, upsertLayoutPreset, validateLayoutPresetName,
+} from '../shared/layout-presets';
 import { updateRoomPlaybackDelay, type RoomPlaybackDelayUpdate } from '../shared/room-playback-delay';
 import {
   DEFAULT_BOSS_KEY_SHORTCUT,
@@ -60,6 +64,7 @@ import type {
   UpdateDownloadProgress,
 } from '../shared/types';
 import { CastModal } from './components/CastModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import type { PaneRoomBinding } from './components/LivePane';
 import { LoginModal } from './components/LoginModal';
 import { Sidebar } from './components/Sidebar';
@@ -131,6 +136,11 @@ export function App() {
     settings: AppSettings;
     stageDockOrder: number[];
   }>({ settings: FALLBACK_SETTINGS, stageDockOrder: [] });
+  const stageDockOrderRef = useRef(stageDockOrder);
+  stageDockOrderRef.current = stageDockOrder;
+  // 侧栏短链解析早于 handleAddChannel，保留发起解析时的代次来识别迟到的回调。
+  const presetGenerationRef = useRef(0);
+  const sidebarGeneration = presetGenerationRef.current;
   const setSettings = useCallback((update: AppSettings | ((prev: AppSettings) => AppSettings)) => {
     setLayoutState((prev) => {
       const next = typeof update === 'function' ? update(prev.settings) : update;
@@ -174,6 +184,12 @@ export function App() {
   const [watchStatsModalOpen, setWatchStatsModalOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
   const [castStatus, setCastStatus] = useState<CastServerStatus | null>(null);
+  const castStatusRef = useRef(castStatus);
+  castStatusRef.current = castStatus;
+  const [pendingCastPresetApply, setPendingCastPresetApply] = useState<{
+    id: string; name: string; slotIndex: number; fromTitle: string; toTitle: string | null;
+    fromUrl: string | null; toUrl: string | null;
+  } | null>(null);
   const [watchSecondsLookup, setWatchSecondsLookup] = useState<Record<string, number>>({});
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
@@ -1047,10 +1063,74 @@ export function App() {
       if (!result.ok || !result.importCounts) throw new Error(result.error || '导入失败');
       const added = result.snapshot.channels.filter((channel) => !previousIds.has(channel.id));
       if (added.length) void refreshLiveStatuses(added);
-      return { ...result.importCounts, persisted: result.persisted };
+      // 等待写盘期间可能又收到收藏同步，使用已采纳的最新权威快照。
+      return { ...result.importCounts, persisted: result.persisted, channels: channelsRef.current };
     },
     [applyLibraryOperation, refreshLiveStatuses]
   );
+
+  const handleImportLayoutPresets = useCallback((raw: unknown, latestChannels = channelsRef.current) => {
+    const now = Date.now();
+    const current = settingsRef.current;
+    const result = applyImportedLayoutPresets(current, raw, latestChannels, now);
+    if (result.added) {
+      setSettings((prev) => prev === current ? result.settings :
+        applyImportedLayoutPresets(prev, raw, latestChannels, now).settings);
+    }
+    return { added: result.added, skipped: result.skipped, limitSkipped: result.limitSkipped };
+  }, [setSettings]);
+
+  const handleSaveLayoutPreset = useCallback((name: string, overwritePresetId?: string) => {
+    const current = settingsRef.current;
+    const presets = current.layoutPresets ?? [];
+    const checked = validateLayoutPresetName(name, presets, overwritePresetId);
+    if (!checked.ok) return { ok: false, error: checked.message, duplicatePresetId: checked.duplicatePresetId };
+    if (!overwritePresetId && presets.length >= MAX_LAYOUT_PRESETS) {
+      return { ok: false, error: '看播分组已达上限' };
+    }
+    const now = Date.now();
+    const order = stageDockOrderRef.current;
+    const library = channelsRef.current;
+    const capture = (prev: AppSettings) => {
+      const existing = prev.layoutPresets?.find((p) => p.id === overwritePresetId);
+      if (overwritePresetId && !existing) return { ok: false as const, error: '看播分组已删除' };
+      return captureLayoutPreset({
+        name: existing?.name ?? checked.name, settings: prev, stageDockOrder: order, channels: library,
+        existingId: existing?.id, createdAt: existing?.createdAt, now,
+      });
+    };
+    const result = capture(current);
+    if (!result.ok) return result;
+    setSettings((prev) => {
+      const latest = prev === current ? result : capture(prev);
+      return latest.ok ? upsertLayoutPreset(prev, latest.preset) : prev;
+    });
+    showMiniNotice(`已${overwritePresetId ? '更新' : '保存'}看播分组「${result.preset.name}」`);
+    return { ok: true };
+  }, [setSettings, showMiniNotice]);
+
+  const handleUpdateLayoutPreset = useCallback((id: string) => {
+    const preset = settingsRef.current.layoutPresets?.find((p) => p.id === id);
+    return preset ? handleSaveLayoutPreset(preset.name, id) : { ok: false, error: '看播分组已删除' };
+  }, [handleSaveLayoutPreset]);
+
+  const handleRenameLayoutPreset = useCallback((id: string, nextName: string) => {
+    const presets = settingsRef.current.layoutPresets ?? [];
+    if (!presets.some((p) => p.id === id)) return { ok: false, error: '看播分组已删除' };
+    const checked = validateLayoutPresetName(nextName, presets, id);
+    if (!checked.ok) return { ...checked, error: checked.message };
+    const now = Date.now();
+    setSettings((prev) => renameLayoutPreset(prev, id, checked.name, now));
+    showMiniNotice(`看播分组已重命名为「${checked.name}」`);
+    return checked;
+  }, [setSettings, showMiniNotice]);
+
+  const handleDeleteLayoutPreset = useCallback((id: string) => {
+    const preset = settingsRef.current.layoutPresets?.find((p) => p.id === id);
+    if (!preset) return;
+    setSettings((prev) => deleteLayoutPreset(prev, id));
+    showMiniNotice(`已删除看播分组「${preset.name}」`);
+  }, [setSettings, showMiniNotice]);
 
   const handleToggleMute = useCallback((slotIndex: number) => {
     setSettings((prev) => {
@@ -1361,6 +1441,65 @@ export function App() {
     setMiniAudioOverride(null);
     syncActiveSlotAfterMiniExit();
   }, [syncActiveSlotAfterMiniExit]);
+
+  const handleApplyLayoutPreset = useCallback(async (presetId: string, confirmedCastSwitch = false) => {
+    const prepare = () => {
+      const currentSettings = settingsRef.current;
+      const preset = currentSettings.layoutPresets?.find((p) => p.id === presetId);
+      if (!preset) return null;
+      const status = castStatusRef.current;
+      const params = {
+        preset, channels: channelsRef.current, currentSettings, currentStageDockOrder: stageDockOrderRef.current,
+        castActive: Boolean(status?.listening && (status.activeTvDevice || status.localSuspendActive)),
+        castTargetSlotIndex: status?.listening ? status.targetSlotIndex : null,
+      };
+      const plan = buildLayoutPresetPlan(params);
+      const impact = plan.castImpact;
+      if (impact?.affected) {
+        const fromUrl = currentSettings.panes[impact.slotIndex].url;
+        const target = plan.settings.panes[impact.slotIndex];
+        const toUrl = target.url;
+        // 确认期间遥控器可能已换台，确认只适用于刚才展示的目标。
+        const approved = confirmedCastSwitch && pendingCastPresetApply?.id === presetId &&
+          pendingCastPresetApply.slotIndex === impact.slotIndex &&
+          pendingCastPresetApply.fromUrl === fromUrl && pendingCastPresetApply.toUrl === toUrl;
+        if (!approved) {
+          // 自由网页和直播广场无法推流到电视，切换后电视将停止播放。
+          const parsed = toUrl && target.platform !== 'web' ? parseLiveInput(toUrl, target.platform ?? undefined) : null;
+          const toTitle = parsed?.ok && isLivePlatform(parsed.platform) && parsed.roomId !== 'home' ? impact.toTitle : null;
+          setPendingCastPresetApply({ id: presetId, name: preset.name, ...impact, fromUrl, toUrl, toTitle });
+          return null;
+        }
+      }
+      return { params, plan };
+    };
+
+    let prepared = prepare();
+    if (!prepared) return;
+    if (miniStateRef.current.active) {
+      const generation = presetGenerationRef.current;
+      await handleExitMiniMode();
+      if (generation !== presetGenerationRef.current) return;
+      prepared = prepare();
+      if (!prepared) return;
+    }
+    if (fullscreenSlotRef.current !== null) exitSlotFullscreen();
+    setMaximizedSlotIndex(null);
+    const { params, plan: finalPlan } = prepared;
+    presetGenerationRef.current++;
+    for (const slot of finalPlan.invalidatedSlots) paneNavigation.invalidate(slot);
+    watchStatsTracker.clearInactiveSlotsFrom(finalPlan.visibleSlotCount);
+    setLayoutState((prev) => {
+      const preset = prev.settings.layoutPresets?.find((p) => p.id === presetId);
+      if (!preset) return prev;
+      const committedPlan = buildLayoutPresetPlan({
+        ...params, preset, currentSettings: prev.settings, currentStageDockOrder: prev.stageDockOrder,
+      });
+      return { settings: committedPlan.settings, stageDockOrder: committedPlan.stageDockOrder };
+    });
+    setActiveSlotIndex(finalPlan.activeSlotIndex);
+    showMiniNotice(`已打开看播分组「${params.preset.name}」`);
+  }, [pendingCastPresetApply, handleExitMiniMode, exitSlotFullscreen, paneNavigation, showMiniNotice]);
 
   const handleEnterMiniMode = useCallback(
     async (requestedSlotIndex?: number) => {
@@ -1823,6 +1962,9 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
+      if (pendingCastPresetApply || document.querySelector('.layout-preset-popover, .confirm-backdrop') ||
+          (e.key !== 'Escape' && target?.closest?.('.modal-backdrop')) ||
+          (e.key === 'Tab' && target?.closest?.('.topbar'))) return;
       const tag = target?.tagName?.toLowerCase();
       const isTextInput =
         tag === 'textarea' ||
@@ -1933,6 +2075,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    pendingCastPresetApply,
     loginModalOpen,
     updateModalOpen,
     watchStatsModalOpen,
@@ -1983,6 +2126,14 @@ export function App() {
 
       <TopBar
         settings={settings}
+        presetMenu={{
+          stageDockOrder, channels, liveStatuses,
+          onSavePreset: handleSaveLayoutPreset,
+          onUpdatePreset: handleUpdateLayoutPreset,
+          onRenamePreset: handleRenameLayoutPreset,
+          onDeletePreset: handleDeleteLayoutPreset,
+          onApplyPreset: handleApplyLayoutPreset,
+        }}
         authStatus={authStatus}
         onToggleSidebar={() =>
           setSettings((prev) => ({ ...prev, sidebarCollapsed: !prev.sidebarCollapsed }))
@@ -2080,7 +2231,8 @@ export function App() {
             watchSecondsLookup={watchSecondsLookup}
             checkingStatuses={checkingStatuses}
             onRefreshLiveStatuses={() => void refreshLiveStatuses()}
-            onAddChannel={handleAddChannel}
+            onAddChannel={(channel, open = true) =>
+              handleAddChannel(channel, open && sidebarGeneration === presetGenerationRef.current)}
             onRemoveChannel={handleRemoveChannel}
             onTogglePin={handleTogglePin}
             onReorderChannels={handleReorderChannels}
@@ -2090,7 +2242,9 @@ export function App() {
             onRemoveGroup={handleRemoveGroup}
             onRenameGroup={handleRenameGroup}
             onRestoreDefaultGroups={handleRestoreDefaultGroups}
-            onOpenChannel={openChannelSmart}
+            onOpenChannel={(channel) => {
+              if (sidebarGeneration === presetGenerationRef.current) openChannelSmart(channel);
+            }}
             onLoginPlatform={handleLoginPlatform}
             onOpenWatchStats={() => {
               setLoginModalOpen(false);
@@ -2169,6 +2323,22 @@ export function App() {
         />
       </div>
 
+      {pendingCastPresetApply && (
+        <ConfirmDialog
+          title={`打开「${pendingCastPresetApply.name}」？`}
+          description={<div className="preset-confirm-description">
+            电视正在播放「{pendingCastPresetApply.fromTitle}」。打开此看播分组后，电视将
+            {pendingCastPresetApply.toTitle ? `切换到「${pendingCastPresetApply.toTitle}」` : '停止当前画面'}。
+          </div>}
+          confirmText="打开并切换"
+          onCancel={() => setPendingCastPresetApply(null)}
+          onConfirm={() => {
+            setPendingCastPresetApply(null);
+            void handleApplyLayoutPreset(pendingCastPresetApply.id, true);
+          }}
+        />
+      )}
+
       {loginModalOpen && (
         <LoginModal
           bossKeyShortcut={settings.bossKeyShortcut}
@@ -2190,6 +2360,8 @@ export function App() {
           onClearPlatformCookies={handleClearPlatformCookies}
           onReloadAllPanes={handleReloadAllPanes}
           onImportChannels={handleImportChannels}
+          layoutPresets={settings.layoutPresets ?? []}
+          onImportLayoutPresets={handleImportLayoutPresets}
         />
       )}
 
