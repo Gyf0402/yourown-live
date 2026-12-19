@@ -25,6 +25,7 @@ import type {
   Channel,
   CoreBenchmarkComparison,
   DiagnosticLogEntry,
+  LaunchAtLoginState,
   PlatformId,
 } from '../../shared/types';
 import { probeCodecCapabilities } from '../codec-probe';
@@ -63,6 +64,44 @@ function formatTime(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function LaunchAtLoginToggle() {
+  const [state, setState] = useState<LaunchAtLoginState | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void window.livehub.getLaunchAtLogin().then(
+      result => { if (active) setState(result); },
+      () => {
+        if (active) setState({ enabled: false, unavailable: true, message: '读取失败，请重新打开设置' });
+      },
+    );
+    return () => { active = false; };
+  }, []);
+
+  const handleChange = async (enabled: boolean) => {
+    if (!state || state.unavailable || saving) return;
+    setSaving(true);
+    try {
+      setState(await window.livehub.setLaunchAtLogin(enabled));
+    } catch {
+      setState({ ...state, message: '更改失败，请检查系统启动项设置' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <label className="update-settings-row update-settings-toggle">
+      <input type="checkbox" name="launchAtLogin" checked={state?.enabled ?? false}
+        disabled={!state || state.unavailable || saving}
+        onChange={event => void handleChange(event.target.checked)} />
+      <span>开机自启</span>
+      {state?.message && <span role="status">{state.message}</span>}
+    </label>
+  );
 }
 
 export function LoginModal({
@@ -343,6 +382,8 @@ export function LoginModal({
                 应用
               </button>
             </div>
+
+            <LaunchAtLoginToggle />
 
             <div className="update-settings-row">
               <div className="update-settings-info">
