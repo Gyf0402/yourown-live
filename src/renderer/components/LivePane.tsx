@@ -544,6 +544,8 @@ export const LivePane = memo(function LivePane({
     resolution?: string;
   } | null>(null);
   const [directPlayError, setDirectPlayError] = useState<string | null>(null);
+  const directPlayErrorRef = useRef<string | null>(directPlayError);
+  directPlayErrorRef.current = directPlayError;
   const [danmakuStatus, setDanmakuStatus] = useState<DanmakuStatusEvent | null>(null);
   const [hiddenSuspended, setHiddenSuspended] = useState(false);
   const [userPaused, setUserPaused] = useState(false);
@@ -679,6 +681,9 @@ export const LivePane = memo(function LivePane({
   const directStreamRef = useRef(directStream);
   directStreamRef.current = directStream;
   const lastDirectTargetKeyRef = useRef<string | null>(null);
+  const lastWebTargetKeyRef = useRef<string | null>(null);
+  const streamRequestRef = useRef<DirectStreamRequest | null>(null);
+  const resolvedRequest = useRef<{ request: DirectStreamRequest; previewHeight?: number } | null>(null);
 
   const webCookiePlatform = useMemo(() => {
     if (!isWebPane) return null;
@@ -889,7 +894,12 @@ export const LivePane = memo(function LivePane({
   }, [mountReady, pane.slotIndex]);
 
   const navigationGeneration = getPaneNavigationGeneration(pane.slotIndex);
-  // Reset transient state when URL changes (preserving active direct playback when only query/alias changed for the same room!)
+  const getSlotNavigationGeneration = useCallback(
+    () => getPaneNavigationGeneration(pane.slotIndex),
+    [getPaneNavigationGeneration, pane.slotIndex]
+  );
+  // Reset transient state when the actual playback/webview source changes.
+  // Same-room direct restores and same-URL webview restores keep active media/DOM ready state intact.
   useEffect(() => {
     const nextDirectKey =
       useDirectStream && parsedTarget
@@ -900,13 +910,30 @@ export const LivePane = memo(function LivePane({
     );
     lastDirectTargetKeyRef.current = nextDirectKey;
 
+    const nextWebKey =
+      !useDirectStream && pane.url
+        ? isWebPane
+          ? `web:${pane.slotIndex}:${pane.url}:${webUaMode}`
+          : `liveweb:${pane.slotIndex}:${pane.platform ?? ''}:${pane.url}`
+        : null;
+    const isSameWebTarget = Boolean(
+      nextWebKey && lastWebTargetKeyRef.current === nextWebKey
+    );
+    lastWebTargetKeyRef.current = nextWebKey;
+
     if (isSameDirectTarget) {
       setWebCurrentUrl(pane.url || '');
       setWebAddressInput(pane.url || '');
       liveGuestUrlRef.current = pane.url || '';
-      // If stream extraction was still pending or had failed (e.g. stale token), re-extract with the updated URL;
-      // if already resolved (`ok: true`), keep playback running with zero interruption!
-      if (!directStreamRef.current?.ok) {
+      // If stream extraction was still pending or had failed (e.g. stale token or invalidated in-flight request),
+      // re-extract with the updated URL/generation; if already resolved (`ok: true`) for the current streamRequest,
+      // keep playback running with zero interruption!
+      if (
+        !playbackSuspended &&
+        (!directStreamRef.current?.ok ||
+          Boolean(directPlayErrorRef.current) ||
+          (streamRequestRef.current !== null && resolvedRequest.current?.request !== streamRequestRef.current))
+      ) {
         autoRetryCountRef.current = 0;
         setDirectPlayError(null);
         setDirectReloadTick((n) => n + 1);
@@ -914,6 +941,13 @@ export const LivePane = memo(function LivePane({
       return;
     }
 
+    if (isSameWebTarget) {
+      setPaneHint(null);
+      setBookmarkingRoom(false);
+      return;
+    }
+
+    resolvedRequest.current = null;
     setDomReady(false);
     setIsLoading(Boolean(pane.url));
     setProbing(false);
@@ -951,12 +985,34 @@ export const LivePane = memo(function LivePane({
     stopMediaWatchTracking();
   }, [pane.url, useDirectStream, pane.platform, navigationGeneration, stopMediaWatchTracking]);
 
-  const previousNavigation = useRef({ generation: navigationGeneration, url: pane.url });
+  const previousNavigation = useRef({ generation: navigationGeneration, url: pane.url, webUaMode });
   const quickResolveReqRef = useRef(0);
   const pendingEntryRestoreRef = useRef<{ generation: number; url: string } | null>(null);
+  const isWebviewAtEntryTarget = useCallback(
+    (currentUrl: string, entryUrl: string) => {
+      if (!currentUrl) return true;
+      try {
+        if (currentUrl === new URL(entryUrl).href) return true;
+      } catch {
+        if (currentUrl === entryUrl) return true;
+      }
+      if (!isWebPane && parsedTarget && parsedTarget.roomId !== 'home') {
+        const live = parseLiveInput(currentUrl, parsedTarget.platform);
+        if (
+          live.ok &&
+          live.platform === parsedTarget.platform &&
+          live.roomId.trim().toLowerCase() === parsedTarget.roomId.trim().toLowerCase()
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [isWebPane, parsedTarget]
+  );
   useEffect(() => {
     const previous = previousNavigation.current;
-    previousNavigation.current = { generation: navigationGeneration, url: pane.url };
+    previousNavigation.current = { generation: navigationGeneration, url: pane.url, webUaMode };
     if (previous.generation === navigationGeneration) return;
     quickResolveReqRef.current += 1;
     setQuickResolving(false);
@@ -964,31 +1020,28 @@ export const LivePane = memo(function LivePane({
     setQuickPendingRoomId(null);
     // 分组保存的是入口地址。若网页内部已跳转而入口没变，React 不会重新设置 webview 的 src。
     setWebUaResume(null);
-    if (!pane.url || pane.url !== previous.url || useDirectStream) {
+    if (!pane.url || pane.url !== previous.url || useDirectStream || (isWebPane && webUaMode !== previous.webUaMode)) {
       pendingEntryRestoreRef.current = null;
       return;
     }
-    pendingEntryRestoreRef.current = { generation: navigationGeneration, url: pane.url };
-    if (!domReady) return;
+    if (!domReady || !webviewRef.current) {
+      pendingEntryRestoreRef.current = { generation: navigationGeneration, url: pane.url };
+      return;
+    }
+    pendingEntryRestoreRef.current = null;
     const guest = webviewRef.current;
-    if (!guest) return;
     try {
       const current = guest.getURL();
-      if (!current || current === new URL(pane.url).href) return;
-      if (!isWebPane && parsedTarget && parsedTarget.roomId !== 'home') {
-        const live = parseLiveInput(current, parsedTarget.platform);
-        if (live.ok && live.platform === parsedTarget.platform && live.roomId === parsedTarget.roomId) return;
-      }
+      if (isWebviewAtEntryTarget(current, pane.url)) return;
       if (isWebPane && webUaResume?.baseUrl === pane.url && webUaResume.targetUrl !== pane.url) {
         setWebUaResume(null);
       } else {
         void guest.loadURL(pane.url).catch(() => {});
       }
-      pendingEntryRestoreRef.current = null;
     } catch {
       // 网页切换过程中旧 webview 可能已经卸载。
     }
-  }, [navigationGeneration, pane.url, useDirectStream, domReady, isWebPane, webUaResume, parsedTarget]);
+  }, [navigationGeneration, pane.url, useDirectStream, domReady, isWebPane, webUaMode, webUaResume, isWebviewAtEntryTarget]);
   useEffect(() => {
     const pending = pendingEntryRestoreRef.current;
     if (!pending || !domReady || useDirectStream || pending.generation !== navigationGeneration ||
@@ -996,13 +1049,13 @@ export const LivePane = memo(function LivePane({
     pendingEntryRestoreRef.current = null;
     try {
       const current = webviewRef.current.getURL();
-      if (current && current !== new URL(pane.url || '').href) {
-        void webviewRef.current.loadURL(pane.url || '').catch(() => {});
+      if (current && pane.url && !isWebviewAtEntryTarget(current, pane.url)) {
+        void webviewRef.current.loadURL(pane.url).catch(() => {});
       }
     } catch {
       // Ignore a webview which is being replaced.
     }
-  }, [domReady, navigationGeneration, pane.url, useDirectStream]);
+  }, [domReady, navigationGeneration, pane.url, useDirectStream, isWebviewAtEntryTarget]);
 
   useEffect(() => {
     if (!useDirectStream) {
@@ -1075,8 +1128,13 @@ export const LivePane = memo(function LivePane({
       setDirectStream(null);
       setDirectPlayError(null);
       setIsLoading(true);
+    } else if (isCastSuspended && !isWebPane) {
+      // Live-Web 投屏挂起期间 <webview> 会被卸载，清空就绪态避免恢复本机同看时沿用过期 domReady。
+      lastWebTargetKeyRef.current = null;
+      setDomReady(false);
+      setIsLoading(Boolean(pane.url));
     }
-  }, [playbackSuspended, useDirectStream, stopMediaWatchTracking]);
+  }, [playbackSuspended, isCastSuspended, useDirectStream, isWebPane, pane.url, stopMediaWatchTracking]);
 
   // Shallow-compare stats updates so LivePane does not re-render when badge text is unchanged
   const handleDirectStats = useCallback(
@@ -1192,8 +1250,8 @@ export const LivePane = memo(function LivePane({
       lineId: directLineId, autoHighestQuality, supportsHevc,
     };
   }, [useDirectStream, parsedTarget?.platform, parsedTarget?.roomId, directQualityId, directLineId,
-    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended, navigationGeneration]);
-  const resolvedRequest = useRef<{ request: DirectStreamRequest; previewHeight?: number } | null>(null);
+    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended]);
+  streamRequestRef.current = streamRequest;
 
   useEffect(() => {
     if (!streamRequest || !parsedTarget) return;
@@ -2359,6 +2417,7 @@ export const LivePane = memo(function LivePane({
       setWebAddressInput(adaptedHref);
     }
     lastAppliedZoomRef.current = null;
+    lastWebTargetKeyRef.current = pane.url ? `web:${pane.slotIndex}:${pane.url}:${nextMode}` : null;
     setDomReady(false);
     setIsLoading(true);
     onUpdatePanePrefs(pane.slotIndex, {
@@ -3187,6 +3246,7 @@ export const LivePane = memo(function LivePane({
               isPriorityPane={isMiniTarget || isActive || isMaximized || isPlayerFullscreen || !canMaximize}
               suspended={playbackSuspended}
               navigationGeneration={navigationGeneration}
+              getNavigationGeneration={getSlotNavigationGeneration}
               onUserPausedChange={setUserPaused}
               reloadToken={directStreamSeq}
               fallbackResetToken={fallbackResetSeq}

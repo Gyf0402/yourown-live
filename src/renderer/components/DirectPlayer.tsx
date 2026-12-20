@@ -213,6 +213,7 @@ interface DirectPlayerProps {
   suspended?: boolean;
   reloadToken: number;
   navigationGeneration?: number;
+  getNavigationGeneration?: () => number;
   fallbackResetToken?: number;
   danmakuEnabled?: boolean;
   danmakuArea?: DanmakuArea;
@@ -366,6 +367,7 @@ export function DirectPlayer({
   onPlaybackSample,
   onError,
   navigationGeneration,
+  getNavigationGeneration,
 }: DirectPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -486,8 +488,13 @@ export function DirectPlayer({
   const onAutoReconnectRef = useRef(onAutoReconnect);
   const onFlvFallbackRef = useRef(onFlvFallback);
   const onChangeVolumeRef = useRef(onChangeVolume);
+  const prevVolumeScopeRef = useRef({ miniMode, slotIndex, navigationGeneration });
+  const volumeScopeChanged =
+    prevVolumeScopeRef.current.miniMode !== miniMode ||
+    prevVolumeScopeRef.current.slotIndex !== slotIndex ||
+    prevVolumeScopeRef.current.navigationGeneration !== navigationGeneration;
   mutedRef.current = muted;
-  volumeRef.current = volume;
+  volumeRef.current = volumeScopeChanged ? propVolume : volume;
   dmPanelOpenRef.current = dmPanelOpen;
   composerOpenRef.current = composerOpen;
   onPlayingRef.current = onPlaying;
@@ -498,24 +505,21 @@ export function DirectPlayer({
   onFlvFallbackRef.current = onFlvFallback;
   onChangeVolumeRef.current = onChangeVolume;
 
-  const prevVolumeScopeRef = useRef({ miniMode, slotIndex });
   const navigationGenerationRef = useRef(navigationGeneration);
-  // Keep the ref current during render so an unmount cleanup cannot flush a commit from a prior navigation.
+  // Keep refs current during render so unmount cleanup or pending timers always observe the latest generation.
   navigationGenerationRef.current = navigationGeneration;
-  useEffect(() => {
-    if (navigationGenerationRef.current === navigationGeneration) return;
-    navigationGenerationRef.current = navigationGeneration;
-    if (volumeCommitTimerRef.current !== null) {
-      window.clearTimeout(volumeCommitTimerRef.current);
-      volumeCommitTimerRef.current = null;
-    }
-    pendingVolumeCommitRef.current = null;
-  }, [navigationGeneration]);
+  const getNavigationGenerationRef = useRef(getNavigationGeneration);
+  getNavigationGenerationRef.current = getNavigationGeneration;
+  const getCurrentNavigationGeneration = useCallback(
+    () => (getNavigationGenerationRef.current ? getNavigationGenerationRef.current() : navigationGenerationRef.current),
+    []
+  );
   useEffect(() => {
     const scopeChanged =
       prevVolumeScopeRef.current.miniMode !== miniMode ||
-      prevVolumeScopeRef.current.slotIndex !== slotIndex;
-    prevVolumeScopeRef.current = { miniMode, slotIndex };
+      prevVolumeScopeRef.current.slotIndex !== slotIndex ||
+      prevVolumeScopeRef.current.navigationGeneration !== navigationGeneration;
+    prevVolumeScopeRef.current = { miniMode, slotIndex, navigationGeneration };
 
     if (scopeChanged) {
       if (volumeCommitTimerRef.current !== null) {
@@ -525,7 +529,7 @@ export function DirectPlayer({
       pendingVolumeCommitRef.current = null;
       setLocalVolume(propVolume);
       volumeRef.current = propVolume;
-      if (videoRef.current) {
+      if (canControlVolume && videoRef.current) {
         videoRef.current.volume = propVolume;
       }
       return;
@@ -534,8 +538,11 @@ export function DirectPlayer({
     if (volumeCommitTimerRef.current === null) {
       setLocalVolume(propVolume);
       volumeRef.current = propVolume;
+      if (canControlVolume && videoRef.current) {
+        videoRef.current.volume = propVolume;
+      }
     }
-  }, [propVolume, miniMode, slotIndex]);
+  }, [propVolume, miniMode, slotIndex, navigationGeneration, canControlVolume]);
 
   const flushPendingVolumeCommit = useCallback(() => {
     if (volumeCommitTimerRef.current !== null) {
@@ -548,11 +555,11 @@ export function DirectPlayer({
       pending &&
       pending.miniMode === miniModeRef.current &&
       pending.slotIndex === slotIndexRef.current &&
-      pending.navigationGeneration === navigationGenerationRef.current
+      pending.navigationGeneration === getCurrentNavigationGeneration()
     ) {
       pending.commit?.(pending.value);
     }
-  }, []);
+  }, [getCurrentNavigationGeneration]);
 
   const commitVolumeSmooth = useCallback((next: number) => {
     if (!canControlVolume) return;
@@ -580,7 +587,7 @@ export function DirectPlayer({
       miniMode: capturedMini,
       slotIndex: capturedSlot,
       commit: capturedCommit,
-      navigationGeneration: navigationGenerationRef.current,
+      navigationGeneration: getCurrentNavigationGeneration(),
     };
     if (volumeCommitTimerRef.current !== null) {
       window.clearTimeout(volumeCommitTimerRef.current);
@@ -593,12 +600,12 @@ export function DirectPlayer({
         pending &&
         pending.miniMode === miniModeRef.current &&
         pending.slotIndex === slotIndexRef.current &&
-        pending.navigationGeneration === navigationGenerationRef.current
+        pending.navigationGeneration === getCurrentNavigationGeneration()
       ) {
         pending.commit?.(pending.value);
       }
     }, 240);
-  }, [canControlVolume]);
+  }, [canControlVolume, getCurrentNavigationGeneration]);
 
   const showHud = useCallback((msg: string) => {
     setHudToast(msg);
@@ -1041,7 +1048,7 @@ export function DirectPlayer({
     if (!video) return;
     if (muted && !padMode) updateAutoplayBlock(false);
     video.muted = muted || (padMode && autoplayBlockedRef.current);
-    if (canControlVolume) video.volume = volume;
+    if (canControlVolume) video.volume = volumeRef.current;
     if (canControlVolume && !video.muted && sharedLoudnessCtx?.state === 'suspended') {
       void sharedLoudnessCtx.resume().catch(() => {});
     }
@@ -1304,9 +1311,7 @@ export function DirectPlayer({
     const instance = {};
     mediaInstanceRef.current = instance;
     let disposed = false;
-    const playerNavigationGeneration = navigationGeneration;
-    const isCurrent = () => !disposed && latestEpochRef.current === mediaEpoch &&
-      navigationGenerationRef.current === playerNavigationGeneration;
+    const isCurrent = () => !disposed && latestEpochRef.current === mediaEpoch;
     const applyAudio = () => {
       video.muted = mutedRef.current || (padMode && autoplayBlockedRef.current && unlockingInstanceRef.current !== instance);
       if (canControlVolume) video.volume = volumeRef.current;
@@ -2149,7 +2154,6 @@ export function DirectPlayer({
     streamCodec,
     canControlVolume,
     mediaEpoch,
-    navigationGeneration,
     updateAutoplayBlock,
     useFlvFallback,
     useHlsFallback,

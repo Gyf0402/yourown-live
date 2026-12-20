@@ -1,5 +1,9 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createRequire } = require('node:module');
 const { test } = require('node:test');
+const ts = require('typescript');
 const { mergeCastRemoteSettings, VersionedStateAuthority, isSameRemoteStreamTarget } = require('../dist-electron/shared/cast-command.js');
 const { buildCanonicalUrl, buildWebRoomId, isSafeChannelId } = require('../dist-electron/shared/platforms.js');
 const {
@@ -659,4 +663,816 @@ test('审计回归：full 模式同场签名 URL 保持 webview 连续，实际 
   preset.slots[0].roomId = '570501740524334551';
   const changed = buildLayoutPresetPlan({ currentSettings: current, currentStageDockOrder: [], preset, channels: [] });
   assert.equal(changed.preservedPlaybackSlots.includes(0), false);
+});
+
+const repoRoot = path.resolve(__dirname, '..');
+
+function loadTsxModule(relativePath, replacements = {}, globals = {}) {
+  const file = path.join(repoRoot, 'src', relativePath);
+  const localRequire = createRequire(file);
+  const mod = { exports: {} };
+  const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    fileName: file,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  });
+  const scopedRequire = (id) => {
+    if (Object.hasOwn(replacements, id)) return replacements[id];
+    if (id.startsWith('../shared/') || id.startsWith('../../shared/')) {
+      return require(path.join(repoRoot, 'dist-electron', 'shared', path.basename(id) + '.js'));
+    }
+    return localRequire(id);
+  };
+  new Function('require', 'module', 'exports', ...Object.keys(globals), outputText)(
+    scopedRequire,
+    mod,
+    mod.exports,
+    ...Object.values(globals)
+  );
+  return mod.exports;
+}
+
+function collectElements(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const item of node) collectElements(item, pred, out);
+    return out;
+  }
+  if (pred(node)) out.push(node);
+  if (node.props && node.props.children !== undefined) {
+    collectElements(node.props.children, pred, out);
+  }
+  return out;
+}
+
+function createComponentHarness() {
+  let hookIdx = 0;
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  const layoutEffects = [];
+  let dirty = false;
+
+  const depsChanged = (prev, next) =>
+    !prev || !next || prev.length !== next.length || next.some((d, idx) => !Object.is(d, prev[idx]));
+
+  const hooks = {
+    memo: (fn) => fn,
+    useState: (init) => {
+      const i = hookIdx++;
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+      return [
+        states[i],
+        (next) => {
+          const value = typeof next === 'function' ? next(states[i]) : next;
+          if (!Object.is(states[i], value)) {
+            states[i] = value;
+            dirty = true;
+          }
+        },
+      ];
+    },
+    useRef: (init) => {
+      const i = hookIdx++;
+      if (!(i in refs)) refs[i] = { current: init };
+      return refs[i];
+    },
+    useMemo: (fn, deps) => {
+      const i = hookIdx++;
+      if (!(i in memos) || depsChanged(memos[i].deps, deps)) {
+        memos[i] = { value: fn(), deps };
+      }
+      return memos[i].value;
+    },
+    useCallback: (fn, deps) => {
+      const i = hookIdx++;
+      if (!(i in memos) || depsChanged(memos[i].deps, deps)) {
+        memos[i] = { value: fn, deps };
+      }
+      return memos[i].value;
+    },
+    useLayoutEffect: (fn, deps) => {
+      const i = hookIdx++;
+      const prev = layoutEffects[i];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        layoutEffects[i] = { fn, deps, cleanup: prev?.cleanup, pending: true };
+      }
+    },
+    useEffect: (fn, deps) => {
+      const i = hookIdx++;
+      const prev = effects[i];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        effects[i] = { fn, deps, cleanup: prev?.cleanup, pending: true };
+      }
+    },
+  };
+
+  function runEffectList(list) {
+    for (const entry of list) {
+      if (!entry || !entry.pending) continue;
+      entry.pending = false;
+      if (typeof entry.cleanup === 'function') entry.cleanup();
+      const cleanup = entry.fn();
+      entry.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+    }
+  }
+
+  function render(Component, props, onTree) {
+    let tree = null;
+    for (let pass = 0; pass < 12; pass++) {
+      dirty = false;
+      hookIdx = 0;
+      tree = Component(props);
+      if (onTree) onTree(tree);
+      runEffectList(layoutEffects);
+      runEffectList(effects);
+      if (!dirty) break;
+    }
+    return tree;
+  }
+
+  function unmount() {
+    for (const list of [layoutEffects, effects]) {
+      for (const entry of list) {
+        if (typeof entry?.cleanup === 'function') entry.cleanup();
+        if (entry) entry.cleanup = undefined;
+      }
+    }
+  }
+
+  return { hooks, render, unmount };
+}
+
+function makeFakeWebview(initialUrl) {
+  let currentUrl = initialUrl;
+  let zoom = 1;
+  const listeners = new Map();
+  const loadCalls = [];
+  const mutedCalls = [];
+  return {
+    loadCalls,
+    mutedCalls,
+    setUrl(url) {
+      currentUrl = url;
+    },
+    getURL() {
+      return currentUrl;
+    },
+    loadURL(url) {
+      loadCalls.push(url);
+      currentUrl = url;
+      return Promise.resolve();
+    },
+    setAudioMuted(muted) {
+      mutedCalls.push(muted);
+    },
+    getZoomFactor() {
+      return zoom;
+    },
+    setZoomFactor(z) {
+      zoom = z;
+    },
+    canGoBack() {
+      return false;
+    },
+    canGoForward() {
+      return false;
+    },
+    getWebContentsId() {
+      return 42;
+    },
+    insertCSS() {
+      return Promise.resolve();
+    },
+    send() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type, payload = {}) {
+      for (const fn of [...(listeners.get(type) ?? [])]) {
+        fn(payload);
+      }
+    },
+  };
+}
+
+function makeBaseLivePaneProps(overrides = {}) {
+  const noop = () => {};
+  return {
+    pane: {
+      slotIndex: 0,
+      channelId: 'ch-0',
+      url: 'https://live.bilibili.com/3001',
+      platform: 'bilibili',
+      title: '测试直播间',
+      muted: false,
+      mode: 'pure',
+      volume: 0.8,
+      fitMode: 'contain',
+    },
+    isActive: true,
+    isMaximized: false,
+    isHiddenByMaximize: false,
+    isMiniTarget: false,
+    isHiddenByMini: false,
+    isPlayerFullscreen: false,
+    effectiveMuted: false,
+    isPlatformLoggedIn: false,
+    platformReloadEpoch: 0,
+    isObscured: false,
+    canMaximize: false,
+    bossHidden: false,
+    authStatus: {
+      huya: { loggedIn: false },
+      bilibili: { loggedIn: false },
+      douyu: { loggedIn: false },
+      douyin: { loggedIn: false },
+      xiaohongshu: { loggedIn: false },
+    },
+    reloadEpochs: { huya: 0, bilibili: 0, douyu: 0, douyin: 0, xiaohongshu: 0 },
+    slotReloadTick: 0,
+    channelOptions: [],
+    webviewPreloadPath: '/fake/preload.js',
+    autoHighestQuality: true,
+    hideGiftEffects: true,
+    danmakuEnabled: false,
+    danmakuArea: 'half',
+    danmakuOpacity: 0.85,
+    danmakuFontSize: 18,
+    danmakuSpeed: 'normal',
+    danmakuMode: 'scroll',
+    danmakuBlockKeywords: [],
+    danmakuShowSuperChat: true,
+    globalMuted: false,
+    isSolo: false,
+    hasSolo: false,
+    onSelectPane: noop,
+    onToggleMaximize: noop,
+    onToggleFullscreen: noop,
+    onWebviewHtmlFullscreenChange: noop,
+    onDetectedCategory: noop,
+    onBookmarkFromPane: noop,
+    getPaneNavigationGeneration: () => 1,
+    onLoadUrlInPane: noop,
+    onLoadChannelInPane: noop,
+    onSelectChannelId: noop,
+    onToggleMute: noop,
+    onToggleSolo: noop,
+    onToggleMode: noop,
+    onUpdateTitle: noop,
+    onUpdatePanePrefs: noop,
+    onChangeRoomPlaybackDelay: noop,
+    onClearPane: noop,
+    onSwapPanes: noop,
+    onLoginPlatform: noop,
+    onChangeDanmakuArea: noop,
+    onChangeDanmakuOpacity: noop,
+    onChangeDanmakuFontSize: noop,
+    onChangeDanmakuSpeed: noop,
+    onChangeDanmakuMode: noop,
+    onChangeDanmakuBlockKeywords: noop,
+    onChangeDanmakuShowSuperChat: noop,
+    ...overrides,
+  };
+}
+
+test('PR#24 回归1a：LivePane 同槽同房恢复不重新拉流、不中断播放，真实换房与未完成解析正常重拉', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const harness = createComponentHarness();
+  const DirectPlayerStub = () => null;
+  const resolveCalls = [];
+  const pendingResolvers = [];
+
+  const fakeWindow = {
+    innerWidth: 1280,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    livehub: {
+      resolveStream: (req) => {
+        resolveCalls.push(req);
+        return new Promise((resolve) => {
+          pendingResolvers.push({ req, resolve });
+        });
+      },
+      startDanmaku: () => Promise.resolve(),
+      stopDanmaku: () => Promise.resolve(),
+    },
+  };
+
+  const { LivePane } = loadTsxModule(
+    'renderer/components/LivePane.tsx',
+    {
+      react: harness.hooks,
+      '../codec-probe': { getClientFlvCodecCapabilities: () => ['avc'], supportsMseHevc: () => false },
+      '../watch-stats-tracker': { watchStatsTracker: { clearSlot: () => {}, updateSlot: () => {} } },
+      './DirectPlayer': { DirectPlayer: DirectPlayerStub },
+      './MiniWindowControls': { MiniWindowControls: () => null },
+    },
+    {
+      window: fakeWindow,
+      document: { querySelector: () => null, addEventListener: () => {}, removeEventListener: () => {} },
+    }
+  );
+
+  let navGen = 1;
+  let props = makeBaseLivePaneProps({
+    getPaneNavigationGeneration: () => navGen,
+  });
+
+  // 1) Initial load of room 3001
+  let tree = harness.render(LivePane, props);
+  t.mock.timers.tick(80);
+  assert.equal(resolveCalls.length, 1);
+  assert.equal(resolveCalls[0].roomId, '3001');
+
+  // Resolve room 3001 stream
+  pendingResolvers.shift().resolve({
+    ok: true,
+    platform: 'bilibili',
+    roomId: '3001',
+    status: 'live',
+    referer: 'https://live.bilibili.com/',
+    flvUrl: 'https://stream.test/3001/v1.flv',
+    qualities: [{ id: '1080', label: '原画', active: true }],
+    lines: [{ id: 'l1', label: '线路1', active: true }],
+  });
+  await Promise.resolve();
+  tree = harness.render(LivePane, props);
+  let players = collectElements(tree, (el) => el.type === DirectPlayerStub);
+  assert.equal(players.length, 1);
+  assert.equal(players[0].props.flvUrl, 'https://stream.test/3001/v1.flv');
+  const initialReloadToken = players[0].props.reloadToken;
+
+  // 2) Same-slot same-room preset restore (navigationGeneration bumps 1 -> 2, volume changes 0.8 -> 0.4)
+  navGen = 2;
+  props = { ...props, pane: { ...props.pane, volume: 0.4 } };
+  tree = harness.render(LivePane, props);
+  t.mock.timers.tick(200);
+  assert.equal(resolveCalls.length, 1, '同槽同房恢复不应重新触发 resolveStream');
+  players = collectElements(tree, (el) => el.type === DirectPlayerStub);
+  assert.equal(players.length, 1, '同槽同房恢复应保持 DirectPlayer 挂载');
+  assert.equal(players[0].props.reloadToken, initialReloadToken, '同槽同房恢复不应递增 reloadToken');
+  assert.equal(players[0].props.flvUrl, 'https://stream.test/3001/v1.flv');
+  assert.equal(players[0].props.volume, 0.4);
+
+  // 3) Real source change to room 3002 (navigationGeneration bumps 2 -> 3)
+  navGen = 3;
+  props = {
+    ...props,
+    pane: { ...props.pane, channelId: 'ch-2', url: 'https://live.bilibili.com/3002', title: '新直播间' },
+  };
+  tree = harness.render(LivePane, props);
+  players = collectElements(tree, (el) => el.type === DirectPlayerStub);
+  assert.equal(players.length, 0, '真实切房应先卸载旧流播放器');
+  t.mock.timers.tick(80);
+  assert.equal(resolveCalls.length, 2, '真实切房应重新拉取新房间流地址');
+  assert.equal(resolveCalls[1].roomId, '3002');
+
+  // 4) If preset restore happens while room 3002 is still resolving (not yet ok), re-extract under new generation
+  navGen = 4;
+  tree = harness.render(LivePane, props);
+  t.mock.timers.tick(80);
+  assert.equal(resolveCalls.length, 3, '未解析完成时遇到同房恢复应按新代次重拉，避免永久卡住');
+  // Stale gen=3 resolution must be ignored, gen=4 resolution applies
+  pendingResolvers.shift().resolve({
+    ok: true,
+    platform: 'bilibili',
+    roomId: '3002',
+    status: 'live',
+    referer: '',
+    flvUrl: 'https://stream.test/3002/stale.flv',
+    qualities: [],
+    lines: [],
+  });
+  await Promise.resolve();
+  tree = harness.render(LivePane, props);
+  assert.equal(collectElements(tree, (el) => el.type === DirectPlayerStub).length, 0);
+
+  pendingResolvers.shift().resolve({
+    ok: true,
+    platform: 'bilibili',
+    roomId: '3002',
+    status: 'live',
+    referer: '',
+    flvUrl: 'https://stream.test/3002/fresh.flv',
+    qualities: [],
+    lines: [],
+  });
+  await Promise.resolve();
+  tree = harness.render(LivePane, props);
+  players = collectElements(tree, (el) => el.type === DirectPlayerStub);
+  assert.equal(players.length, 1);
+  assert.equal(players[0].props.flvUrl, 'https://stream.test/3002/fresh.flv');
+  harness.unmount();
+});
+
+test('PR#24 回归1b：DirectPlayer 同房恢复导航代次变化不销毁重建 FLV 播放器，真实换源才重建', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const harness = createComponentHarness();
+  let createCount = 0;
+  let destroyCount = 0;
+  const fakeMpegts = {
+    isSupported: () => true,
+    Events: { ERROR: 'error', MEDIA_INFO: 'media_info', STATISTICS_INFO: 'stats' },
+    createPlayer: () => {
+      createCount++;
+      return {
+        on: () => {},
+        attachMediaElement: () => {},
+        load: () => {},
+        play: () => Promise.resolve(),
+        pause: () => {},
+        unload: () => {},
+        detachMediaElement: () => {},
+        destroy: () => { destroyCount++; },
+      };
+    },
+  };
+  const fakeVideo = {
+    muted: false,
+    volume: 1,
+    paused: false,
+    playbackRate: 1,
+    currentTime: 0,
+    readyState: 4,
+    buffered: { length: 0 },
+    play: () => Promise.resolve(),
+    pause: () => {},
+    load: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    removeAttribute: () => {},
+    setAttribute: () => {},
+  };
+  const fakeWindow = {
+    innerWidth: 1280,
+    location: { origin: 'https://app.test' },
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    setInterval: (fn, ms) => setInterval(fn, ms),
+    clearInterval: (id) => clearInterval(id),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const { DirectPlayer } = loadTsxModule(
+    'renderer/components/DirectPlayer.tsx',
+    {
+      react: harness.hooks,
+      'react-dom': { createPortal: (x) => x },
+      'mpegts.js': fakeMpegts,
+      'hls.js': { isSupported: () => false, Events: {} },
+      '../player/douyu-flv-loader': { createDouyuFlvLoader: () => {} },
+      '../player/huya-hevc-loader': { createHuyaHevcLoader: () => {} },
+      './DanmakuOverlay': { DanmakuOverlay: () => null },
+      './DanmakuSettingsPopover': { DanmakuSettingsPopover: () => null },
+      './SuperChatPanel': { SuperChatPanel: () => null },
+    },
+    {
+      window: fakeWindow,
+      document: { querySelector: () => null, addEventListener: () => {}, removeEventListener: () => {}, hidden: false },
+    }
+  );
+
+  const attachVideoRef = (tree) => {
+    const videos = collectElements(tree, (el) => el.type === 'video');
+    for (const v of videos) {
+      if (v.props?.ref && typeof v.props.ref === 'object') v.props.ref.current = fakeVideo;
+    }
+  };
+
+  let navGen = 1;
+  const baseProps = {
+    slotIndex: 0,
+    platform: 'bilibili',
+    roomId: '3001',
+    streamKey: 'bilibili:3001',
+    flvUrl: 'https://stream.test/3001/v1.flv',
+    muted: false,
+    volume: 0.8,
+    reloadToken: 1,
+    navigationGeneration: navGen,
+    getNavigationGeneration: () => navGen,
+    onToggleMute: () => {},
+    onReload: () => {},
+    onChangeVolume: () => {},
+  };
+
+  harness.render(DirectPlayer, baseProps, attachVideoRef);
+  assert.equal(createCount, 1);
+  assert.equal(destroyCount, 0);
+
+  // Same-room preset restore bumps navigationGeneration without changing stream source
+  navGen = 2;
+  harness.render(DirectPlayer, { ...baseProps, navigationGeneration: navGen, volume: 0.5 }, attachVideoRef);
+  assert.equal(createCount, 1, '同房恢复导航代次变化不应重建 mpegts 播放器');
+  assert.equal(destroyCount, 0, '同房恢复导航代次变化不应销毁正在播放的 FLV 实例');
+
+  // Real source reload/switch increments reloadToken and updates flvUrl
+  navGen = 3;
+  harness.render(
+    DirectPlayer,
+    { ...baseProps, navigationGeneration: navGen, reloadToken: 2, flvUrl: 'https://stream.test/3002/v2.flv', streamKey: 'bilibili:3002', roomId: '3002' },
+    attachVideoRef
+  );
+  assert.equal(destroyCount, 1, '真实换源应销毁旧 FLV 实例');
+  assert.equal(createCount, 2, '真实换源应创建新 FLV 实例');
+  harness.unmount();
+});
+
+test('PR#24 回归2：恢复相同网页时加载遮罩不卡死，仅在实际导航或切换 UA 时重置加载状态', () => {
+  const harness = createComponentHarness();
+  const fakeWindow = {
+    innerWidth: 1280,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    livehub: {
+      registerFreeWebContents: () => Promise.resolve(),
+      wakeWebview: () => Promise.resolve(),
+      stopDanmaku: () => Promise.resolve(),
+    },
+  };
+
+  const { LivePane } = loadTsxModule(
+    'renderer/components/LivePane.tsx',
+    {
+      react: harness.hooks,
+      '../codec-probe': { getClientFlvCodecCapabilities: () => ['avc'], supportsMseHevc: () => false },
+      '../watch-stats-tracker': { watchStatsTracker: { clearSlot: () => {}, updateSlot: () => {} } },
+      './DirectPlayer': { DirectPlayer: () => null },
+      './MiniWindowControls': { MiniWindowControls: () => null },
+    },
+    {
+      window: fakeWindow,
+      document: { querySelector: () => null, addEventListener: () => {}, removeEventListener: () => {} },
+    }
+  );
+
+  // 2a) Free-Web pane: same entry URL already loaded -> preset restore keeps loading bar hidden and domReady intact
+  let webview = makeFakeWebview('https://example.com/');
+  let lastWebviewKey = null;
+  const attachWebviewRef = (tree) => {
+    const els = collectElements(tree, (el) => el.type === 'webview');
+    if (els.length > 0) {
+      if (lastWebviewKey !== null && els[0].key !== lastWebviewKey) {
+        webview = makeFakeWebview(els[0].props.src);
+      }
+      lastWebviewKey = els[0].key;
+      if (typeof els[0].props?.ref === 'function') els[0].props.ref(webview);
+    }
+  };
+
+  let navGen = 1;
+  let props = makeBaseLivePaneProps({
+    getPaneNavigationGeneration: () => navGen,
+    pane: {
+      slotIndex: 0,
+      channelId: 'web-1',
+      url: 'https://example.com/',
+      platform: 'web',
+      title: '示例网页',
+      muted: false,
+      mode: 'pure',
+      volume: 1,
+      webUserAgentMode: 'desktop',
+    },
+  });
+
+  let tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length, 1);
+
+  webview.emit('dom-ready');
+  webview.emit('did-finish-load');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length, 0);
+
+  // Restore preset with SAME URL and SAME UA mode (no navigation occurs, no new dom-ready)
+  navGen = 2;
+  props = { ...props, effectiveMuted: true, pane: { ...props.pane, muted: true } };
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.deepEqual(webview.loadCalls, [], '当前 URL 与入口一致时不应调用 loadURL');
+  assert.equal(
+    collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length,
+    0,
+    '未发生实际导航时加载条不应重新出现并卡死'
+  );
+  assert.equal(webview.mutedCalls.at(-1), true, 'domReady 应保持为 true，静音变更继续生效');
+
+  // 2b) User navigated away inside webview -> preset restore DOES navigate back to entry URL
+  webview.setUrl('https://example.com/subpage');
+  navGen = 3;
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.deepEqual(webview.loadCalls, ['https://example.com/']);
+  webview.emit('did-start-loading');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length, 1);
+  webview.emit('did-finish-load');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length, 0);
+
+  // 2c) Preset restore with SAME URL but DIFFERENT UA mode -> webview remounts and resets loading state
+  navGen = 4;
+  props = { ...props, pane: { ...props.pane, webUserAgentMode: 'mobile' } };
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(
+    collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length,
+    1,
+    '切换 UA 触发 webview 重建时应显示加载态'
+  );
+  webview.emit('dom-ready');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'web-loading-bar').length, 0);
+
+  // 2d) Live-Web mode (mode: 'full') restoring same live room -> overlay must NOT get stuck
+  navGen = 5;
+  props = {
+    ...props,
+    pane: {
+      slotIndex: 0,
+      channelId: 'bili-3001',
+      url: 'https://live.bilibili.com/3001',
+      platform: 'bilibili',
+      title: 'B站网页房',
+      muted: false,
+      mode: 'full',
+      volume: 1,
+    },
+  };
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length, 1);
+  webview.setUrl('https://live.bilibili.com/3001?spm_id_from=333');
+  webview.emit('dom-ready');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length, 0);
+
+  navGen = 6;
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.deepEqual(webview.loadCalls, [], '同房网页模式恢复不应重复导航');
+  assert.equal(
+    collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length,
+    0,
+    '同房网页模式恢复不应使加载遮罩卡死'
+  );
+
+  // 2e) Live-Web suspended by TV cast -> webview unmounts, resuming resets loading state cleanly until new dom-ready
+  props = { ...props, isCastSuspended: true };
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.type === 'webview').length, 0);
+  webview = makeFakeWebview('https://live.bilibili.com/3001');
+  props = { ...props, isCastSuspended: false };
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(
+    collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length,
+    1,
+    '投屏挂起后恢复 Live-Web 重建 webview 应重新进入加载态'
+  );
+  webview.emit('dom-ready');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length, 0);
+  harness.unmount();
+});
+
+test('PR#24 回归3：调音后立即恢复分组，待提交计时器被取消且播放器/状态/持久化音量完全同步', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const harness = createComponentHarness();
+  const fakeVideo = {
+    muted: false,
+    volume: 0.8,
+    paused: true,
+    playbackRate: 1,
+    currentTime: 0,
+    readyState: 0,
+    buffered: { length: 0 },
+    play: () => Promise.resolve(),
+    pause: () => {},
+    load: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    removeAttribute: () => {},
+    setAttribute: () => {},
+  };
+  const fakeWindow = {
+    innerWidth: 1280,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const { DirectPlayer } = loadTsxModule(
+    'renderer/components/DirectPlayer.tsx',
+    {
+      react: harness.hooks,
+      'react-dom': { createPortal: (x) => x },
+      'mpegts.js': { isSupported: () => false, Events: {} },
+      'hls.js': { isSupported: () => false, Events: {} },
+      '../player/douyu-flv-loader': {},
+      '../player/huya-hevc-loader': {},
+      './DanmakuOverlay': { DanmakuOverlay: () => null },
+      './DanmakuSettingsPopover': { DanmakuSettingsPopover: () => null },
+      './SuperChatPanel': { SuperChatPanel: () => null },
+    },
+    {
+      window: fakeWindow,
+      document: { querySelector: () => null, addEventListener: () => {}, removeEventListener: () => {} },
+    }
+  );
+
+  const attachVideoRef = (tree) => {
+    const videos = collectElements(tree, (el) => el.type === 'video');
+    for (const v of videos) {
+      if (v.props?.ref && typeof v.props.ref === 'object') v.props.ref.current = fakeVideo;
+    }
+  };
+  const readSliderVolume = (tree) => {
+    const sliders = collectElements(tree, (el) => el.type === 'input' && el.props?.type === 'range');
+    assert.ok(sliders.length > 0, '应渲染音量滑块');
+    return Number(sliders[0].props.value);
+  };
+
+  const persistedCalls = [];
+  let currentGen = 1;
+  const makeProps = (overrides = {}) => ({
+    slotIndex: 0,
+    platform: 'bilibili',
+    roomId: '3001',
+    streamKey: 'bilibili:3001',
+    muted: false,
+    volume: 0.8,
+    miniMode: false,
+    reloadToken: 1,
+    navigationGeneration: currentGen,
+    getNavigationGeneration: () => currentGen,
+    onToggleMute: () => {},
+    onReload: () => {},
+    onChangeVolume: (v) => persistedCalls.push(v),
+    ...overrides,
+  });
+
+  // 3a) Drag volume 0.8 -> 0.75 (240ms debounce pending), then restore preset with DIFFERENT volume 0.4
+  let tree = harness.render(DirectPlayer, makeProps(), attachVideoRef);
+  tree.props.onWheel({ deltaY: 100, preventDefault: () => {}, target: null });
+  assert.equal(fakeVideo.volume, 0.75);
+
+  t.mock.timers.tick(100);
+  currentGen = 2;
+  tree = harness.render(DirectPlayer, makeProps({ volume: 0.4, navigationGeneration: 2 }), attachVideoRef);
+  assert.equal(fakeVideo.volume, 0.4, '恢复分组后 video.volume 应立即同步为分组音量');
+  assert.equal(readSliderVolume(tree), 0.4, '恢复分组后本地音量状态应立即同步为分组音量');
+
+  t.mock.timers.tick(500);
+  assert.deepEqual(persistedCalls, [], '待提交的旧音量计时器必须被取消，不能覆盖恢复后的持久化值');
+  assert.equal(fakeVideo.volume, 0.4);
+
+  // 3b) Drag volume 0.4 -> 0.35 (persisted prop is still 0.4), then restore preset whose saved volume is ALSO 0.4
+  tree.props.onWheel({ deltaY: 100, preventDefault: () => {}, target: null });
+  assert.equal(fakeVideo.volume, 0.35);
+
+  t.mock.timers.tick(100);
+  currentGen = 3;
+  tree = harness.render(DirectPlayer, makeProps({ volume: 0.4, navigationGeneration: 3 }), attachVideoRef);
+  assert.equal(fakeVideo.volume, 0.4, '即使恢复的目标音量与旧 propVolume 相同，也必须把未提交的拖拽音量回滚到恢复值');
+  assert.equal(readSliderVolume(tree), 0.4);
+
+  t.mock.timers.tick(500);
+  assert.deepEqual(persistedCalls, []);
+  assert.equal(fakeVideo.volume, 0.4);
+
+  // 3b-2) Drag volume 0.4 -> 0.35 while muted, then restore preset unmuting + setting volume 0.65 simultaneously
+  tree = harness.render(DirectPlayer, makeProps({ volume: 0.4, muted: true, navigationGeneration: 3 }), attachVideoRef);
+  tree.props.onWheel({ deltaY: 100, preventDefault: () => {}, target: null });
+  t.mock.timers.tick(100);
+  currentGen = 4;
+  tree = harness.render(DirectPlayer, makeProps({ volume: 0.65, muted: false, navigationGeneration: 4 }), attachVideoRef);
+  assert.equal(fakeVideo.muted, false);
+  assert.equal(fakeVideo.volume, 0.65, '同帧取消静音并恢复分组音量时，video.volume 不应回闪旧值');
+  assert.equal(readSliderVolume(tree), 0.65);
+  t.mock.timers.tick(500);
+  assert.deepEqual(persistedCalls, []);
+
+  // 3c) Drag volume 0.65 -> 0.6, then preset restore bumps generation and immediately unmounts DirectPlayer
+  // (e.g. 2x2 -> 1x1 or pure -> full) WITHOUT re-rendering DirectPlayer first
+  tree.props.onWheel({ deltaY: 100, preventDefault: () => {}, target: null });
+  t.mock.timers.tick(100);
+  currentGen = 5;
+  harness.unmount();
+  t.mock.timers.tick(500);
+  assert.deepEqual(persistedCalls, [], '卸载清理读取最新导航代次后，不得把旧槽位待提交音量冲刷写入新分组');
 });
