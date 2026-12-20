@@ -1129,8 +1129,7 @@ export const LivePane = memo(function LivePane({
       setDirectPlayError(null);
       setIsLoading(true);
     } else if (isCastSuspended && !isWebPane) {
-      // Live-Web 投屏挂起期间 <webview> 会被卸载，清空就绪态避免恢复本机同看时沿用过期 domReady。
-      lastWebTargetKeyRef.current = null;
+      // 投屏挂起会卸载 WebView。保留入口标识，避免恢复本机同看后把同房分组误判为换房。
       setDomReady(false);
       setIsLoading(Boolean(pane.url));
     }

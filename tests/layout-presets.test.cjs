@@ -1346,6 +1346,22 @@ test('PR#24 回归2：恢复相同网页时加载遮罩不卡死，仅在实际�
   webview.emit('dom-ready');
   tree = harness.render(LivePane, props, attachWebviewRef);
   assert.equal(collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length, 0);
+
+  // 2f) Restore the same room after the remounted webview has finished loading.
+  webview.emit('did-finish-load');
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  navGen++;
+  props = { ...props, pane: { ...props.pane } };
+  tree = harness.render(LivePane, props, attachWebviewRef);
+  assert.deepEqual(webview.loadCalls, []);
+  assert.equal(
+    collectElements(tree, (el) => el.props?.className === 'pane-loading-overlay').length,
+    0,
+    '恢复本机同看后再次打开同房分组不应重新显示加载遮罩'
+  );
+  props = { ...props, effectiveMuted: !props.effectiveMuted };
+  harness.render(LivePane, props, attachWebviewRef);
+  assert.equal(webview.mutedCalls.at(-1), props.effectiveMuted, 'WebView 应继续响应静音变化');
   harness.unmount();
 });
 
