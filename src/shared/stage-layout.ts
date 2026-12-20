@@ -1,5 +1,15 @@
-import { isValidLayoutMode, LAYOUT_CONFIGS } from './platforms';
-import type { AppSettings } from './types';
+import {
+  buildWebRoomId,
+  findMatchingLiveChannel,
+  formatWebUrlLabel,
+  getChannelPlatformMeta,
+  isLivePlatform,
+  isValidLayoutMode,
+  LAYOUT_CONFIGS,
+  normalizeWebDedupUrl,
+  parseLiveInput,
+} from './platforms';
+import type { AppSettings, Channel, PaneSlot } from './types';
 
 export const MAX_PANE_SLOTS = 4;
 export const MIN_STAGE_DOCK_SLOTS = 1;
@@ -118,5 +128,284 @@ export function resizeStageDockInSettings(
     dockOrder: syncStageDockOrder(prevDockOrder, nextVisibleCount, stageMainSlotIndex),
     nextVisibleCount,
     migratedSlots,
+  };
+}
+
+export interface LivePaneUrlSnapshot {
+  url?: string | null;
+  title?: string | null;
+}
+
+export function sanitizeLiveWebviewUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname || parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function applyLiveSnapshotToPane(
+  pane: PaneSlot,
+  snapshot?: LivePaneUrlSnapshot | null,
+  channels?: ReadonlyArray<Channel>
+): PaneSlot {
+  if (!pane.url || !snapshot) return pane;
+  const liveUrl = sanitizeLiveWebviewUrl(snapshot.url);
+  if (!liveUrl) return pane;
+
+  const rawTitle = typeof snapshot.title === 'string' ? snapshot.title.trim() : '';
+  const liveTitle = rawTitle && rawTitle.toLowerCase() !== 'about:blank' ? rawTitle : '';
+
+  if (pane.platform === 'web') {
+    const normInitial = normalizeWebDedupUrl(pane.url);
+    const normLive = normalizeWebDedupUrl(liveUrl);
+    if (normInitial && normLive && normInitial === normLive) {
+      return pane;
+    }
+    const matchedChannel = channels
+      ? findMatchingLiveChannel(channels, {
+          platform: 'web',
+          roomId: buildWebRoomId(liveUrl),
+          url: liveUrl,
+        })
+      : undefined;
+    return {
+      ...pane,
+      url: liveUrl,
+      platform: 'web',
+      channelId: matchedChannel?.id ?? null,
+      title: matchedChannel?.name || liveTitle || formatWebUrlLabel(liveUrl),
+    };
+  }
+
+  const initialParsed = parseLiveInput(pane.url, pane.platform ?? undefined);
+  const liveParsed = parseLiveInput(liveUrl);
+  const initialIsLiveRoom = Boolean(
+    initialParsed.ok && isLivePlatform(initialParsed.platform) && initialParsed.roomId !== 'home'
+  );
+  const liveIsLiveRoom = Boolean(
+    liveParsed.ok && isLivePlatform(liveParsed.platform) && liveParsed.roomId !== 'home'
+  );
+
+  if (liveIsLiveRoom && liveParsed.ok && isLivePlatform(liveParsed.platform)) {
+    const sameRoom = Boolean(
+      initialIsLiveRoom &&
+        initialParsed.ok &&
+        initialParsed.platform === liveParsed.platform &&
+        initialParsed.roomId.trim().toLowerCase() === liveParsed.roomId.trim().toLowerCase()
+    );
+    if (sameRoom) {
+      if (liveParsed.platform === 'xiaohongshu' && liveParsed.url !== pane.url) {
+        return { ...pane, url: liveParsed.url };
+      }
+      return pane;
+    }
+    const nextPlatform = liveParsed.platform;
+    const hasCustomPort = Boolean(new URL(liveUrl).port);
+    const nextUrl = hasCustomPort ? liveUrl : liveParsed.url;
+    const matchedChannel = channels
+      ? findMatchingLiveChannel(channels, {
+          platform: nextPlatform,
+          roomId: liveParsed.roomId,
+          url: nextUrl,
+        })
+      : undefined;
+    const fallbackTitle = `${getChannelPlatformMeta(nextPlatform).shortName} ${liveParsed.roomId}`;
+    return {
+      ...pane,
+      url: nextUrl,
+      platform: nextPlatform,
+      channelId: matchedChannel?.id ?? null,
+      title: matchedChannel?.name || liveTitle || fallbackTitle,
+      mode: 'full',
+      preferredQualityId: undefined,
+      preferredLineId: undefined,
+    };
+  }
+
+  const normInitial = normalizeWebDedupUrl(pane.url);
+  const normLive = normalizeWebDedupUrl(liveUrl);
+  if (normInitial && normLive && normInitial === normLive) {
+    return pane;
+  }
+
+  if (liveParsed.ok && isLivePlatform(liveParsed.platform) && liveParsed.roomId === 'home') {
+    const samePlaza = Boolean(
+      initialParsed.ok &&
+        initialParsed.platform === liveParsed.platform &&
+        initialParsed.roomId === 'home'
+    );
+    if (samePlaza) return pane;
+    const nextPlatform = liveParsed.platform;
+    const matchedChannel = channels
+      ? findMatchingLiveChannel(channels, {
+          platform: nextPlatform,
+          roomId: 'home',
+          url: liveParsed.url,
+        })
+      : undefined;
+    return {
+      ...pane,
+      url: liveUrl,
+      platform: nextPlatform,
+      channelId: matchedChannel?.id ?? null,
+      title:
+        matchedChannel?.name ||
+        liveTitle ||
+        liveParsed.suggestedName ||
+        getChannelPlatformMeta(nextPlatform).name,
+      preferredQualityId: undefined,
+      preferredLineId: undefined,
+    };
+  }
+
+  const matchedChannel =
+    channels && normLive
+      ? channels.find(
+          (ch) => ch.platform === pane.platform && normalizeWebDedupUrl(ch.url) === normLive
+        )
+      : undefined;
+  return {
+    ...pane,
+    url: liveUrl,
+    channelId: matchedChannel?.id ?? null,
+    title: matchedChannel?.name || liveTitle || formatWebUrlLabel(liveUrl),
+    preferredQualityId: undefined,
+    preferredLineId: undefined,
+  };
+}
+
+export interface LayoutChangeOptions {
+  activeSlotIndex?: number | null;
+  maximizedSlotIndex?: number | null;
+  fullscreenSlotIndex?: number | null;
+  slotLiveSnapshots?: Readonly<Partial<Record<number, LivePaneUrlSnapshot>>>;
+  channels?: ReadonlyArray<Channel>;
+}
+
+export function resolveSingleLayoutTargetSlot(
+  prev: Pick<AppSettings, 'layout' | 'stageDockCount' | 'stageMainSlotIndex' | 'panes'>,
+  options: LayoutChangeOptions = {}
+): number {
+  const prevVisibleCount = getVisibleSlotCount(prev);
+  const hasRoom = (slot: unknown): slot is number =>
+    isVisibleSlot(slot, prevVisibleCount) && Boolean(prev.panes[slot]?.url);
+
+  const candidates: Array<number | null | undefined> = [
+    options.fullscreenSlotIndex,
+    options.maximizedSlotIndex,
+    options.activeSlotIndex,
+    prev.layout === 'stage' ? resolveStageMainSlotIndex(prev) : null,
+  ];
+  for (const candidate of candidates) {
+    if (hasRoom(candidate)) return candidate;
+  }
+
+  const firstOccupied = prev.panes.slice(0, prevVisibleCount).find((pane) => Boolean(pane.url));
+  return firstOccupied?.slotIndex ?? 0;
+}
+
+export function changeLayoutInSettings(
+  prev: AppSettings,
+  layout: AppSettings['layout'],
+  options: LayoutChangeOptions = {}
+): {
+  settings: AppSettings;
+  nextVisibleCount: number;
+  migratedSlots: { from: number; to: number } | null;
+  nextActiveSlot: number;
+} {
+  if ((layout === '1x1' && prev.layout === '1x1') || (layout === 'stage' && prev.layout === 'stage')) {
+    const visibleCount = getVisibleSlotCount(prev);
+    return {
+      settings: prev,
+      nextVisibleCount: visibleCount,
+      migratedSlots: null,
+      nextActiveSlot: isVisibleSlot(options.activeSlotIndex, visibleCount) ? options.activeSlotIndex : 0,
+    };
+  }
+
+  if (layout === '1x1') {
+    const targetSlot = resolveSingleLayoutTargetSlot(prev, options);
+    let panes = prev.panes;
+    let soloSlotIndex = prev.soloSlotIndex;
+    let stageMainSlotIndex = prev.stageMainSlotIndex;
+    let migratedSlots: { from: number; to: number } | null = null;
+
+    if (targetSlot > 0 && prev.panes[targetSlot] && prev.panes[0]) {
+      panes = [...prev.panes];
+      const migratedTargetPane = applyLiveSnapshotToPane(
+        prev.panes[targetSlot],
+        options.slotLiveSnapshots?.[targetSlot],
+        options.channels
+      );
+      const migratedFirstPane = applyLiveSnapshotToPane(
+        prev.panes[0],
+        options.slotLiveSnapshots?.[0],
+        options.channels
+      );
+      panes[0] = { ...migratedTargetPane, slotIndex: 0 };
+      panes[targetSlot] = { ...migratedFirstPane, slotIndex: targetSlot };
+      migratedSlots = { from: targetSlot, to: 0 };
+      soloSlotIndex = soloSlotIndex === targetSlot ? 0 : null;
+      if (stageMainSlotIndex === targetSlot) stageMainSlotIndex = 0;
+      else if (stageMainSlotIndex === 0) stageMainSlotIndex = targetSlot;
+    } else if (soloSlotIndex !== null && soloSlotIndex >= 1) {
+      soloSlotIndex = null;
+    }
+
+    return {
+      settings: {
+        ...prev,
+        layout,
+        panes,
+        soloSlotIndex,
+        ...(stageMainSlotIndex !== undefined ? { stageMainSlotIndex } : {}),
+        splitRatios: { col: 50, row: 50 },
+      },
+      nextVisibleCount: 1,
+      migratedSlots,
+      nextActiveSlot: 0,
+    };
+  }
+
+  const next: AppSettings = { ...prev, layout };
+  if (layout === 'stage') {
+    next.stageDockCount = clampStageDockCount(prev.stageDockCount);
+  }
+  const nextVisibleCount = getVisibleSlotCount(next);
+  if (next.soloSlotIndex !== null && next.soloSlotIndex >= nextVisibleCount) {
+    next.soloSlotIndex = null;
+  }
+
+  if (layout === 'stage') {
+    const activeSlot = options.activeSlotIndex;
+    next.stageMainSlotIndex = isVisibleSlot(activeSlot, nextVisibleCount) && prev.panes[activeSlot]?.url
+      ? activeSlot
+      : resolveStageMainSlotIndex(next);
+    next.splitRatios = { col: prev.splitRatios?.col ?? 50, row: DEFAULT_STAGE_ROW_RATIO };
+    return {
+      settings: next,
+      nextVisibleCount,
+      migratedSlots: null,
+      nextActiveSlot: isVisibleSlot(activeSlot, nextVisibleCount) ? activeSlot : next.stageMainSlotIndex,
+    };
+  }
+
+  next.splitRatios =
+    layout === '1+2'
+      ? { col: 64, row: prev.layout === 'stage' ? 50 : prev.splitRatios?.row ?? 50 }
+      : { col: 50, row: 50 };
+  return {
+    settings: next,
+    nextVisibleCount,
+    migratedSlots: null,
+    nextActiveSlot: isVisibleSlot(options.activeSlotIndex, nextVisibleCount) ? options.activeSlotIndex : 0,
   };
 }
