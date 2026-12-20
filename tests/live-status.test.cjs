@@ -331,3 +331,154 @@ test('投屏与平板 WebSocket 发送背压：超 256 KiB 丢弃弹幕批次，
   assert.equal(padTerminated, true);
   pad.shutdown();
 });
+
+test('斗鱼与小红书可直连播放的轮播房保持 replay 状态，不误变为 live 或 offline', async () => {
+  const douyuSession = { cookies: { get: async () => [] } };
+  const douyuPlayable = room('douyu', '88011');
+  const douyuPlayableT = transport((url) => {
+    if (url.pathname === '/betard/88011') {
+      return { room: { room_id: 88011, show_status: 1, videoLoop: 1, nickname: '斗鱼轮播主播', room_name: '精彩回放' } };
+    }
+    if (url.pathname === '/swf_api/homeH5Enc') {
+      return { data: { room88011: 'function ub98484234(rid) { return "signedRid=" + rid; }' } };
+    }
+    if (url.pathname === '/lapi/live/getH5Play/88011') {
+      return { error: 0, data: { rtmp_url: 'https://stream.example.test/live', rtmp_live: '88011.flv', rate: 0 } };
+    }
+    assert.fail(`未预期的斗鱼请求 ${url.href}`);
+  });
+
+  const initialStatuses = await checkLiveStatuses([douyuPlayable], douyuPlayableT.options);
+  assert.equal(initialStatuses[douyuPlayable.id].status, 'replay');
+
+  const coordinator = new LiveStatusCoordinator(async () => initialStatuses, () => {});
+  coordinator.setChannels([douyuPlayable], false);
+  await coordinator.refresh([douyuPlayable.id]);
+  assert.equal(coordinator.getSnapshot().statuses[douyuPlayable.id].status, 'replay');
+
+  const binding = { ...douyuPlayable, channelId: douyuPlayable.id, expectedUrl: douyuPlayable.url };
+  const observation = coordinator.capturePlayerObservation(binding);
+  const playableStream = await resolveDirectStream(douyuPlayable, douyuSession, douyuPlayableT.options);
+  assert.equal(playableStream.ok, true);
+  assert.equal(playableStream.status, 'replay');
+  assert.equal(playableStream.flvUrl, 'https://stream.example.test/live/88011.flv');
+
+  coordinator.reportPlayerStatus({
+    ...binding,
+    observation,
+    status: playableStream.status,
+    title: playableStream.title,
+    anchorName: playableStream.anchorName,
+  });
+  assert.equal(coordinator.getSnapshot().statuses[douyuPlayable.id].status, 'replay');
+
+  const douyuUnplayable = room('douyu', '88012');
+  const douyuUnplayableT = transport((url) => {
+    if (url.pathname === '/betard/88012') {
+      return { room: { room_id: 88012, show_status: '1', videoLoop: '1', nickname: '斗鱼离线轮播', room_name: '录播中' } };
+    }
+    if (url.pathname === '/swf_api/homeH5Enc') {
+      return { data: { room88012: 'function ub98484234(rid) { return "signedRid=" + rid; }' } };
+    }
+    if (url.pathname === '/lapi/live/getH5Play/88012') {
+      return { error: -5, msg: '房间未开播' };
+    }
+    assert.fail(`未预期的斗鱼请求 ${url.href}`);
+  });
+  const unplayableStream = await resolveDirectStream(douyuUnplayable, douyuSession, douyuUnplayableT.options);
+  assert.equal(unplayableStream.ok, false);
+  assert.equal(unplayableStream.status, 'replay');
+  assert.match(unplayableStream.error || '', /轮播/);
+
+  const xhsRoomId = '570576144839352150';
+  const xhsRoom = {
+    id: `xiaohongshu${xhsRoomId}`,
+    platform: 'xiaohongshu',
+    roomId: xhsRoomId,
+    url: `https://www.xiaohongshu.com/livestream/${xhsRoomId}`,
+  };
+  const xhsT = transport(() => {
+    const state = {
+      liveStream: {
+        liveStatus: 'success',
+        roomData: {
+          hostInfo: { nickName: '小红书轮播' },
+          roomInfo: {
+            status: 2,
+            roomId: xhsRoomId,
+            roomTitle: '【重播】精选回放',
+            pullConfig: JSON.stringify({
+              h264: [{ quality_type: 'HD', quality_name: '原画', master_url: `https://live-source-play.xhscdn.com/live/${xhsRoomId}.flv` }],
+            }),
+          },
+        },
+      },
+    };
+    return new Response(`<script>window.__INITIAL_STATE__=${JSON.stringify(state)}</script>`, { status: 200 });
+  });
+  const xhsStream = await resolveDirectStream(xhsRoom, {}, xhsT.options);
+  assert.equal(xhsStream.ok, true);
+  assert.equal(xhsStream.status, 'replay');
+  assert.equal(xhsStream.flvUrl, `https://live-source-play.xhscdn.com/live/${xhsRoomId}.flv`);
+});
+
+test('平板端对可播放的 replay 流正常放行播放，对不可播放的 replay 仍提示轮播离线', async (t) => {
+  const { EventEmitter } = require('node:events');
+  const { PadSessionController } = require('../dist-electron/main/pad-session.js');
+  const { CastStreamProxy } = require('../dist-electron/main/cast-stream-proxy.js');
+  const proxy = new CastStreamProxy();
+  let mode = 'playable';
+  const controller = new PadSessionController({
+    streamProxy: proxy,
+    getPersistedState: () => ({ channels: [], settings: { panes: [] } }),
+    getLiveStatuses: () => ({}),
+    getAuthSummary: async () => ({}),
+    resolveStream: async (req) => mode === 'playable'
+      ? {
+          ok: true, platform: req.platform, roomId: req.roomId, status: 'replay',
+          title: '斗鱼轮播', flvUrl: 'https://stream.example.test/live/88011.flv',
+          referer: 'https://www.douyu.com/88011', qualities: [], lines: [],
+        }
+      : {
+          ok: false, platform: req.platform, roomId: req.roomId, status: 'replay',
+          title: '虎牙轮播', referer: 'https://www.huya.com/88002', qualities: [], lines: [],
+          error: '主播当前正在轮播，可切换网页模式观看',
+        },
+    acquireDanmaku: () => {},
+    releaseDanmaku: () => {},
+  });
+  t.after(() => controller.shutdown());
+
+  const frames = [];
+  const ws = Object.assign(new EventEmitter(), {
+    readyState: 1,
+    send(data) { frames.push(JSON.parse(data)); },
+    close() {},
+    terminate() {},
+    ping() {},
+  });
+  const session = controller.attach('pad-replay', ws);
+  await session.message({
+    type: 'PAD_HELLO', mode: 'connect',
+    codecs: { flvMse: true, hlsJs: true, nativeHls: false, mseHevc: false, mseAv1: false },
+  });
+
+  await session.message({
+    type: 'PAD_OPEN_SLOT', slotIndex: 0, cmdId: 'open-playable',
+    playRef: { kind: 'room', platform: 'douyu', roomId: '88011' },
+  });
+  const playableFrame = frames.findLast((f) => f.type === 'PAD_SLOT_STREAM')?.stream;
+  assert.equal(playableFrame.status, 'live');
+  assert.ok(playableFrame.flvProxyUrl);
+  assert.equal(playableFrame.error, undefined);
+
+  mode = 'unplayable';
+  await session.message({
+    type: 'PAD_OPEN_SLOT', slotIndex: 0, cmdId: 'open-unplayable',
+    playRef: { kind: 'room', platform: 'huya', roomId: '88002' },
+  });
+  const unplayableFrame = frames.findLast((f) => f.type === 'PAD_SLOT_STREAM')?.stream;
+  assert.equal(unplayableFrame.status, 'offline');
+  assert.equal(unplayableFrame.flvProxyUrl, undefined);
+  assert.equal(unplayableFrame.error, '主播当前正在轮播');
+});

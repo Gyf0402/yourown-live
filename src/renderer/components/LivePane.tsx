@@ -1231,9 +1231,11 @@ export const LivePane = memo(function LivePane({
       !playbackSuspended &&
       !isLoading &&
       Boolean(pane.url) &&
-      (Boolean(directPlayError) || (directStream !== null && !directStream.ok)) &&
-      directStream?.status !== 'offline' &&
-      directStream?.status !== 'replay';
+      (Boolean(directPlayError) ||
+        (directStream !== null &&
+          !directStream.ok &&
+          directStream.status !== 'offline' &&
+          directStream.status !== 'replay'));
     if (!isErrorState) return;
 
     const timer = window.setTimeout(() => {
@@ -3581,9 +3583,9 @@ export const LivePane = memo(function LivePane({
               <div className="direct-status-wrap">
                 <div className="direct-status-card">
                   <div className="pane-empty-title">
-                    {directStream?.status === 'offline'
+                    {!directStream?.ok && directStream?.status === 'offline'
                       ? `${directStream.anchorName ? `${directStream.anchorName} · ` : ''}暂未开播`
-                      : directStream?.status === 'replay'
+                      : !directStream?.ok && directStream?.status === 'replay'
                         ? `${directStream.anchorName ? `${directStream.anchorName} · ` : ''}正在轮播`
                         : '直连拉流暂未成功'}
                   </div>
