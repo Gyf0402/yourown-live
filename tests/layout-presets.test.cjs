@@ -1,12 +1,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { mergeCastRemoteSettings, VersionedStateAuthority } = require('../dist-electron/shared/cast-command.js');
+const { mergeCastRemoteSettings, VersionedStateAuthority, isSameRemoteStreamTarget } = require('../dist-electron/shared/cast-command.js');
 const { buildCanonicalUrl, buildWebRoomId, isSafeChannelId } = require('../dist-electron/shared/platforms.js');
 const {
   MAX_LAYOUT_PRESETS, MAX_LAYOUT_PRESET_NAME_LENGTH, LAYOUT_PRESET_VERSION,
   applyImportedLayoutPresets, buildLayoutPresetPlan, captureLayoutPreset, deleteLayoutPreset, matchesLayoutPreset,
   mergeImportedLayoutPresets, normalizeLayoutPresetName, renameLayoutPreset, resolvePresetSlot,
-  sanitizeLayoutPresets, sanitizeLayoutPresetsRevision, suggestLayoutPresetName,
+  sanitizeLayoutPresets, sanitizeLayoutPresetsRevision, suggestLayoutPresetName, normalizeWebZoom,
   summarizeLayoutPreset, upsertLayoutPreset, validateLayoutPresetName,
 } = require('../dist-electron/shared/layout-presets.js');
 
@@ -311,7 +311,7 @@ test('损坏分组和无效槽位独立降级，限制长度并修正导播台�
   assert.equal(normal.slots[0].url, b.url);
   assert.equal(normal.slots[0].volume, 1);
   assert.equal(normal.slots[1], null);
-  assert.equal(normal.slots[2].webZoom, 3);
+  assert.equal(normal.slots[2].webZoom, 1.5);
   assert.equal(normal.slots[2].webUserAgentMode, undefined);
   assert.equal(normal.slots[3], null);
   assert.equal(large.splitRatios.row, 85);
@@ -542,10 +542,14 @@ test('审计回归：畸形频道不抛错、重名自动去重、保留路径�
   assert.notEqual(dupSanitized[0].name.toLowerCase(), dupSanitized[1].name.toLowerCase());
   assert.equal(validateLayoutPresetName(dupSanitized[0].name, dupSanitized, dupSanitized[0].id).ok, true);
   assert.equal(validateLayoutPresetName(dupSanitized[1].name, dupSanitized, dupSanitized[1].id).ok, true);
+  const duplicateIds = sanitizeLayoutPresets([{ ...preset, id: 'stable-id' }, { ...preset, id: 'stable-id' }]);
+  assert.equal(duplicateIds.length, 2);
+  assert.notEqual(duplicateIds[0].id, duplicateIds[1].id);
 
   // F-03: 斗鱼保留路径词 directory/topic 不能被当成合法直播间房号放行，但有效房号与直播广场仍可放行
   assert.equal(sanitizeLayoutPresets([{ version: 1, name: '坏斗鱼1', layout: '1x1', slots: [{ platform: 'douyu', roomId: 'directory' }] }]).length, 0);
   assert.equal(sanitizeLayoutPresets([{ version: 1, name: '坏斗鱼2', layout: '1x1', slots: [{ platform: 'douyu', roomId: 'topic' }] }]).length, 0);
+  assert.equal(sanitizeLayoutPresets([{ ...preset, slots: [{ ...preset.slots[0], roomId: 'directory', url: 'https://www.douyu.com/?rid=directory' }] }]).length, 0);
   assert.equal(sanitizeLayoutPresets([{ version: 1, name: '小红书广场', layout: '1x1', slots: [{ platform: 'xiaohongshu', roomId: 'home' }] }]).length, 1);
 
   // F-06: 小红书同场次收藏缺少 xsec_token 时，保留快照中的有效签名链接
@@ -578,4 +582,81 @@ test('审计回归：畸形频道不抛错、重名自动去重、保留路径�
     if (cmd.type === 'toggle-mute') assert.equal(merged.panes[0].muted, true);
     if (cmd.type === 'toggle-danmaku') assert.equal(merged.panes[0].danmakuEnabled, false);
   }
+});
+
+test('审计回归：播放目标比较、网页规范化与 webZoom 边界', () => {
+  assert.equal(isSameRemoteStreamTarget({ mode: 'pure', platform: 'huya', url: 'https://www.huya.com/200?a=1' }, { mode: 'pure', platform: 'huya', url: b.url }), true);
+  assert.equal(isSameRemoteStreamTarget({ mode: 'full', platform: 'huya', url: b.url }, { mode: 'pure', platform: 'huya', url: b.url }), false);
+  assert.equal(isSameRemoteStreamTarget({ mode: 'pure', platform: 'huya', url: b.url }, { mode: 'pure', platform: 'huya', url: c.url }), false);
+  assert.equal(isSameRemoteStreamTarget({ mode: 'pure', platform: 'web', url: 'https://EXAMPLE.test/' }, { mode: 'pure', platform: 'web', url: 'https://example.test' }), true);
+  assert.equal(isSameRemoteStreamTarget({ mode: 'pure', platform: 'web', url: 'https://example.test/?a=1' }, { mode: 'pure', platform: 'web', url: 'https://example.test/?a=2' }), false);
+  assert.equal(isSameRemoteStreamTarget({ mode: 'pure', platform: 'web', url: '' }, { mode: 'pure', platform: 'web', url: 'https://example.test' }), false);
+  assert.equal(normalizeWebZoom('auto'), 'auto');
+  assert.equal(normalizeWebZoom(0), 0.35);
+  assert.equal(normalizeWebZoom(0.376), 0.4);
+  assert.equal(normalizeWebZoom(99), 1.5);
+  assert.equal(normalizeWebZoom(NaN), undefined);
+});
+
+test('审计回归：签名 token、导入 hostId 和修订号饱和保护', () => {
+  const hostId = '6ad62b400000000005007c00';
+  const roomId = '570501740524334550';
+  const signed = `${buildCanonicalUrl('xiaohongshu', roomId)}?xsec_token=valid_sig`;
+  const unsigned = `${buildCanonicalUrl('xiaohongshu', roomId)}?xsec_token=%20`;
+  const xhs = { ...a, id: 'xhs-new', platform: 'xiaohongshu', roomId, url: buildCanonicalUrl('xiaohongshu', roomId), hostId };
+  const snap = { ...capture(settings([{ ...xhs, url: signed }], { layout: '1x1' }), { channels: [] }), name: '签名组' };
+  const imported = mergeImportedLayoutPresets([], [snap], [xhs]);
+  assert.equal(imported.presets[0].slots[0].channelId, xhs.id);
+  assert.equal(imported.presets[0].slots[0].hostId, hostId);
+  const noHostChannel = { ...xhs, id: 'xhs-no-host', hostId: undefined };
+  const staleHost = { ...snap, slots: [{ ...snap.slots[0], hostId: 'stale-host' }] };
+  const rebound = mergeImportedLayoutPresets([], [staleHost], [noHostChannel]);
+  assert.equal(rebound.presets[0].slots[0].channelId, noHostChannel.id);
+  assert.equal(rebound.presets[0].slots[0].hostId, undefined);
+  const sameSigned = mergeImportedLayoutPresets([], [snap, { ...snap, id: 'same-signature', name: '另名' }], [xhs]);
+  assert.equal(sameSigned.added, 1);
+  const differentSigned = mergeImportedLayoutPresets([], [snap, { ...snap, id: 'different-signature', name: '另名', slots: [{ ...snap.slots[0], url: `${buildCanonicalUrl('xiaohongshu', roomId)}?xsec_token=other_sig` }] }], []);
+  assert.equal(differentSigned.added, 2);
+  const blank = { ...snap, name: '空签名', slots: [{ ...snap.slots[0], url: unsigned }] };
+  assert.equal(resolvePresetSlot(blank.slots[0], [xhs]).url, xhs.url);
+  assert.equal(sanitizeLayoutPresetsRevision(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER - 1024);
+  const saturated = upsertLayoutPreset(settings([], { layoutPresetsRevision: Number.MAX_SAFE_INTEGER }), capture(settings([b]), { name: '饱和' }));
+  assert.equal(saturated.layoutPresetsRevision, Number.MAX_SAFE_INTEGER - 1023);
+});
+
+test('审计回归：select-channel 不覆盖桌面局部偏好，toggle-mute 保护 solo', () => {
+  const initial = settings([a], { layout: '1x1', soloSlotIndex: 0 });
+  const auth = new VersionedStateAuthority({ channels: [a, b], settings: initial });
+  const prior = auth.getState();
+  auth.applyRemoteCommand({ type: 'select-channel', slotIndex: 0, channelId: b.id });
+  const stale = { ...prior, settings: { ...prior.settings, panes: prior.settings.panes.map((p, i) => i === 0 ? ({ ...p, volume: 0.23, muted: true, mode: 'full', danmakuEnabled: false }) : p) } };
+  const merged = auth.acceptDesktopSnapshot(stale).state.settings;
+  assert.equal(merged.panes[0].url, b.url);
+  assert.equal(merged.panes[0].volume, 0.23);
+  assert.equal(merged.panes[0].muted, true);
+  assert.equal(merged.panes[0].mode, 'full');
+  const soloAuth = new VersionedStateAuthority({ channels: [a], settings: settings([a], { layout: '1x1', soloSlotIndex: 0 }) });
+  const soloPrior = soloAuth.getState();
+  soloAuth.applyRemoteCommand({ type: 'toggle-mute', slotIndex: 0 });
+  const soloMerged = soloAuth.acceptDesktopSnapshot(soloPrior).state.settings;
+  assert.equal(soloMerged.soloSlotIndex, null);
+});
+
+test('审计回归：full 模式同场签名 URL 保持 webview 连续，实际 URL 变化不保留线路', () => {
+  const hostId = '6ad62b400000000005007c00';
+  const roomId = '570501740524334550';
+  const currentUrl = `${buildCanonicalUrl('xiaohongshu', roomId)}?xsec_token=current_sig`;
+  const xhs = { ...a, id: 'xhs-full', platform: 'xiaohongshu', roomId, url: buildCanonicalUrl('xiaohongshu', roomId), hostId };
+  const current = settings([{ ...xhs, url: currentUrl }], { layout: '1x1' });
+  current.panes[0].mode = 'full';
+  current.panes[0].preferredLineId = 'line-old';
+  const preset = capture(settings([{ ...xhs, url: buildCanonicalUrl('xiaohongshu', roomId) }], { layout: '1x1' }), { channels: [] });
+  preset.slots[0].mode = 'full';
+  const restored = buildLayoutPresetPlan({ currentSettings: current, currentStageDockOrder: [], preset, channels: [xhs] });
+  assert.equal(restored.settings.panes[0].url, currentUrl);
+  assert.deepEqual(restored.preservedPlaybackSlots, [0]);
+  preset.slots[0].url = `${buildCanonicalUrl('xiaohongshu', '570501740524334551')}?xsec_token=other`;
+  preset.slots[0].roomId = '570501740524334551';
+  const changed = buildLayoutPresetPlan({ currentSettings: current, currentStageDockOrder: [], preset, channels: [] });
+  assert.equal(changed.preservedPlaybackSlots.includes(0), false);
 });

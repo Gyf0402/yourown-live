@@ -888,6 +888,7 @@ export const LivePane = memo(function LivePane({
     return () => window.clearTimeout(timer);
   }, [mountReady, pane.slotIndex]);
 
+  const navigationGeneration = getPaneNavigationGeneration(pane.slotIndex);
   // Reset transient state when URL changes (preserving active direct playback when only query/alias changed for the same room!)
   useEffect(() => {
     const nextDirectKey =
@@ -948,18 +949,27 @@ export const LivePane = memo(function LivePane({
       retryTimerRef.current = null;
     }
     stopMediaWatchTracking();
-  }, [pane.url, stopMediaWatchTracking]);
+  }, [pane.url, useDirectStream, pane.platform, navigationGeneration, stopMediaWatchTracking]);
 
-  const navigationGeneration = getPaneNavigationGeneration(pane.slotIndex);
   const previousNavigation = useRef({ generation: navigationGeneration, url: pane.url });
+  const quickResolveReqRef = useRef(0);
+  const pendingEntryRestoreRef = useRef<{ generation: number; url: string } | null>(null);
   useEffect(() => {
     const previous = previousNavigation.current;
     previousNavigation.current = { generation: navigationGeneration, url: pane.url };
     if (previous.generation === navigationGeneration) return;
+    quickResolveReqRef.current += 1;
+    setQuickResolving(false);
     setQuickError(null);
     setQuickPendingRoomId(null);
     // 分组保存的是入口地址。若网页内部已跳转而入口没变，React 不会重新设置 webview 的 src。
-    if (!pane.url || pane.url !== previous.url || useDirectStream || !domReady) return;
+    setWebUaResume(null);
+    if (!pane.url || pane.url !== previous.url || useDirectStream) {
+      pendingEntryRestoreRef.current = null;
+      return;
+    }
+    pendingEntryRestoreRef.current = { generation: navigationGeneration, url: pane.url };
+    if (!domReady) return;
     const guest = webviewRef.current;
     if (!guest) return;
     try {
@@ -974,10 +984,25 @@ export const LivePane = memo(function LivePane({
       } else {
         void guest.loadURL(pane.url).catch(() => {});
       }
+      pendingEntryRestoreRef.current = null;
     } catch {
       // 网页切换过程中旧 webview 可能已经卸载。
     }
   }, [navigationGeneration, pane.url, useDirectStream, domReady, isWebPane, webUaResume, parsedTarget]);
+  useEffect(() => {
+    const pending = pendingEntryRestoreRef.current;
+    if (!pending || !domReady || useDirectStream || pending.generation !== navigationGeneration ||
+        pending.url !== pane.url || !webviewRef.current) return;
+    pendingEntryRestoreRef.current = null;
+    try {
+      const current = webviewRef.current.getURL();
+      if (current && current !== new URL(pane.url || '').href) {
+        void webviewRef.current.loadURL(pane.url || '').catch(() => {});
+      }
+    } catch {
+      // Ignore a webview which is being replaced.
+    }
+  }, [domReady, navigationGeneration, pane.url, useDirectStream]);
 
   useEffect(() => {
     if (!useDirectStream) {
@@ -1167,7 +1192,7 @@ export const LivePane = memo(function LivePane({
       lineId: directLineId, autoHighestQuality, supportsHevc,
     };
   }, [useDirectStream, parsedTarget?.platform, parsedTarget?.roomId, directQualityId, directLineId,
-    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended]);
+    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended, navigationGeneration]);
   const resolvedRequest = useRef<{ request: DirectStreamRequest; previewHeight?: number } | null>(null);
 
   useEffect(() => {
@@ -1189,8 +1214,10 @@ export const LivePane = memo(function LivePane({
       if (cancelled || !expectedUrl || slotIndex !== pane.slotIndex) return;
       const target = parseLiveInput(expectedUrl, binding.platform ?? undefined);
       if (!target.ok || target.roomId !== parsedTarget.roomId || target.platform !== parsedTarget.platform) return;
-      const navigationGeneration = getPaneNavigationGeneration(slotIndex);
-      const isCurrentPlayback = () => !cancelled && matchesPanePlayback(paneBindingRef.current, binding);
+      const requestNavigationGeneration = getPaneNavigationGeneration(slotIndex);
+      const isCurrentPlayback = () => !cancelled &&
+        getPaneNavigationGeneration(slotIndex) === requestNavigationGeneration &&
+        matchesPanePlayback(paneBindingRef.current, binding);
       void window.livehub
         .resolveStream({
           ...streamRequest,
@@ -1225,7 +1252,7 @@ export const LivePane = memo(function LivePane({
             : res.qualities || [];
           setStreamOptions({ qualities: effectiveQualities, lines: res.lines || [] });
           const stillBound = paneBindingRef.current === binding &&
-            getPaneNavigationGeneration(slotIndex) === navigationGeneration;
+            getPaneNavigationGeneration(slotIndex) === requestNavigationGeneration;
           if (stillBound && (res.anchorName || res.title)) {
             const displayTitle = res.anchorName
               ? res.title && res.title !== res.anchorName
@@ -1242,7 +1269,7 @@ export const LivePane = memo(function LivePane({
               channelId: binding.channelId,
               expectedUrl,
               slotIndex,
-              navigationGeneration,
+              navigationGeneration: requestNavigationGeneration,
               platform: parsedTarget.platform,
               roomId: parsedTarget.roomId,
             }, res);
@@ -1322,7 +1349,7 @@ export const LivePane = memo(function LivePane({
   // Attach Electron webview lifecycle & IPC listeners (both live Web mode and Free-Web mode)
   useEffect(() => {
     const el = webviewRef.current;
-    if (useDirectStream || !el || !pane.url || !mountReady) return;
+    if (isCastSuspended || useDirectStream || !el || !pane.url || !mountReady) return;
     if (!isWebPane && !webviewPreloadPath) return;
 
     const pendingTimers = new Set<number>();
@@ -1692,7 +1719,7 @@ export const LivePane = memo(function LivePane({
       el.removeEventListener('leave-html-full-screen', handleLeaveHtmlFullscreen);
       el.removeEventListener('ipc-message', handleIpcMessage);
     };
-  }, [useDirectStream, isWebPane, pane.url, pane.slotIndex, webviewPreloadPath, mountReady, webUaMode]);
+  }, [isCastSuspended, useDirectStream, isWebPane, pane.url, pane.slotIndex, webviewPreloadPath, mountReady, webUaMode]);
 
   // Keep adaptive/manual zoom factor synced smoothly (debounced during auto-resize to prevent OOPIF thrashing)
   useEffect(() => {
@@ -1787,6 +1814,7 @@ export const LivePane = memo(function LivePane({
           (syncRes.platform === 'xiaohongshu' && syncRes.roomId !== 'home')) &&
         typeof window.livehub?.resolveLiveInput === 'function';
       if (needsEnrich) {
+        const reqId = ++quickResolveReqRef.current;
         setQuickResolving(true);
         setQuickError(
           syncRes.platform === 'douyu' ? '正在解析斗鱼真实房间号...' : '正在获取小红书直播间信息...'
@@ -1794,7 +1822,7 @@ export const LivePane = memo(function LivePane({
         try {
           const navGen = getPaneNavigationGeneration(pane.slotIndex);
           const resolved = await window.livehub.resolveLiveInput(quickInput);
-          if (getPaneNavigationGeneration(pane.slotIndex) !== navGen) return;
+          if (getPaneNavigationGeneration(pane.slotIndex) !== navGen || quickResolveReqRef.current !== reqId) return;
           if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
             setQuickError(null);
             setQuickPendingRoomId(null);
@@ -1810,7 +1838,7 @@ export const LivePane = memo(function LivePane({
             return;
           }
         } finally {
-          setQuickResolving(false);
+          if (quickResolveReqRef.current === reqId) setQuickResolving(false);
         }
       }
       setQuickError(null);
@@ -1830,12 +1858,13 @@ export const LivePane = memo(function LivePane({
     }
 
     if (syncRes.needsShortResolve && window.livehub?.resolveLiveInput) {
+      const reqId = ++quickResolveReqRef.current;
       setQuickResolving(true);
       setQuickError(syncRes.reason);
       try {
         const navGen = getPaneNavigationGeneration(pane.slotIndex);
         const resolved = await window.livehub.resolveLiveInput(quickInput);
-        if (getPaneNavigationGeneration(pane.slotIndex) !== navGen) return;
+        if (getPaneNavigationGeneration(pane.slotIndex) !== navGen || quickResolveReqRef.current !== reqId) return;
         if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
           setQuickError(null);
           setQuickPendingRoomId(null);
@@ -1857,7 +1886,7 @@ export const LivePane = memo(function LivePane({
         }
         setQuickError(resolved.reason || '无法识别该链接');
       } finally {
-        setQuickResolving(false);
+        if (quickResolveReqRef.current === reqId) setQuickResolving(false);
       }
       return;
     }
@@ -1884,6 +1913,7 @@ export const LivePane = memo(function LivePane({
       (platform === 'douyu' || platform === 'xiaohongshu') &&
       typeof window.livehub?.resolveLiveInput === 'function'
     ) {
+      const reqId = ++quickResolveReqRef.current;
       setQuickResolving(true);
       setQuickError(
         platform === 'douyu' ? '正在解析斗鱼真实房间号...' : '正在获取小红书直播间信息...'
@@ -1891,7 +1921,7 @@ export const LivePane = memo(function LivePane({
       try {
         const navGen = getPaneNavigationGeneration(pane.slotIndex);
         const resolved = await window.livehub.resolveLiveInput(quickPendingRoomId, platform);
-        if (getPaneNavigationGeneration(pane.slotIndex) !== navGen) return;
+        if (getPaneNavigationGeneration(pane.slotIndex) !== navGen || quickResolveReqRef.current !== reqId) return;
         if (resolved.ok && resolved.platform && resolved.roomId && resolved.url) {
           setQuickError(null);
           setQuickPendingRoomId(null);
@@ -1907,7 +1937,7 @@ export const LivePane = memo(function LivePane({
           return;
         }
       } finally {
-        setQuickResolving(false);
+        if (quickResolveReqRef.current === reqId) setQuickResolving(false);
       }
     }
     const res = parseLiveInput(quickPendingRoomId, platform);
@@ -3156,6 +3186,7 @@ export const LivePane = memo(function LivePane({
               isObscured={isObscured}
               isPriorityPane={isMiniTarget || isActive || isMaximized || isPlayerFullscreen || !canMaximize}
               suspended={playbackSuspended}
+              navigationGeneration={navigationGeneration}
               onUserPausedChange={setUserPaused}
               reloadToken={directStreamSeq}
               fallbackResetToken={fallbackResetSeq}

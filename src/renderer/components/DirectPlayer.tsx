@@ -212,6 +212,7 @@ interface DirectPlayerProps {
   isPriorityPane?: boolean;
   suspended?: boolean;
   reloadToken: number;
+  navigationGeneration?: number;
   fallbackResetToken?: number;
   danmakuEnabled?: boolean;
   danmakuArea?: DanmakuArea;
@@ -364,6 +365,7 @@ export function DirectPlayer({
   onStats,
   onPlaybackSample,
   onError,
+  navigationGeneration,
 }: DirectPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -459,6 +461,7 @@ export function DirectPlayer({
     miniMode: boolean;
     slotIndex: number;
     commit: ((volume: number) => void) | undefined;
+    navigationGeneration?: number;
   } | null>(null);
   const miniModeRef = useRef(miniMode);
   miniModeRef.current = miniMode;
@@ -496,6 +499,18 @@ export function DirectPlayer({
   onChangeVolumeRef.current = onChangeVolume;
 
   const prevVolumeScopeRef = useRef({ miniMode, slotIndex });
+  const navigationGenerationRef = useRef(navigationGeneration);
+  // Keep the ref current during render so an unmount cleanup cannot flush a commit from a prior navigation.
+  navigationGenerationRef.current = navigationGeneration;
+  useEffect(() => {
+    if (navigationGenerationRef.current === navigationGeneration) return;
+    navigationGenerationRef.current = navigationGeneration;
+    if (volumeCommitTimerRef.current !== null) {
+      window.clearTimeout(volumeCommitTimerRef.current);
+      volumeCommitTimerRef.current = null;
+    }
+    pendingVolumeCommitRef.current = null;
+  }, [navigationGeneration]);
   useEffect(() => {
     const scopeChanged =
       prevVolumeScopeRef.current.miniMode !== miniMode ||
@@ -532,7 +547,8 @@ export function DirectPlayer({
     if (
       pending &&
       pending.miniMode === miniModeRef.current &&
-      pending.slotIndex === slotIndexRef.current
+      pending.slotIndex === slotIndexRef.current &&
+      pending.navigationGeneration === navigationGenerationRef.current
     ) {
       pending.commit?.(pending.value);
     }
@@ -564,6 +580,7 @@ export function DirectPlayer({
       miniMode: capturedMini,
       slotIndex: capturedSlot,
       commit: capturedCommit,
+      navigationGeneration: navigationGenerationRef.current,
     };
     if (volumeCommitTimerRef.current !== null) {
       window.clearTimeout(volumeCommitTimerRef.current);
@@ -575,7 +592,8 @@ export function DirectPlayer({
       if (
         pending &&
         pending.miniMode === miniModeRef.current &&
-        pending.slotIndex === slotIndexRef.current
+        pending.slotIndex === slotIndexRef.current &&
+        pending.navigationGeneration === navigationGenerationRef.current
       ) {
         pending.commit?.(pending.value);
       }
@@ -1286,7 +1304,9 @@ export function DirectPlayer({
     const instance = {};
     mediaInstanceRef.current = instance;
     let disposed = false;
-    const isCurrent = () => !disposed && latestEpochRef.current === mediaEpoch;
+    const playerNavigationGeneration = navigationGeneration;
+    const isCurrent = () => !disposed && latestEpochRef.current === mediaEpoch &&
+      navigationGenerationRef.current === playerNavigationGeneration;
     const applyAudio = () => {
       video.muted = mutedRef.current || (padMode && autoplayBlockedRef.current && unlockingInstanceRef.current !== instance);
       if (canControlVolume) video.volume = volumeRef.current;
@@ -2129,6 +2149,7 @@ export function DirectPlayer({
     streamCodec,
     canControlVolume,
     mediaEpoch,
+    navigationGeneration,
     updateAutoplayBlock,
     useFlvFallback,
     useHlsFallback,

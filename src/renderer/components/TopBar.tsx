@@ -42,6 +42,7 @@ import appIconUrl from '../assets/app-icon.png';
 interface TopBarProps {
   settings: AppSettings;
   presetMenu: Omit<LayoutPresetMenuProps, 'settings' | 'open' | 'onOpenChange'>;
+  closePopoversEpoch?: number;
   authStatus: AuthStatusMap;
   onToggleSidebar: () => void;
   onChangeLayout: (layout: LayoutMode) => void;
@@ -110,6 +111,7 @@ function usePopoverDismiss(
 export function TopBar({
   settings,
   presetMenu,
+  closePopoversEpoch = 0,
   authStatus,
   onToggleSidebar,
   onChangeLayout,
@@ -148,10 +150,17 @@ export function TopBar({
   const loggedInCount = PLATFORM_LIST.filter((p) => authStatus[p.id]?.loggedIn).length;
   const dockCount = clampStageDockCount(settings.stageDockCount);
   const [popover, setPopover] = useState<'danmaku' | 'preferences' | 'presets' | null>(null);
+  const closePopoversEpochRef = useRef(closePopoversEpoch);
   const dmMenuOpen = popover === 'danmaku';
   const prefsOpen = popover === 'preferences';
   const dmPopoverRef = useRef<HTMLDivElement | null>(null);
   const prefsRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (closePopoversEpochRef.current !== closePopoversEpoch) {
+      closePopoversEpochRef.current = closePopoversEpoch;
+      setPopover(null);
+    }
+  }, [closePopoversEpoch]);
 
   const danmakuArea: DanmakuArea = settings.danmakuArea ?? 'half';
   const danmakuOpacity = settings.danmakuOpacity ?? 0.85;

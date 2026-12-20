@@ -188,8 +188,13 @@ export function App() {
   castStatusRef.current = castStatus;
   const [pendingCastPresetApply, setPendingCastPresetApply] = useState<{
     id: string; name: string; slotIndex: number; fromTitle: string; toTitle: string | null;
-    fromUrl: string | null; toUrl: string | null;
+    fromUrl: string | null; toUrl: string | null; tvPlaying: boolean; tvConnected: boolean;
   } | null>(null);
+  const [closePopoversEpoch, setClosePopoversEpoch] = useState(0);
+  const closeTopbarPopovers = useCallback(() => {
+    setClosePopoversEpoch((value) => value + 1);
+    setPendingCastPresetApply(null);
+  }, []);
   const [watchSecondsLookup, setWatchSecondsLookup] = useState<Record<string, number>>({});
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
@@ -1450,7 +1455,7 @@ export function App() {
       const status = castStatusRef.current;
       const params = {
         preset, channels: channelsRef.current, currentSettings, currentStageDockOrder: stageDockOrderRef.current,
-        castActive: Boolean(status?.listening && (status.activeTvDevice || status.localSuspendActive)),
+        castActive: Boolean(status?.listening && (status.localSuspendActive || status.activeTvDevice?.connected || status.activeTvDevice?.playing)),
         castTargetSlotIndex: status?.listening ? status.targetSlotIndex : null,
       };
       const plan = buildLayoutPresetPlan(params);
@@ -1467,7 +1472,10 @@ export function App() {
           // 自由网页和直播广场无法推流到电视，切换后电视将停止播放。
           const parsed = toUrl && target.platform !== 'web' ? parseLiveInput(toUrl, target.platform ?? undefined) : null;
           const toTitle = parsed?.ok && isLivePlatform(parsed.platform) && parsed.roomId !== 'home' ? impact.toTitle : null;
-          setPendingCastPresetApply({ id: presetId, name: preset.name, ...impact, fromUrl, toUrl, toTitle });
+          setPendingCastPresetApply({ id: presetId, name: preset.name, ...impact, fromUrl, toUrl, toTitle,
+            tvPlaying: Boolean(status?.activeTvDevice?.playing || status?.localSuspendActive),
+            tvConnected: Boolean(status?.activeTvDevice?.connected),
+          });
           return null;
         }
       }
@@ -1503,6 +1511,7 @@ export function App() {
 
   const handleEnterMiniMode = useCallback(
     async (requestedSlotIndex?: number) => {
+      closeTopbarPopovers();
       if (typeof window.livehub?.setMiniMode !== 'function') return;
       const target = resolveMiniTargetSlot(settingsRef.current, {
         requestedSlotIndex,
@@ -1551,7 +1560,7 @@ export function App() {
         }
       }
     },
-    [showMiniNotice]
+    [showMiniNotice, closeTopbarPopovers]
   );
 
   const handleSwitchMiniSlot = useCallback(
@@ -1627,6 +1636,7 @@ export function App() {
   }, [miniState.active, miniState.slotIndex, settings, handleExitMiniMode]);
 
   const handleToggleFullscreen = useCallback((slotIndex: number) => {
+    closeTopbarPopovers();
     if (miniStateRef.current.active) {
       void handleExitMiniMode().then(() => {
         setFullscreenSlotIndex(slotIndex);
@@ -1652,11 +1662,12 @@ export function App() {
     } else {
       setActiveSlotIndex(slotIndex);
     }
-  }, [handleExitMiniMode]);
+  }, [handleExitMiniMode, closeTopbarPopovers]);
 
   // Sync HTML5 fullscreen initiated inside a <webview> (e.g. Bilibili / Douyin / YouTube player fullscreen)
   // so the pane expands to true 100vw x 100vh instead of staying clipped inside its split cell.
   const handleWebviewHtmlFullscreenChange = useCallback((slotIndex: number, entering: boolean) => {
+    closeTopbarPopovers();
     const reqId = ++webviewFullscreenReqRef.current;
     if (entering && miniStateRef.current.active) {
       void handleExitMiniMode().then(() => {
@@ -1675,7 +1686,7 @@ export function App() {
       } else {
         syncActiveSlotAfterMiniExit();
       }
-    }, [handleExitMiniMode, syncActiveSlotAfterMiniExit]);
+    }, [handleExitMiniMode, syncActiveSlotAfterMiniExit, closeTopbarPopovers]);
 
   const handleChangeRoomPlaybackDelay = useCallback((update: RoomPlaybackDelayUpdate) => {
     setSettings((prev) => {
@@ -1797,11 +1808,12 @@ export function App() {
   }, []);
 
   const openUpdateModal = useCallback(() => {
+    closeTopbarPopovers();
     setLoginModalOpen(false);
     setCastModalOpen(false);
     setWatchStatsModalOpen(false);
     setUpdateModalOpen(true);
-  }, []);
+  }, [closeTopbarPopovers]);
 
   useEffect(() => {
     if (!hydrated || splashStage !== 'gone' || hotUpdateHealthSent.current) return;
@@ -1844,11 +1856,12 @@ export function App() {
   }, []);
 
   const handleOpenCastModal = useCallback(() => {
+    closeTopbarPopovers();
     setLoginModalOpen(false);
     setWatchStatsModalOpen(false);
     setUpdateModalOpen(false);
     setCastModalOpen(true);
-  }, []);
+  }, [closeTopbarPopovers]);
 
   const handleRefreshRemoteQr = useCallback(async () => {
     if (typeof window.livehub?.refreshRemotePairingQr !== 'function') return;
@@ -1962,7 +1975,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      if (pendingCastPresetApply || document.querySelector('.layout-preset-popover, .confirm-backdrop') ||
+      if (pendingCastPresetApply || (!miniStateRef.current.active && document.querySelector('.layout-preset-popover')) || document.querySelector('.confirm-backdrop') ||
           (e.key !== 'Escape' && target?.closest?.('.modal-backdrop')) ||
           (e.key === 'Tab' && target?.closest?.('.topbar'))) return;
       const tag = target?.tagName?.toLowerCase();
@@ -2126,6 +2139,7 @@ export function App() {
 
       <TopBar
         settings={settings}
+        closePopoversEpoch={closePopoversEpoch}
         presetMenu={{
           stageDockOrder, channels, liveStatuses,
           onSavePreset: handleSaveLayoutPreset,
@@ -2187,6 +2201,7 @@ export function App() {
         onBossHide={() => void window.livehub.toggleBossHide()}
         watchStatsOpen={watchStatsModalOpen}
         onOpenWatchStats={() => {
+          closeTopbarPopovers();
           setLoginModalOpen(false);
           setUpdateModalOpen(false);
           setCastModalOpen(false);
@@ -2197,12 +2212,14 @@ export function App() {
         castTvPlaying={Boolean(castStatus?.activeTvDevice?.playing)}
         castPendingCount={castStatus?.pendingPairings.length ?? 0}
         onOpenCastModal={() => {
+          closeTopbarPopovers();
           setLoginModalOpen(false);
           setWatchStatsModalOpen(false);
           setUpdateModalOpen(false);
           setCastModalOpen((v) => !v);
         }}
         onOpenLoginModal={() => {
+          closeTopbarPopovers();
           setWatchStatsModalOpen(false);
           setCastModalOpen(false);
           setLoginModalOpen(true);
@@ -2231,8 +2248,19 @@ export function App() {
             watchSecondsLookup={watchSecondsLookup}
             checkingStatuses={checkingStatuses}
             onRefreshLiveStatuses={() => void refreshLiveStatuses()}
-            onAddChannel={(channel, open = true) =>
-              handleAddChannel(channel, open && sidebarGeneration === presetGenerationRef.current)}
+            onAddChannel={(channel, open = true) => {
+              if (sidebarGeneration !== presetGenerationRef.current) {
+                const existing = findMatchingLiveChannel(channelsRef.current, channel);
+                const visible = getVisibleSlotCount(settingsRef.current);
+                const bound = existing && settingsRef.current.panes.slice(0, visible).some((pane) =>
+                  pane.channelId === existing.id && Boolean(pane.url));
+                if (existing && bound && (channel.roomId !== existing.roomId || channel.url !== existing.url)) {
+                  return;
+                }
+                return void handleAddChannel(channel, false);
+              }
+              return void handleAddChannel(channel, open);
+            }}
             onRemoveChannel={handleRemoveChannel}
             onTogglePin={handleTogglePin}
             onReorderChannels={handleReorderChannels}
@@ -2327,7 +2355,11 @@ export function App() {
         <ConfirmDialog
           title={`打开「${pendingCastPresetApply.name}」？`}
           description={<div className="preset-confirm-description">
-            电视正在播放「{pendingCastPresetApply.fromTitle}」。打开此看播分组后，电视将
+            {pendingCastPresetApply.tvPlaying
+              ? <>电视正在播放「{pendingCastPresetApply.fromTitle}」。打开此看播分组后，电视将</>
+              : pendingCastPresetApply.tvConnected
+                ? <>电视已连接并指向「{pendingCastPresetApply.fromTitle}」。打开此看播分组后，电视将</>
+                : <>本地投屏已挂起「{pendingCastPresetApply.fromTitle}」。打开此看播分组后，电视将</>}
             {pendingCastPresetApply.toTitle ? `切换到「${pendingCastPresetApply.toTitle}」` : '停止当前画面'}。
           </div>}
           confirmText="打开并切换"

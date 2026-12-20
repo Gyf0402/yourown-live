@@ -13,7 +13,7 @@ import type {
 } from './types';
 import {
   createUniqueChannelId, DEFAULT_GROUPS, findMatchingLiveChannel, getChannelPlatformMeta,
-  getFallbackGroup, getVisibleGroups, isLivePlatform, isSafeChannelId, matchChannelGroup, mergeImportedChannels,
+  getFallbackGroup, getVisibleGroups, getChannelDedupKey, isLivePlatform, isSafeChannelId, matchChannelGroup, mergeImportedChannels,
   parseLiveInput, sanitizeXiaohongshuHostId,
 } from './platforms';
 import { sanitizeLayoutPresetsRevision } from './layout-presets';
@@ -24,12 +24,27 @@ const VALID_MODES = new Set<DanmakuMode>(['scroll', 'chat']);
 function hasSignedXiaohongshuRoomUrl(rawUrl: string, roomId: string): boolean {
   try {
     const url = new URL(rawUrl);
-    if (!url.searchParams.has('xsec_token')) return false;
+    if (!url.searchParams.get('xsec_token')?.trim()) return false;
     const parsed = parseLiveInput(url.href);
     return parsed.ok && parsed.platform === 'xiaohongshu' && parsed.roomId === roomId;
   } catch {
     return false;
   }
+}
+
+export function isSameRemoteStreamTarget(a: Pick<PaneSlot, 'mode' | 'platform' | 'url'>, b: Pick<PaneSlot, 'mode' | 'platform' | 'url'>): boolean {
+  if (typeof a.url !== 'string' || typeof b.url !== 'string' || !a.url.trim() || !b.url.trim() || a.mode !== b.mode || a.platform !== b.platform) return false;
+  if (a.platform === 'web') {
+    try {
+      return getChannelDedupKey({ platform: 'web', roomId: a.url, url: a.url }) ===
+        getChannelDedupKey({ platform: 'web', roomId: b.url, url: b.url });
+    } catch { return false; }
+  }
+  if (!isLivePlatform(a.platform)) return false;
+  const left = parseLiveInput(a.url, a.platform);
+  const right = parseLiveInput(b.url, a.platform);
+  return left.ok && right.ok && left.platform === right.platform &&
+    left.roomId.trim().toLowerCase() === right.roomId.trim().toLowerCase();
 }
 
 export function applyCastRemoteCommandToSettings(
@@ -221,8 +236,12 @@ export function mergeCastRemoteSettings(
         preferredQualityId: source.preferredQualityId, preferredLineId: source.preferredLineId,
       };
       break;
-    case 'select-quality': patch = { preferredQualityId: source.preferredQualityId }; break;
-    case 'select-line': patch = { preferredLineId: source.preferredLineId }; break;
+    case 'select-quality':
+      if (!isSameRemoteStreamTarget(local.panes[slotIndex] ?? {}, source)) return local;
+      patch = { preferredQualityId: source.preferredQualityId }; break;
+    case 'select-line':
+      if (!isSameRemoteStreamTarget(local.panes[slotIndex] ?? {}, source)) return local;
+      patch = { preferredLineId: source.preferredLineId }; break;
     case 'toggle-mute': patch = { muted: source.muted }; break;
     case 'set-volume':
       patch = { volume: source.volume, ...((source.volume ?? 0) > 0 ? { muted: source.muted } : {}) };
@@ -676,7 +695,7 @@ export class VersionedStateAuthority {
       this.remoteSlotRevisions.set(slotIndex, this.revision);
     }
 
-    if (updated.settings.soloSlotIndex !== this.currentState.settings.soloSlotIndex) {
+    if (cmd.type === 'toggle-mute' || updated.settings.soloSlotIndex !== this.currentState.settings.soloSlotIndex) {
       this.remoteSoloRevision = this.revision;
     }
     this.currentState = { ...updated, revision: this.revision };
@@ -710,13 +729,24 @@ export class VersionedStateAuthority {
         if (slotRev > incomingRev && authSettings.panes[idx]) {
           panesChanged = true;
           reconciledStale = true;
-          return { ...authSettings.panes[idx], slotIndex: idx };
+          const authPane = authSettings.panes[idx];
+          const fields = this.remoteSlotFieldRevisions.get(idx);
+          const next = {
+            ...incomingPane,
+            channelId: authPane.channelId, url: authPane.url, platform: authPane.platform, title: authPane.title,
+            preferredQualityId: authPane.preferredQualityId, preferredLineId: authPane.preferredLineId,
+            slotIndex: idx,
+          };
+          if (fields && fields.volume > incomingRev) next.volume = authPane.volume;
+          if (fields && fields.muted > incomingRev) next.muted = authPane.muted;
+          if (fields && fields.danmakuEnabled > incomingRev) next.danmakuEnabled = authPane.danmakuEnabled;
+          return next;
         }
         // 仅有局部偏好（声音/静音/弹幕/同房画质线路）变更时，保留桌面刚应用的看播分组房间。
         const fields = this.remoteSlotFieldRevisions.get(idx);
         const authPane = authSettings.panes[idx];
         if (fields && authPane) {
-          const sameStreamTarget = incomingPane.platform === authPane.platform && incomingPane.url === authPane.url;
+          const sameStreamTarget = isSameRemoteStreamTarget(incomingPane, authPane);
           const patch: Partial<PaneSlot> = {};
           if (fields.volume > incomingRev) patch.volume = authPane.volume;
           if (fields.muted > incomingRev) patch.muted = authPane.muted;

@@ -64,11 +64,18 @@ function uniqueId(raw: unknown, used: ReadonlySet<string>, now: number): string 
 }
 
 function nonNegativeInteger(raw: unknown, fallback: number): number {
-  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : fallback;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0
+    ? Math.min(raw, Number.MAX_SAFE_INTEGER - 1024) : fallback;
 }
 
 export function sanitizeLayoutPresetsRevision(raw: unknown): number {
   return nonNegativeInteger(raw, 0);
+}
+
+export function normalizeWebZoom(raw: unknown): number | 'auto' | undefined {
+  if (raw === 'auto') return 'auto';
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.max(0.35, Math.min(1.5, Math.round(raw * 20) / 20));
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -102,7 +109,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validRoom(platform: PlatformId, roomId: unknown): roomId is string {
   if (roomId === 'home') return platform === 'xiaohongshu' || platform === 'douyin';
-  return isValidLiveRoomId(platform, roomId) && roomId !== '.' && roomId !== '..';
+  if (!isValidLiveRoomId(platform, roomId) || roomId === '.' || roomId === '..') return false;
+  return !new Set(['directory', 'topic', 'h5', 'blanc']).has(roomId.toLowerCase());
 }
 
 function isHttpUrl(url: string): boolean {
@@ -129,11 +137,9 @@ function readTarget(raw: Record<string, unknown>) {
   // 存档房号有效时，冲突或损坏的链接只能退回该房间的规范地址，并排除 directory/topic 等非直播间保留路径。
   const aligned = parsed.ok && parsedRoomId?.toLowerCase() === roomId.toLowerCase();
   const canonicalUrl = aligned ? parsed.url : buildCanonicalUrl(platform, roomId);
-  if (!aligned) {
-    const verified = parseLiveInput(canonicalUrl, platform);
-    if (!verified.ok || verified.platform !== platform || verified.roomId.toLowerCase() !== roomId.toLowerCase()) {
-      return null;
-    }
+  const verified = parseLiveInput(canonicalUrl, platform);
+  if (!verified.ok || verified.platform !== platform || verified.roomId.toLowerCase() !== roomId.toLowerCase()) {
+    return null;
   }
   return {
     platform, roomId,
@@ -158,8 +164,7 @@ function sanitizeSlot(raw: unknown, index: number): LayoutPresetSlot | null {
     volume: clamp(raw.volume, 0, 1, 1),
     fitMode: raw.fitMode === 'cover' ? 'cover' : 'contain',
     danmakuEnabled: typeof raw.danmakuEnabled === 'boolean' ? raw.danmakuEnabled : undefined,
-    webZoom: web && zoom === 'auto' ? 'auto'
-      : web && typeof zoom === 'number' && Number.isFinite(zoom) && zoom > 0 ? clamp(zoom, 0.25, 3, 1) : undefined,
+    webZoom: web ? normalizeWebZoom(zoom) : undefined,
     webUserAgentMode: web && (ua === 'desktop' || ua === 'mobile') ? ua : undefined,
   };
 }
@@ -257,7 +262,7 @@ function getChannelIndex(channels: ReadonlyArray<Channel>): ChannelLookupIndex {
   const byDedupKey = new Map<string, Channel>();
   const byXhsHostId = new Map<string, Channel>();
   for (const channel of channels) {
-    if (!isResolvableChannel(channel)) continue;
+    if (!isResolvableChannel(channel) || !hasConsistentUrl(channel)) continue;
     if (!byId.has(channel.id)) byId.set(channel.id, channel);
     const key = getChannelDedupKey(channel);
     if (!byDedupKey.has(key)) byDedupKey.set(key, channel);
@@ -272,13 +277,19 @@ function getChannelIndex(channels: ReadonlyArray<Channel>): ChannelLookupIndex {
 }
 
 function hasSignedXiaohongshuUrl(rawUrl: string, roomId: string): boolean {
+  return getSignedXiaohongshuToken(rawUrl, roomId) !== null;
+}
+
+function getSignedXiaohongshuToken(rawUrl: string, roomId: string): string | null {
   try {
     const parsedUrl = new URL(rawUrl);
-    if (!parsedUrl.searchParams.has('xsec_token')) return false;
+    const token = parsedUrl.searchParams.get('xsec_token')?.trim();
+    if (!token) return null;
     const parsed = parseLiveInput(parsedUrl.href, 'xiaohongshu');
-    return parsed.ok && parsed.platform === 'xiaohongshu' && parsed.roomId.toLowerCase() === roomId.toLowerCase();
+    return parsed.ok && parsed.platform === 'xiaohongshu' && parsed.roomId.toLowerCase() === roomId.toLowerCase()
+      ? token : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -405,7 +416,14 @@ export function buildLayoutPresetPlan({
     const pane: PaneSlot = {
       slotIndex, channelId, url, platform, title, mode, muted, volume, fitMode, danmakuEnabled, webZoom, webUserAgentMode,
     };
-    if (unchanged && current.mode === mode) {
+    const keepSignedXhsUrl = target.platform === 'xiaohongshu' && previous &&
+      previous.roomId.toLowerCase() === target.roomId.toLowerCase() &&
+      getSignedXiaohongshuToken(current.url ?? '', target.roomId) !== null;
+    const effectiveUrl = keepSignedXhsUrl ? current.url! : url;
+    pane.url = effectiveUrl;
+    const samePlayback = unchanged && current.mode === mode &&
+      (current.mode !== 'full' || current.url === effectiveUrl);
+    if (samePlayback) {
       preservedPlaybackSlots.push(slotIndex);
       pane.preferredQualityId = current.preferredQualityId;
       pane.preferredLineId = current.preferredLineId;
@@ -493,9 +511,10 @@ export function summarizeLayoutPreset(
 }
 
 function withPresets(settings: AppSettings, layoutPresets: LayoutPreset[]): AppSettings {
+  const revision = sanitizeLayoutPresetsRevision(settings.layoutPresetsRevision);
   return {
     ...settings, layoutPresets,
-    layoutPresetsRevision: Math.min(Number.MAX_SAFE_INTEGER, sanitizeLayoutPresetsRevision(settings.layoutPresetsRevision) + 1),
+    layoutPresetsRevision: revision >= Number.MAX_SAFE_INTEGER ? revision : revision + 1,
   };
 }
 
@@ -527,6 +546,7 @@ function presetContentKey(preset: LayoutPreset, channels: ReadonlyArray<Channel>
   const slots = preset.slots.map((slot) => slot && [
     getChannelDedupKey(resolvePresetSlot(slot, channels)), slot.mode, slot.muted, slot.volume,
     slot.fitMode, slot.danmakuEnabled, slot.webZoom ?? 'auto', slot.webUserAgentMode ?? 'desktop',
+    slot.platform === 'xiaohongshu' ? getSignedXiaohongshuToken(resolvePresetSlot(slot, channels).url, slot.roomId) ?? '' : '',
   ]);
   return JSON.stringify([
     layout, SPLIT_AXES[layout].map((axis) => preset.splitRatios[axis]),
@@ -558,9 +578,11 @@ export function mergeImportedLayoutPresets(
       limitSkipped++;
       continue;
     }
-    preset.slots = preset.slots.map((slot) => slot && ({
-      ...slot, channelId: resolvePresetSlot(slot, channels).channelId,
-    }));
+    preset.slots = preset.slots.map((slot) => {
+      if (!slot) return null;
+      const resolved = resolvePresetSlot(slot, channels);
+      return { ...slot, channelId: resolved.channelId, hostId: resolved.hostId };
+    });
     preset.name = uniqueName(preset.name, presets);
     used.add(preset.id);
     keys.add(key);

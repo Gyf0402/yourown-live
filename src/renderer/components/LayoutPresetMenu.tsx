@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Check, Ellipsis, Layers, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import {
-  MAX_LAYOUT_PRESET_NAME_LENGTH, MAX_LAYOUT_PRESETS, matchesLayoutPreset, suggestLayoutPresetName,
+  MAX_LAYOUT_PRESETS, matchesLayoutPreset, suggestLayoutPresetName,
   summarizeLayoutPreset, validateLayoutPresetName,
 } from '../../shared/layout-presets';
 import { LAYOUT_CONFIGS } from '../../shared/platforms';
@@ -61,7 +61,7 @@ function PresetPanel({
 }: LayoutPresetMenuProps & { matches: Set<string>; trigger: React.RefObject<HTMLButtonElement | null> }) {
   const panel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  const moreButton = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedPresetIdRef = useRef<string | null>(null);
   const [view, setView] = useState<View>({ type: 'list' });
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [name, setName] = useState('');
@@ -97,8 +97,11 @@ function PresetPanel({
       input.current.select();
     } else if (view.type === 'actions') {
       panel.current?.querySelector<HTMLButtonElement>('.preset-actions button:enabled')?.focus();
-    } else if (moreButton.current?.isConnected) {
-      moreButton.current.focus();
+    } else if (view.type === 'list' && lastFocusedPresetIdRef.current) {
+      const button = panel.current?.querySelector<HTMLButtonElement>(
+        `button[data-preset-more="${CSS.escape(lastFocusedPresetIdRef.current)}"]`
+      );
+      (button ?? panel.current)?.focus();
     } else {
       panel.current?.focus({ preventScroll: true });
     }
@@ -118,10 +121,10 @@ function PresetPanel({
       if (view.type === 'list') close();
       else back();
     };
-    document.addEventListener('mousedown', outside);
+    document.addEventListener('mousedown', outside, true);
     document.addEventListener('keydown', escape);
     return () => {
-      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('mousedown', outside, true);
       document.removeEventListener('keydown', escape);
     };
   }, [confirmation, view, onOpenChange, trigger]);
@@ -157,7 +160,6 @@ function PresetPanel({
           aria-label="看播分组名称"
           placeholder="输入看播分组名称"
           value={name}
-          maxLength={MAX_LAYOUT_PRESET_NAME_LENGTH}
           onChange={(e) => { setName(e.target.value); setError(''); }}
           onKeyDown={(e) => { if (e.nativeEvent.isComposing) e.stopPropagation(); }}
         />
@@ -218,7 +220,6 @@ function PresetPanel({
             disabled={!!disabledHint}
             title={disabledHint}
             onClick={() => {
-              moreButton.current = null;
               setName(suggestLayoutPresetName(settings, stageDockOrder, channels, presets));
               setError('');
               setView({ type: 'save' });
@@ -259,9 +260,9 @@ function PresetPanel({
                           </span>
                         </span>
                       </button>
-                      <button className="preset-more" aria-label={`${preset.name} 的更多操作`} aria-expanded={actions}
-                        onClick={(event) => {
-                          moreButton.current = event.currentTarget;
+                      <button className="preset-more" data-preset-more={id} aria-label={`${preset.name} 的更多操作`} aria-expanded={actions}
+                        onClick={() => {
+                          lastFocusedPresetIdRef.current = id;
                           setError('');
                           setView(actions ? { type: 'list' } : { type: 'actions', id });
                         }}>
@@ -275,7 +276,7 @@ function PresetPanel({
                         onClick={() => setConfirmation({ action: 'update', preset })}>
                         <RefreshCw size={12} />用当前布局更新
                       </button>
-                      <button onClick={() => { setName(preset.name); setError(''); setView({ type: 'rename', id }); }}>
+                      <button onClick={() => { lastFocusedPresetIdRef.current = id; setName(preset.name); setError(''); setView({ type: 'rename', id }); }}>
                         <Pencil size={12} />重命名
                       </button>
                       <button className="preset-delete" onClick={() => setConfirmation({ action: 'delete', preset })}>
