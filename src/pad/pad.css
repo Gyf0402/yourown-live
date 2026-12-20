@@ -505,7 +505,7 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
 .pad-pair-code { align-self: stretch; padding: 9px 14px; border-radius: var(--r-md); font: 650 30px var(--font-mono); letter-spacing: 0.22em; background: var(--bg-sunken); }
 .pad-entry-card p.pad-entry-error { color: #ffabb7; }
 
-@media (max-width: 810px) {
+@media (max-width: 860px) {
   .pad-topbar { display: flex; flex-direction: column; align-items: stretch; gap: 7px; padding-block: 7px; }
   .pad-topbar-main { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
   .pad-layouts button { padding-inline: 7px; font-size: 13px; }

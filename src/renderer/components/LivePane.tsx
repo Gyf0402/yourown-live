@@ -310,6 +310,50 @@ function adaptUrlForUaMode(
   return rawUrl;
 }
 
+const WEBVIEW_PAUSE_MEDIA_SCRIPT = `(() => {
+  const docs = [document];
+  document.querySelectorAll('iframe').forEach((f) => {
+    try { if (f.contentDocument) docs.push(f.contentDocument); } catch {}
+  });
+  let pausedCount = 0;
+  for (const doc of docs) {
+    doc.querySelectorAll('video, audio').forEach((m) => {
+      try {
+        if (!m.paused) {
+          m.__livehubGlobalPaused = true;
+          m.pause();
+          pausedCount += 1;
+        }
+      } catch {}
+    });
+  }
+  return pausedCount;
+})()`;
+
+const WEBVIEW_RESUME_MEDIA_SCRIPT = `(() => {
+  const docs = [document];
+  document.querySelectorAll('iframe').forEach((f) => {
+    try { if (f.contentDocument) docs.push(f.contentDocument); } catch {}
+  });
+  const marked = [];
+  const fallbackVideos = [];
+  for (const doc of docs) {
+    doc.querySelectorAll('video, audio').forEach((m) => {
+      if (m.__livehubGlobalPaused) marked.push(m);
+      else if (m.tagName === 'VIDEO' && m.paused && m.readyState >= 1) fallbackVideos.push(m);
+    });
+  }
+  const targets = marked.length > 0 ? marked : fallbackVideos.slice(0, 1);
+  for (const m of targets) {
+    try {
+      delete m.__livehubGlobalPaused;
+      const p = m.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {}
+  }
+  return targets.length;
+})()`;
+
 export interface PaneRoomBinding {
   slotIndex: number;
   navigationGeneration: number;
@@ -412,6 +456,8 @@ interface LivePaneProps {
   onToggleMute: (slotIndex: number) => void;
   onToggleSolo: (slotIndex: number) => void;
   onToggleMode: (slotIndex: number, mode: PaneViewMode) => void;
+  isPaused?: boolean;
+  onPausedChange?: (slotIndex: number, paused: boolean) => void;
   onUpdateTitle: (slotIndex: number, title: string) => void;
   onClearPane: (slotIndex: number) => void;
   onSwapPanes: (fromSlot: number, toSlot: number) => void;
@@ -493,6 +539,8 @@ export const LivePane = memo(function LivePane({
   onToggleMute,
   onToggleSolo,
   onToggleMode,
+  isPaused: controlledPaused,
+  onPausedChange,
   onUpdateTitle,
   onClearPane,
   onSwapPanes,
@@ -548,7 +596,28 @@ export const LivePane = memo(function LivePane({
   directPlayErrorRef.current = directPlayError;
   const [danmakuStatus, setDanmakuStatus] = useState<DanmakuStatusEvent | null>(null);
   const [hiddenSuspended, setHiddenSuspended] = useState(false);
-  const [userPaused, setUserPaused] = useState(false);
+  const [localUserPaused, setLocalUserPaused] = useState(false);
+  const controlledPausedRef = useRef(controlledPaused);
+  controlledPausedRef.current = controlledPaused;
+  const userPaused = controlledPaused ?? localUserPaused;
+  const userPausedRef = useRef(userPaused);
+  userPausedRef.current = userPaused;
+  const onPausedChangeRef = useRef(onPausedChange);
+  onPausedChangeRef.current = onPausedChange;
+  const setUserPaused = useCallback(
+    (paused: boolean) => {
+      if (controlledPausedRef.current === undefined) {
+        setLocalUserPaused(paused);
+      }
+      onPausedChangeRef.current?.(pane.slotIndex, paused);
+    },
+    [pane.slotIndex]
+  );
+  const setUserPausedRef = useRef(setUserPaused);
+  setUserPausedRef.current = setUserPaused;
+  const webviewPauseAppliedRef = useRef(false);
+  const webviewPendingInitialPauseRef = useRef(false);
+  const lastWebviewPauseCmdAtRef = useRef(0);
   const playbackSuspended = hiddenSuspended || isCastSuspended;
   const autoRetryCountRef = useRef(0);
   const recentFailTimestampsRef = useRef<number[]>([]);
@@ -969,6 +1038,8 @@ export const LivePane = memo(function LivePane({
     setDirectStats(null);
     setDirectPlayError(null);
     setDanmakuStatus(null);
+    webviewPauseAppliedRef.current = false;
+    webviewPendingInitialPauseRef.current = false;
     setUserPaused(false);
     autoRetryCountRef.current = 0;
     recentFailTimestampsRef.current = [];
@@ -1078,6 +1149,9 @@ export const LivePane = memo(function LivePane({
     if (slotReloadTick === lastSlotReloadRef.current) return;
     lastSlotReloadRef.current = slotReloadTick;
     if (!pane.url) return;
+    webviewPauseAppliedRef.current = false;
+    webviewPendingInitialPauseRef.current = false;
+    setUserPaused(false);
     if (useDirectStream) {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
@@ -1102,9 +1176,12 @@ export const LivePane = memo(function LivePane({
     }
   }, [slotReloadTick, pane.url, useDirectStream]);
 
-  // 手动暂停由播放器自己的计时器处理，避免窗口恢复时把暂停变成播放。
+  // 手动暂停由播放器自己的计时器处理，避免窗口恢复时把暂停变成播放；已处于遮挡静音挂起的隐藏分屏不因全局暂停而被唤醒。
   const shouldSuspendHidden = Boolean(
-    useDirectStream && !userPaused && isObscured && (effectiveMuted || bossHidden)
+    useDirectStream &&
+      isObscured &&
+      (effectiveMuted || bossHidden) &&
+      (!userPaused || hiddenSuspended)
   );
   useEffect(() => {
     if (!shouldSuspendHidden) {
@@ -1670,6 +1747,20 @@ export const LivePane = memo(function LivePane({
 
     const handleMediaPlay = () => {
       setIsLoading(false);
+      if (userPausedRef.current) {
+        if (webviewPendingInitialPauseRef.current) {
+          webviewPendingInitialPauseRef.current = false;
+          lastWebviewPauseCmdAtRef.current = Date.now();
+          void el.executeJavaScript?.(WEBVIEW_PAUSE_MEDIA_SCRIPT)?.catch(() => {});
+          return;
+        }
+        if (Date.now() - lastWebviewPauseCmdAtRef.current >= 600) {
+          webviewPauseAppliedRef.current = false;
+          setUserPausedRef.current(false);
+        } else {
+          return;
+        }
+      }
       if (!isWebPane) {
         isMediaActivelyPlayingRef.current = true;
         syncWatchTrackerRef.current();
@@ -1821,6 +1912,33 @@ export const LivePane = memo(function LivePane({
       // Ignore if guest is navigating
     }
   }, [effectiveMuted, domReady]);
+
+  // Sync global pause / play into webview media elements (live webview & free web panes)
+  useEffect(() => {
+    const el = webviewRef.current;
+    if (useDirectStream || !pane.url || !el || !domReady) return;
+    let cancelled = false;
+    if (userPaused) {
+      webviewPauseAppliedRef.current = true;
+      lastWebviewPauseCmdAtRef.current = Date.now();
+      const promise = el.executeJavaScript?.(WEBVIEW_PAUSE_MEDIA_SCRIPT);
+      if (promise) {
+        void promise
+          .then((count) => {
+            if (cancelled || !userPausedRef.current) return;
+            webviewPendingInitialPauseRef.current = Number(count) === 0;
+          })
+          .catch(() => {});
+      }
+    } else if (webviewPauseAppliedRef.current) {
+      webviewPauseAppliedRef.current = false;
+      webviewPendingInitialPauseRef.current = false;
+      void el.executeJavaScript?.(WEBVIEW_RESUME_MEDIA_SCRIPT)?.catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [useDirectStream, pane.url, domReady, userPaused]);
 
   // Keep purification config synced after domReady (live webviews only)
   useEffect(() => {
@@ -2106,6 +2224,9 @@ export const LivePane = memo(function LivePane({
   };
 
   const handleReload = () => {
+    webviewPauseAppliedRef.current = false;
+    webviewPendingInitialPauseRef.current = false;
+    setUserPaused(false);
     if (useDirectStream) {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
@@ -3246,6 +3367,7 @@ export const LivePane = memo(function LivePane({
               suspended={playbackSuspended}
               navigationGeneration={navigationGeneration}
               getNavigationGeneration={getSlotNavigationGeneration}
+              externalPaused={userPaused}
               onUserPausedChange={setUserPaused}
               reloadToken={directStreamSeq}
               fallbackResetToken={fallbackResetSeq}

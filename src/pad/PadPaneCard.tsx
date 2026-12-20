@@ -21,6 +21,7 @@ interface Props {
   priority: boolean;
   dock: boolean;
   muted: boolean;
+  paused?: boolean;
   solo: boolean;
   zoomed: boolean;
   touchLocked: boolean;
@@ -34,6 +35,7 @@ interface Props {
   onPromote: () => void;
   onSolo: () => void;
   onZoom: () => void;
+  onPausedChange?: (paused: boolean) => void;
   onMute: () => void;
   onLocalPref: (patch: Partial<PadSlotPrefs>) => void;
   onDanmaku: (patch: Partial<PadDanmakuPrefs>) => void;
@@ -42,9 +44,9 @@ interface Props {
 type Picker = 'quality' | 'line';
 
 export function PadPaneCard({
-  slotIndex, style, prefs, danmaku, connection, visible, obscured, stageInert, priority, dock, muted,
+  slotIndex, style, prefs, danmaku, connection, visible, obscured, stageInert, priority, dock, muted, paused,
   solo, zoomed, touchLocked, canControlVolume, opening, notice, liveChannels,
-  onLibrary, onPlay, onClose, onPromote, onSolo, onZoom, onMute, onLocalPref, onDanmaku,
+  onLibrary, onPlay, onClose, onPromote, onSolo, onZoom, onPausedChange, onMute, onLocalPref, onDanmaku,
 }: Props) {
   const stream = connection.slots[slotIndex];
   const { command, slotsRef } = connection;
@@ -57,7 +59,7 @@ export function PadPaneCard({
   const connected = connection.phase === 'connected';
   const playback = usePadPlayback({
     slotIndex, stream, connected, takenOver: connection.phase === 'taken-over',
-    busy: opening || working, obscured, muted, command,
+    busy: opening || working, obscured, muted, paused, onPausedChange, command,
   });
   const anchor = connection.library.channels.find((channel) => channel.id === stream?.channelId)?.name;
   const title = stream?.title || anchor || (stream?.roomId ? `房间 ${stream.roomId}` : '');

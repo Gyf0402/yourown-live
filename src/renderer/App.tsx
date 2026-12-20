@@ -27,6 +27,12 @@ import {
   syncStageDockOrder,
 } from '../shared/stage-layout';
 import {
+  prunePausedSlots,
+  resolveGlobalPlaybackState,
+  setSlotPaused,
+  toggleGlobalPausedSlots,
+} from '../shared/global-playback';
+import {
   BossVisibilityCoordinator,
   createInitialMiniWindowState,
   resolveActiveSlotAfterOverlayExit,
@@ -221,6 +227,7 @@ export function App() {
   const [checkingStatuses, setCheckingStatuses] = useState(false);
   const [bossHidden, setBossHidden] = useState(false);
   const [windowHidden, setWindowHidden] = useState(false);
+  const [pausedSlots, setPausedSlots] = useState<Set<number>>(() => new Set());
   const backgroundRef = useRef(false);
   backgroundRef.current = bossHidden || windowHidden;
   const bossVisibility = useRef(new BossVisibilityCoordinator()).current;
@@ -1236,6 +1243,7 @@ export function App() {
 
   const handleClearPane = useCallback((slotIndex: number) => {
     paneNavigation.invalidate(slotIndex);
+    setPausedSlots((prev) => setSlotPaused(prev, slotIndex, false));
     setMaximizedSlotIndex((cur) => (cur === slotIndex ? null : cur));
     setFullscreenSlotIndex((cur) => {
       if (cur === slotIndex) {
@@ -1426,6 +1434,25 @@ export function App() {
 
   const castSuspendedSlotIndex = castStatus?.localSuspendActive ? castStatus.targetSlotIndex : null;
   castSuspendedSlotRef.current = castSuspendedSlotIndex;
+
+  const globalPlayback = useMemo(
+    () => resolveGlobalPlaybackState(settings, pausedSlots, castSuspendedSlotIndex),
+    [settings, pausedSlots, castSuspendedSlotIndex]
+  );
+
+  useEffect(() => {
+    setPausedSlots((prev) => prunePausedSlots(settings, prev, castSuspendedSlotIndex));
+  }, [settings, castSuspendedSlotIndex]);
+
+  const handleToggleGlobalPause = useCallback(() => {
+    setPausedSlots((prev) =>
+      toggleGlobalPausedSlots(settingsRef.current, prev, castSuspendedSlotRef.current)
+    );
+  }, []);
+
+  const handleSlotPausedChange = useCallback((slotIndex: number, paused: boolean) => {
+    setPausedSlots((prev) => setSlotPaused(prev, slotIndex, paused));
+  }, []);
 
   const canEnterMiniMode = useMemo(() => {
     const res = resolveMiniTargetSlot(settings, {
@@ -2154,6 +2181,9 @@ export function App() {
         }
         onChangeLayout={handleChangeLayout}
         onChangeStageDockCount={handleChangeStageDockCount}
+        globalPaused={globalPlayback.allVisiblePaused}
+        canToggleGlobalPause={globalPlayback.canToggleGlobalPause}
+        onToggleGlobalPause={handleToggleGlobalPause}
         onToggleGlobalMute={() =>
           setSettings((prev) => ({ ...prev, globalMuted: !prev.globalMuted }))
         }
@@ -2326,6 +2356,8 @@ export function App() {
           onToggleMute={handleToggleMute}
           onToggleSolo={handleToggleSolo}
           onToggleMode={handleToggleMode}
+          pausedSlots={pausedSlots}
+          onSlotPausedChange={handleSlotPausedChange}
           onUpdateTitle={handleUpdateTitle}
           onUpdatePanePrefs={handleUpdatePanePrefs}
           onChangeRoomPlaybackDelay={handleChangeRoomPlaybackDelay}

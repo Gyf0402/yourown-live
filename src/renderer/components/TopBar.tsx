@@ -13,9 +13,11 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Pause,
   PictureInPicture2,
   Pin,
   PinOff,
+  Play,
   Sparkles,
   Sun,
   Tv,
@@ -47,6 +49,9 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onChangeLayout: (layout: LayoutMode) => void;
   onChangeStageDockCount: (delta: -1 | 1) => void;
+  globalPaused: boolean;
+  canToggleGlobalPause?: boolean;
+  onToggleGlobalPause: () => void;
   onToggleGlobalMute: () => void;
   onToggleAlwaysOnTop: () => void;
   canEnterMiniMode?: boolean;
@@ -116,6 +121,9 @@ export function TopBar({
   onToggleSidebar,
   onChangeLayout,
   onChangeStageDockCount,
+  globalPaused,
+  canToggleGlobalPause = false,
+  onToggleGlobalPause,
   onToggleGlobalMute,
   onToggleAlwaysOnTop,
   canEnterMiniMode = false,
@@ -252,6 +260,24 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        <button
+          type="button"
+          className={`tb-btn ${globalPaused ? 'active' : ''}`}
+          disabled={!canToggleGlobalPause}
+          onClick={onToggleGlobalPause}
+          aria-pressed={globalPaused}
+          data-tip={
+            !canToggleGlobalPause
+              ? '打开直播间后可全局暂停 / 播放'
+              : globalPaused
+                ? '已全局暂停 · 点击全部播放'
+                : '全局暂停'
+          }
+          aria-label={globalPaused ? '全局恢复播放' : '全局暂停播放'}
+        >
+          {globalPaused ? <Play size={16} style={{ marginLeft: 1 }} /> : <Pause size={16} />}
+        </button>
+
         <button
           className={`tb-btn is-danger ${settings.globalMuted ? 'active' : ''}`}
           onClick={onToggleGlobalMute}

@@ -11,16 +11,23 @@ interface Options {
   busy: boolean;
   obscured: boolean;
   muted: boolean;
+  paused?: boolean;
+  onPausedChange?: (paused: boolean) => void;
   command: PadConnection['command'];
 }
 
-export function usePadPlayback({ slotIndex, stream, connected, takenOver, busy, obscured, muted, command }: Options) {
+export function usePadPlayback({
+  slotIndex, stream, connected, takenOver, busy, obscured, muted, paused, onPausedChange, command,
+}: Options) {
   const roomKey = stream?.platform && stream.roomId ? `${stream.platform}:${stream.roomId}` : null;
   const [pause, setPause] = useState<{ target: PadPlaybackTarget; since: number } | null>(null);
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const [pendingResume, setPendingResume] = useState<{ target: PadPlaybackTarget; epoch: number } | null>(null);
   const [inFlight, setInFlight] = useState(false);
   const obscuredSince = useRef<number | null>(null);
+  const onPausedChangeRef = useRef(onPausedChange);
+  onPausedChangeRef.current = onPausedChange;
+  const prevControlledPausedRef = useRef<boolean | undefined>(paused);
   const pausedSince = pause && isSamePadPlaybackTarget(pause.target, stream) ? pause.since : null;
   const userPaused = pausedSince !== null;
   const suspendedOnServer = stream?.playbackIntent === 'suspended';
@@ -32,17 +39,44 @@ export function usePadPlayback({ slotIndex, stream, connected, takenOver, busy, 
   const pendingResumeFromEpoch = pendingResume && isSamePadPlaybackTarget(pendingResume.target, stream) ? pendingResume.epoch : null;
   const suspended = isPadPlaybackSuspended(stream, pendingResumeFromEpoch);
 
-  const setUserPaused = useCallback((paused: boolean) => {
+  const setUserPaused = useCallback((nextPaused: boolean) => {
     setFailure(null);
-    setPause(paused && stream?.platform && stream.roomId
+    const active = Boolean(nextPaused && stream?.platform && stream.roomId);
+    prevControlledPausedRef.current = active;
+    setPause(active && stream
       ? { target: { platform: stream.platform, roomId: stream.roomId, playRef: stream.playRef }, since: Date.now() }
       : null);
+    onPausedChangeRef.current?.(active);
   }, [stream?.platform, stream?.roomId, stream?.playRef]);
 
   useEffect(() => {
+    if (paused === undefined) {
+      prevControlledPausedRef.current = undefined;
+      return;
+    }
+    const prev = prevControlledPausedRef.current;
+    prevControlledPausedRef.current = paused;
+    if (!paused) {
+      setFailure(null);
+      setPause((current) => (current ? null : current));
+      return;
+    }
+    if (prev !== true && stream?.platform && stream.roomId) {
+      setFailure(null);
+      setPause((current) =>
+        current && isSamePadPlaybackTarget(current.target, stream)
+          ? current
+          : { target: { platform: stream.platform, roomId: stream.roomId, playRef: stream.playRef }, since: Date.now() }
+      );
+    }
+  }, [paused, stream?.platform, stream?.roomId, stream?.playRef]);
+
+  useEffect(() => {
     if (!takenOver) return;
+    prevControlledPausedRef.current = false;
     setPause(null);
     setPendingResume(null);
+    onPausedChangeRef.current?.(false);
   }, [takenOver]);
 
   useEffect(() => {
@@ -50,7 +84,11 @@ export function usePadPlayback({ slotIndex, stream, connected, takenOver, busy, 
   }, [connected]);
 
   useEffect(() => {
-    if (pause && pausedSince === null) setPause(null);
+    if (pause && pausedSince === null) {
+      prevControlledPausedRef.current = false;
+      setPause(null);
+      onPausedChangeRef.current?.(false);
+    }
     if (pendingResume && (!suspended || pendingResumeFromEpoch === null)) setPendingResume(null);
   }, [pause, pausedSince, pendingResume, pendingResumeFromEpoch, suspended]);
 
