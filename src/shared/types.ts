@@ -20,7 +20,7 @@ export type ChannelSortMode = 'live' | 'watch' | 'custom';
 
 export interface SplitRatios {
   col: number; // 20..80 percentage
-  row: number; // 20..80 percentage
+  row: number; // 普通布局 20..80，导播台 45..85
 }
 
 export interface WindowBounds {
@@ -102,8 +102,41 @@ export interface PaneSlot {
   webUserAgentMode?: WebUserAgentMode;
 }
 
+export interface LayoutPresetSlot {
+  channelId: string | null;
+  platform: ChannelPlatform;
+  roomId: string;
+  hostId?: string;
+  url: string;
+  title: string;
+  mode: PaneViewMode;
+  muted: boolean;
+  volume: number;
+  fitMode: VideoFitMode;
+  danmakuEnabled?: boolean;
+  webZoom?: number | 'auto';
+  webUserAgentMode?: WebUserAgentMode;
+}
+
+export interface LayoutPreset {
+  id: string;
+  name: string;
+  version: 1;
+  layout: LayoutMode;
+  splitRatios: SplitRatios;
+  stageDockCount?: number;
+  stageMainSlotIndex?: number;
+  stageDockOrder?: number[];
+  soloSlotIndex: number | null;
+  slots: Array<LayoutPresetSlot | null>;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AppSettings {
   layout: LayoutMode;
+  layoutPresets?: LayoutPreset[];
+  layoutPresetsRevision?: number;
   stageQualityMode?: StageQualityMode;
   compactFlvBuffer?: boolean;
   stageDockCount?: number;

@@ -35,10 +35,14 @@ import type {
   ThemeMode,
 } from '../../shared/types';
 import { DANMAKU_AREA_OPTIONS, DanmakuSettingsPopover } from './DanmakuSettingsPopover';
+import { LayoutGlyph } from './LayoutGlyph';
+import { LayoutPresetMenu, type LayoutPresetMenuProps } from './LayoutPresetMenu';
 import appIconUrl from '../assets/app-icon.png';
 
 interface TopBarProps {
   settings: AppSettings;
+  presetMenu: Omit<LayoutPresetMenuProps, 'settings' | 'open' | 'onOpenChange'>;
+  closePopoversEpoch?: number;
   authStatus: AuthStatusMap;
   onToggleSidebar: () => void;
   onChangeLayout: (layout: LayoutMode) => void;
@@ -76,31 +80,11 @@ interface TopBarProps {
 }
 
 const LAYOUT_ORDER: LayoutMode[] = ['1x1', '1x2', '2x1', '1+2', '2x2', 'stage'];
-const LAYOUT_GLYPH_RECTS: Record<LayoutMode, [number, number, number, number][]> = {
-  '1x1': [[1, 1, 14, 10]],
-  '1x2': [[1, 1, 6.5, 10], [8.5, 1, 6.5, 10]],
-  '2x1': [[1, 1, 14, 4.5], [1, 6.5, 14, 4.5]],
-  '1+2': [[1, 1, 8, 10], [10, 1, 5, 4.5], [10, 6.5, 5, 4.5]],
-  '2x2': [[1, 1, 6.5, 4.5], [8.5, 1, 6.5, 4.5], [1, 6.5, 6.5, 4.5], [8.5, 6.5, 6.5, 4.5]],
-  stage: [[1, 1, 14, 6.2], [1, 8.2, 4, 2.8], [6, 8.2, 4, 2.8], [11, 8.2, 4, 2.8]],
-};
-
 const THEME_LABELS: Record<ThemeMode, string> = {
   light: '浅色',
   dark: '暗色',
   system: '跟随系统',
 };
-
-/** Miniature split-screen glyph (16×12) used by the layout switcher. */
-function LayoutGlyph({ mode }: { mode: LayoutMode }) {
-  return (
-    <svg className="layout-glyph" width="16" height="12" viewBox="0 0 16 12" aria-hidden="true">
-      {LAYOUT_GLYPH_RECTS[mode].map(([x, y, w, h], i) => (
-        <rect key={i} x={x} y={y} width={w} height={h} rx={1.6} />
-      ))}
-    </svg>
-  );
-}
 
 function usePopoverDismiss(
   open: boolean,
@@ -126,6 +110,8 @@ function usePopoverDismiss(
 
 export function TopBar({
   settings,
+  presetMenu,
+  closePopoversEpoch = 0,
   authStatus,
   onToggleSidebar,
   onChangeLayout,
@@ -163,10 +149,18 @@ export function TopBar({
 }: TopBarProps) {
   const loggedInCount = PLATFORM_LIST.filter((p) => authStatus[p.id]?.loggedIn).length;
   const dockCount = clampStageDockCount(settings.stageDockCount);
-  const [dmMenuOpen, setDmMenuOpen] = useState(false);
-  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [popover, setPopover] = useState<'danmaku' | 'preferences' | 'presets' | null>(null);
+  const closePopoversEpochRef = useRef(closePopoversEpoch);
+  const dmMenuOpen = popover === 'danmaku';
+  const prefsOpen = popover === 'preferences';
   const dmPopoverRef = useRef<HTMLDivElement | null>(null);
   const prefsRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (closePopoversEpochRef.current !== closePopoversEpoch) {
+      closePopoversEpochRef.current = closePopoversEpoch;
+      setPopover(null);
+    }
+  }, [closePopoversEpoch]);
 
   const danmakuArea: DanmakuArea = settings.danmakuArea ?? 'half';
   const danmakuOpacity = settings.danmakuOpacity ?? 0.85;
@@ -183,8 +177,8 @@ export function TopBar({
       ? '聊天流'
       : (DANMAKU_AREA_OPTIONS.find((o) => o.id === danmakuArea)?.label ?? '半屏');
 
-  usePopoverDismiss(dmMenuOpen, dmPopoverRef, () => setDmMenuOpen(false));
-  usePopoverDismiss(prefsOpen, prefsRef, () => setPrefsOpen(false));
+  usePopoverDismiss(dmMenuOpen, dmPopoverRef, () => setPopover(null));
+  usePopoverDismiss(prefsOpen, prefsRef, () => setPopover(null));
 
   const qualityMode = settings.stageQualityMode ?? 'quality';
   const prefsActiveCount = [settings.autoHighestQuality, settings.hideGiftEffects, settings.volumeNormalize,
@@ -226,6 +220,12 @@ export function TopBar({
             </button>
           ))}
         </div>
+        <LayoutPresetMenu
+          {...presetMenu}
+          settings={settings}
+          open={popover === 'presets'}
+          onOpenChange={(open) => setPopover(open ? 'presets' : null)}
+        />
         {settings.layout === 'stage' && (
           <div className="stage-dock-stepper" role="group" aria-label="副屏数量">
             <button
@@ -273,10 +273,7 @@ export function TopBar({
             </button>
             <button
               className={`tb-btn tb-caret ${dmMenuOpen ? 'active' : ''}`}
-              onClick={() => {
-                setPrefsOpen(false);
-                setDmMenuOpen((v) => !v);
-              }}
+              onClick={() => setPopover(dmMenuOpen ? null : 'danmaku')}
               aria-expanded={dmMenuOpen}
               data-tip="弹幕样式"
               aria-label="设置弹幕模式、显示区域、透明度、字号、速度与屏蔽词"
@@ -309,10 +306,7 @@ export function TopBar({
         <div className="dm-control-anchor" ref={prefsRef}>
           <button
             className={`tb-btn ${prefsOpen ? 'active' : ''}`}
-            onClick={() => {
-              setDmMenuOpen(false);
-              setPrefsOpen((v) => !v);
-            }}
+            onClick={() => setPopover(prefsOpen ? null : 'preferences')}
             aria-expanded={prefsOpen}
             data-tip={`画面偏好 · 已开启 ${prefsActiveCount} 项`}
             aria-label="画面偏好"
@@ -483,6 +477,7 @@ export function TopBar({
         {availableUpdateVersion && (
           <button
             className="update-available-pill"
+            aria-label={`查看更新 v${availableUpdateVersion}`}
             onClick={onOpenUpdateModal}
             title={availableUpdateVersion === stagedHotUpdateVersion
               ? `v${availableUpdateVersion} 已校验并准备好，点击查看并重启应用`
