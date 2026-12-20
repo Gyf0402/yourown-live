@@ -33,6 +33,7 @@ export interface WebviewElement extends HTMLElement {
   canGoForward: () => boolean;
   loadURL: (url: string) => Promise<void>;
   getURL: () => string;
+  getTitle?: () => string;
   setZoomFactor: (factor: number) => void;
   getZoomFactor: () => number;
   insertCSS: (css: string) => Promise<string>;

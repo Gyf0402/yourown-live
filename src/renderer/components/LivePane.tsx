@@ -36,10 +36,12 @@ import {
   formatWebUrlLabel,
   getChannelPlatformMeta,
   isLivePlatform,
+  normalizeWebDedupUrl,
   normalizeWebUrl,
   parseLiveInput,
   supportsDirectDanmaku,
 } from '../../shared/platforms';
+import { sanitizeLiveWebviewUrl, type LivePaneUrlSnapshot } from '../../shared/stage-layout';
 import type {
   AuthStatusMap,
   Channel,
@@ -398,6 +400,10 @@ interface LivePaneProps {
   onDetectedCategory?: (binding: PaneRoomBinding, result: DirectStreamResult) => void;
   onBookmarkFromPane?: BookmarkFromPane;
   getPaneNavigationGeneration: (slotIndex: number) => number;
+  registerPaneLiveSnapshotReader?: (
+    slotIndex: number,
+    reader: (() => LivePaneUrlSnapshot | null) | null
+  ) => void;
   onSelectPane: (slotIndex: number) => void;
   onLoadUrlInPane: (
     slotIndex: number,
@@ -486,6 +492,7 @@ export const LivePane = memo(function LivePane({
   onDetectedCategory,
   onBookmarkFromPane,
   getPaneNavigationGeneration,
+  registerPaneLiveSnapshotReader,
   onSelectPane,
   onLoadUrlInPane,
   onLoadChannelInPane,
@@ -1593,8 +1600,9 @@ export const LivePane = memo(function LivePane({
         setGuestLiveRoom(null);
       }
 
+      const urlChanged = nextUrl !== liveGuestUrlRef.current;
       liveGuestUrlRef.current = nextUrl;
-      if (roomChanged) {
+      if (roomChanged || (isFullDocumentNav && urlChanged)) {
         liveGuestTitleRef.current = '';
       }
       if (isFullDocumentNav || roomChanged) {
@@ -2448,6 +2456,75 @@ export const LivePane = memo(function LivePane({
     pane.url && webUaResume && webUaResume.baseUrl === pane.url
       ? webUaResume.targetUrl
       : pane.url || '';
+
+  const liveSnapshotStateRef = useRef({
+    paneUrl: pane.url,
+    isWebPane,
+    useDirectStream,
+    isCastSuspended,
+    webCurrentUrl,
+    resolvedWebSrc,
+  });
+  liveSnapshotStateRef.current = {
+    paneUrl: pane.url,
+    isWebPane,
+    useDirectStream,
+    isCastSuspended,
+    webCurrentUrl,
+    resolvedWebSrc,
+  };
+
+  useEffect(() => {
+    if (!registerPaneLiveSnapshotReader) return;
+    const reader = (): LivePaneUrlSnapshot | null => {
+      const state = liveSnapshotStateRef.current;
+      if (!state.paneUrl || state.useDirectStream || state.isCastSuspended) return null;
+      let guestUrl: string | null = null;
+      let guestTitle: string | null = null;
+      const el = webviewRef.current;
+      if (el) {
+        try {
+          guestUrl = sanitizeLiveWebviewUrl(el.getURL?.());
+        } catch {
+          guestUrl = null;
+        }
+        try {
+          const rawTitle = el.getTitle?.();
+          if (typeof rawTitle === 'string') {
+            const trimmedTitle = rawTitle.trim();
+            if (trimmedTitle && trimmedTitle.toLowerCase() !== 'about:blank') {
+              guestTitle = trimmedTitle;
+            }
+          }
+        } catch {
+          guestTitle = null;
+        }
+      }
+      if (state.isWebPane) {
+        const url =
+          guestUrl ??
+          sanitizeLiveWebviewUrl(state.webCurrentUrl) ??
+          sanitizeLiveWebviewUrl(state.resolvedWebSrc);
+        if (!url) return null;
+        return { url, title: guestTitle };
+      }
+      const fallbackUrl = sanitizeLiveWebviewUrl(liveGuestUrlRef.current);
+      const url = guestUrl ?? fallbackUrl;
+      if (!url) return null;
+      const trackedTitle =
+        fallbackUrl && normalizeWebDedupUrl(url) === normalizeWebDedupUrl(fallbackUrl)
+          ? liveGuestTitleRef.current.trim() || null
+          : null;
+      return {
+        url,
+        title: trackedTitle ?? guestTitle,
+      };
+    };
+    registerPaneLiveSnapshotReader(pane.slotIndex, reader);
+    return () => {
+      registerPaneLiveSnapshotReader(pane.slotIndex, null);
+    };
+  }, [pane.slotIndex, registerPaneLiveSnapshotReader]);
 
   const livePlatformForAuth: PlatformId | null = isLivePlatform(pane.platform)
     ? pane.platform

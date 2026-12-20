@@ -6,7 +6,12 @@ import {
   resolveMiniPaneState,
   type MiniAudioOverride,
 } from '../../shared/mini-window';
-import { DEFAULT_STAGE_ROW_RATIO, clampStageRowRatio, getVisibleSlotCount } from '../../shared/stage-layout';
+import {
+  DEFAULT_STAGE_ROW_RATIO,
+  clampStageRowRatio,
+  getVisibleSlotCount,
+  type LivePaneUrlSnapshot,
+} from '../../shared/stage-layout';
 import type {
   AppSettings,
   AuthStatusMap,
@@ -56,6 +61,10 @@ interface SplitGridProps {
   onDetectedCategory: (binding: PaneRoomBinding, result: DirectStreamResult) => void;
   onBookmarkFromPane: BookmarkFromPane;
   getPaneNavigationGeneration: (slotIndex: number) => number;
+  registerPaneLiveSnapshotReader?: (
+    slotIndex: number,
+    reader: (() => LivePaneUrlSnapshot | null) | null
+  ) => void;
   onChangeSplitRatios: (ratios: SplitRatios) => void;
   onLoadUrlInPane: (
     slotIndex: number,
@@ -152,6 +161,7 @@ export function SplitGrid({
   onDetectedCategory,
   onBookmarkFromPane,
   getPaneNavigationGeneration,
+  registerPaneLiveSnapshotReader,
   onChangeSplitRatios,
   onLoadUrlInPane,
   onLoadChannelInPane,
@@ -463,6 +473,7 @@ export function SplitGrid({
               onDetectedCategory={onDetectedCategory}
               onBookmarkFromPane={onBookmarkFromPane}
               getPaneNavigationGeneration={getPaneNavigationGeneration}
+              registerPaneLiveSnapshotReader={registerPaneLiveSnapshotReader}
               onSelectPane={onSelectPane}
               onLoadUrlInPane={onLoadUrlInPane}
               onLoadChannelInPane={onLoadChannelInPane}

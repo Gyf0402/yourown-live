@@ -23,8 +23,10 @@ import {
   getVisibleSlotCount,
   promoteStageMainInSettings,
   resizeStageDockInSettings,
+  resolveSingleLayoutTargetSlot,
   resolveStageMainSlotIndex,
   syncStageDockOrder,
+  type LivePaneUrlSnapshot,
 } from '../shared/stage-layout';
 import {
   BossVisibilityCoordinator,
@@ -179,6 +181,14 @@ export function App() {
   const exitMiniModeRef = useRef<() => Promise<void>>(async () => {});
   const miniToggleMuteRef = useRef<() => void>(() => {});
   const webviewFullscreenReqRef = useRef(0);
+  const paneLiveSnapshotReadersRef = useRef<Map<number, () => LivePaneUrlSnapshot | null>>(new Map());
+  const registerPaneLiveSnapshotReader = useCallback(
+    (slotIndex: number, reader: (() => LivePaneUrlSnapshot | null) | null) => {
+      if (reader) paneLiveSnapshotReadersRef.current.set(slotIndex, reader);
+      else paneLiveSnapshotReadersRef.current.delete(slotIndex);
+    },
+    []
+  );
   const [webviewPreloadPath, setWebviewPreloadPath] = useState('');
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [watchStatsModalOpen, setWatchStatsModalOpen] = useState(false);
@@ -1385,10 +1395,33 @@ export function App() {
     const current = settingsRef.current;
     if ((layout === 'stage' && current.layout === 'stage') || (layout === '1x1' && current.layout === '1x1')) return;
 
-    const result = changeLayoutInSettings(current, layout, {
+    const layoutOptions = {
       activeSlotIndex: activeSlotRef.current,
       maximizedSlotIndex: maximizedSlotRef.current,
       fullscreenSlotIndex: fullscreenSlotRef.current,
+    };
+    const slotLiveSnapshots: Partial<Record<number, LivePaneUrlSnapshot>> = {};
+    if (layout === '1x1') {
+      const targetSlot = resolveSingleLayoutTargetSlot(current, layoutOptions);
+      if (targetSlot > 0) {
+        const readSnapshot = (slot: number) => {
+          try {
+            return paneLiveSnapshotReadersRef.current.get(slot)?.() ?? null;
+          } catch {
+            return null;
+          }
+        };
+        const targetSnapshot = readSnapshot(targetSlot);
+        if (targetSnapshot) slotLiveSnapshots[targetSlot] = targetSnapshot;
+        const firstSnapshot = readSnapshot(0);
+        if (firstSnapshot) slotLiveSnapshots[0] = firstSnapshot;
+      }
+    }
+
+    const result = changeLayoutInSettings(current, layout, {
+      ...layoutOptions,
+      slotLiveSnapshots,
+      channels: channelsRef.current,
     });
     const { migratedSlots, nextVisibleCount, nextActiveSlot } = result;
 
@@ -2326,6 +2359,7 @@ export function App() {
           onDetectedCategory={handleRoomMeta}
           onBookmarkFromPane={handleBookmarkFromPane}
           getPaneNavigationGeneration={getPaneNavigationGeneration}
+          registerPaneLiveSnapshotReader={registerPaneLiveSnapshotReader}
           onChangeSplitRatios={handleChangeSplitRatios}
           onLoadUrlInPane={loadUrlInPane}
           onLoadChannelInPane={loadChannelInPane}
