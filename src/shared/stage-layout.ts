@@ -120,3 +120,120 @@ export function resizeStageDockInSettings(
     migratedSlots,
   };
 }
+
+export interface LayoutChangeOptions {
+  activeSlotIndex?: number | null;
+  maximizedSlotIndex?: number | null;
+  fullscreenSlotIndex?: number | null;
+}
+
+export function resolveSingleLayoutTargetSlot(
+  prev: Pick<AppSettings, 'layout' | 'stageDockCount' | 'stageMainSlotIndex' | 'panes'>,
+  options: LayoutChangeOptions = {}
+): number {
+  const prevVisibleCount = getVisibleSlotCount(prev);
+  const hasRoom = (slot: unknown): slot is number =>
+    isVisibleSlot(slot, prevVisibleCount) && Boolean(prev.panes[slot]?.url);
+
+  const candidates: Array<number | null | undefined> = [
+    options.fullscreenSlotIndex,
+    options.maximizedSlotIndex,
+    options.activeSlotIndex,
+    prev.layout === 'stage' ? resolveStageMainSlotIndex(prev) : null,
+  ];
+  for (const candidate of candidates) {
+    if (hasRoom(candidate)) return candidate;
+  }
+
+  const firstOccupied = prev.panes.slice(0, prevVisibleCount).find((pane) => Boolean(pane.url));
+  return firstOccupied?.slotIndex ?? 0;
+}
+
+export function changeLayoutInSettings(
+  prev: AppSettings,
+  layout: AppSettings['layout'],
+  options: LayoutChangeOptions = {}
+): {
+  settings: AppSettings;
+  nextVisibleCount: number;
+  migratedSlots: { from: number; to: number } | null;
+  nextActiveSlot: number;
+} {
+  if ((layout === '1x1' && prev.layout === '1x1') || (layout === 'stage' && prev.layout === 'stage')) {
+    const visibleCount = getVisibleSlotCount(prev);
+    return {
+      settings: prev,
+      nextVisibleCount: visibleCount,
+      migratedSlots: null,
+      nextActiveSlot: isVisibleSlot(options.activeSlotIndex, visibleCount) ? options.activeSlotIndex : 0,
+    };
+  }
+
+  if (layout === '1x1') {
+    const targetSlot = resolveSingleLayoutTargetSlot(prev, options);
+    let panes = prev.panes;
+    let soloSlotIndex = prev.soloSlotIndex;
+    let stageMainSlotIndex = prev.stageMainSlotIndex;
+    let migratedSlots: { from: number; to: number } | null = null;
+
+    if (targetSlot > 0 && prev.panes[targetSlot] && prev.panes[0]) {
+      panes = [...prev.panes];
+      panes[0] = { ...prev.panes[targetSlot], slotIndex: 0 };
+      panes[targetSlot] = { ...prev.panes[0], slotIndex: targetSlot };
+      migratedSlots = { from: targetSlot, to: 0 };
+      soloSlotIndex = soloSlotIndex === targetSlot ? 0 : null;
+      if (stageMainSlotIndex === targetSlot) stageMainSlotIndex = 0;
+      else if (stageMainSlotIndex === 0) stageMainSlotIndex = targetSlot;
+    } else if (soloSlotIndex !== null && soloSlotIndex >= 1) {
+      soloSlotIndex = null;
+    }
+
+    return {
+      settings: {
+        ...prev,
+        layout,
+        panes,
+        soloSlotIndex,
+        ...(stageMainSlotIndex !== undefined ? { stageMainSlotIndex } : {}),
+        splitRatios: { col: 50, row: 50 },
+      },
+      nextVisibleCount: 1,
+      migratedSlots,
+      nextActiveSlot: 0,
+    };
+  }
+
+  const next: AppSettings = { ...prev, layout };
+  if (layout === 'stage') {
+    next.stageDockCount = clampStageDockCount(prev.stageDockCount);
+  }
+  const nextVisibleCount = getVisibleSlotCount(next);
+  if (next.soloSlotIndex !== null && next.soloSlotIndex >= nextVisibleCount) {
+    next.soloSlotIndex = null;
+  }
+
+  if (layout === 'stage') {
+    const activeSlot = options.activeSlotIndex;
+    next.stageMainSlotIndex = isVisibleSlot(activeSlot, nextVisibleCount) && prev.panes[activeSlot]?.url
+      ? activeSlot
+      : resolveStageMainSlotIndex(next);
+    next.splitRatios = { col: prev.splitRatios?.col ?? 50, row: DEFAULT_STAGE_ROW_RATIO };
+    return {
+      settings: next,
+      nextVisibleCount,
+      migratedSlots: null,
+      nextActiveSlot: isVisibleSlot(activeSlot, nextVisibleCount) ? activeSlot : next.stageMainSlotIndex,
+    };
+  }
+
+  next.splitRatios =
+    layout === '1+2'
+      ? { col: 64, row: prev.layout === 'stage' ? 50 : prev.splitRatios?.row ?? 50 }
+      : { col: 50, row: 50 };
+  return {
+    settings: next,
+    nextVisibleCount,
+    migratedSlots: null,
+    nextActiveSlot: isVisibleSlot(options.activeSlotIndex, nextVisibleCount) ? options.activeSlotIndex : 0,
+  };
+}

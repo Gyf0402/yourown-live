@@ -563,6 +563,8 @@ export const LivePane = memo(function LivePane({
   onDetectedCategoryRef.current = onDetectedCategory;
   const onWebviewHtmlFullscreenChangeRef = useRef(onWebviewHtmlFullscreenChange);
   onWebviewHtmlFullscreenChangeRef.current = onWebviewHtmlFullscreenChange;
+  const onSelectPaneRef = useRef(onSelectPane);
+  onSelectPaneRef.current = onSelectPane;
   const lastEpochRef = useRef(platformReloadEpoch);
   const lastSlotReloadRef = useRef(slotReloadTick);
   const isMediaActivelyPlayingRef = useRef(false);
@@ -602,6 +604,8 @@ export const LivePane = memo(function LivePane({
   const dockPreview = stageRole === 'dock' && !isMaximized && !isPlayerFullscreen;
   const compactDock = dockPreview && !isMiniTarget;
   const isDockInteractiveSwitch = compactDock && Boolean(pane.url);
+  const isDockInteractiveSwitchRef = useRef(isDockInteractiveSwitch);
+  isDockInteractiveSwitchRef.current = isDockInteractiveSwitch;
 
   const platformMeta = pane.platform ? getChannelPlatformMeta(pane.platform) : null;
 
@@ -1742,6 +1746,13 @@ export const LivePane = memo(function LivePane({
       }
     };
 
+    const handleWebviewFocus = () => {
+      if (!isDockInteractiveSwitchRef.current) {
+        onSelectPaneRef.current(pane.slotIndex);
+      }
+    };
+
+    el.addEventListener('focus', handleWebviewFocus);
     el.addEventListener('did-start-loading', handleStartLoading);
     el.addEventListener('did-stop-loading', handleStopLoading);
     el.addEventListener('did-finish-load', handleFinishLoad);
@@ -1762,6 +1773,7 @@ export const LivePane = memo(function LivePane({
       if (inHtmlFullscreen) {
         onWebviewHtmlFullscreenChangeRef.current(pane.slotIndex, false);
       }
+      el.removeEventListener('focus', handleWebviewFocus);
       el.removeEventListener('did-start-loading', handleStartLoading);
       el.removeEventListener('did-stop-loading', handleStopLoading);
       el.removeEventListener('did-finish-load', handleFinishLoad);
