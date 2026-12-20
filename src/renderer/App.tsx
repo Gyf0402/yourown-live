@@ -183,9 +183,13 @@ export function App() {
   const webviewFullscreenReqRef = useRef(0);
   const paneLiveSnapshotReadersRef = useRef<Map<number, () => LivePaneUrlSnapshot | null>>(new Map());
   const registerPaneLiveSnapshotReader = useCallback(
-    (slotIndex: number, reader: (() => LivePaneUrlSnapshot | null) | null) => {
-      if (reader) paneLiveSnapshotReadersRef.current.set(slotIndex, reader);
-      else paneLiveSnapshotReadersRef.current.delete(slotIndex);
+    (slotIndex: number, reader: () => LivePaneUrlSnapshot | null) => {
+      paneLiveSnapshotReadersRef.current.set(slotIndex, reader);
+      return () => {
+        if (paneLiveSnapshotReadersRef.current.get(slotIndex) === reader) {
+          paneLiveSnapshotReadersRef.current.delete(slotIndex);
+        }
+      };
     },
     []
   );

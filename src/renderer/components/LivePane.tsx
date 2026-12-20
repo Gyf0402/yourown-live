@@ -402,8 +402,8 @@ interface LivePaneProps {
   getPaneNavigationGeneration: (slotIndex: number) => number;
   registerPaneLiveSnapshotReader?: (
     slotIndex: number,
-    reader: (() => LivePaneUrlSnapshot | null) | null
-  ) => void;
+    reader: () => LivePaneUrlSnapshot | null
+  ) => () => void;
   onSelectPane: (slotIndex: number) => void;
   onLoadUrlInPane: (
     slotIndex: number,
@@ -1600,9 +1600,11 @@ export const LivePane = memo(function LivePane({
         setGuestLiveRoom(null);
       }
 
-      const urlChanged = nextUrl !== liveGuestUrlRef.current;
+      const prevUrl = liveGuestUrlRef.current;
+      const urlChanged = nextUrl !== prevUrl;
+      const normChanged = normalizeWebDedupUrl(nextUrl) !== normalizeWebDedupUrl(prevUrl);
       liveGuestUrlRef.current = nextUrl;
-      if (roomChanged || (isFullDocumentNav && urlChanged)) {
+      if (roomChanged || (isFullDocumentNav && urlChanged) || (!nextResolved && normChanged)) {
         liveGuestTitleRef.current = '';
       }
       if (isFullDocumentNav || roomChanged) {
@@ -2489,7 +2491,7 @@ export const LivePane = memo(function LivePane({
           guestUrl = null;
         }
         try {
-          const rawTitle = el.getTitle?.();
+          const rawTitle = typeof el.getTitle === 'function' ? el.getTitle() : '';
           if (typeof rawTitle === 'string') {
             const trimmedTitle = rawTitle.trim();
             if (trimmedTitle && trimmedTitle.toLowerCase() !== 'about:blank') {
@@ -2520,10 +2522,7 @@ export const LivePane = memo(function LivePane({
         title: trackedTitle ?? guestTitle,
       };
     };
-    registerPaneLiveSnapshotReader(pane.slotIndex, reader);
-    return () => {
-      registerPaneLiveSnapshotReader(pane.slotIndex, null);
-    };
+    return registerPaneLiveSnapshotReader(pane.slotIndex, reader);
   }, [pane.slotIndex, registerPaneLiveSnapshotReader]);
 
   const livePlatformForAuth: PlatformId | null = isLivePlatform(pane.platform)

@@ -201,7 +201,11 @@ export function applyLiveSnapshotToPane(
         initialParsed.roomId.trim().toLowerCase() === liveParsed.roomId.trim().toLowerCase()
     );
     if (sameRoom) {
-      if (liveParsed.platform === 'xiaohongshu' && liveParsed.url !== pane.url) {
+      if (
+        liveParsed.platform === 'xiaohongshu' &&
+        liveParsed.url !== pane.url &&
+        (/[?&]xsec_token=/i.test(liveParsed.url) || !/[?&]xsec_token=/i.test(pane.url))
+      ) {
         return { ...pane, url: liveParsed.url };
       }
       return pane;

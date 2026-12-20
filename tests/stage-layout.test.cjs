@@ -477,6 +477,34 @@ test('切回单屏时保留页内导航后的地址，跨房不误绑原收藏�
   // 4) 异常/非 HTTP(S) URL 校验失败时回退原 pane
   const invalidRes = applyLiveSnapshotToPane(liveDual.panes[1], { url: 'chrome-error://chromewebdata/' }, channels);
   assert.equal(invalidRes, liveDual.panes[1]);
+
+  // 5) 小红书同房迁移：无 token 可升级到带 token 地址，已有 token 不被无 token 地址覆盖
+  const xhsSigned = {
+    slotIndex: 1,
+    channelId: 'ch-xhs',
+    url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=keepme',
+    platform: 'xiaohongshu',
+    title: '小红书主播',
+    muted: false,
+    mode: 'full',
+  };
+  assert.equal(
+    applyLiveSnapshotToPane(xhsSigned, { url: 'https://www.xiaohongshu.com/livestream/5705123456789012' }, channels),
+    xhsSigned
+  );
+  const xhsUnsigned = { ...xhsSigned, url: 'https://www.xiaohongshu.com/livestream/5705123456789012' };
+  const xhsUpgraded = applyLiveSnapshotToPane(
+    xhsUnsigned,
+    { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123' },
+    channels
+  );
+  assert.equal(xhsUpgraded.url, 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123');
+  assert.equal(xhsUpgraded.channelId, 'ch-xhs');
+
+  // 原 settings 对象保持不可变
+  assert.equal(liveDual.panes[0].url, 'https://live.bilibili.com/3001');
+  assert.equal(liveDual.panes[1].url, 'https://live.bilibili.com/3002');
+  assert.equal(liveDual.panes[1].channelId, 'ch-3002');
 });
 
 function loadLivePaneModule(hooks, fakeWindow) {
@@ -765,31 +793,46 @@ function makeLivePaneTestProps(overrides) {
 test('回归：直播网页模式与自由网页模式在右侧窗格页内跳转后切单屏保留新地址，且切回双屏保留原首槽', () => {
   const scenarios = [
     {
-      label: '直播网页模式（真实直播域名）',
+      label: '直播网页模式（真实直播域名 · did-navigate）',
       platform: 'bilibili',
       mode: 'full',
+      navEvent: 'did-navigate',
       leftUrl: 'https://live.bilibili.com/3001',
       rightEntryUrl: 'https://live.bilibili.com/3002',
       rightNavigatedUrl: 'https://live.bilibili.com/3999',
       rightNavigatedTitle: '直播间 3999',
     },
     {
-      label: '直播网页模式（本地模拟页面）',
+      label: '直播网页模式（本地模拟页面 · did-navigate-in-page + getURL 不可用回退）',
       platform: 'bilibili',
       mode: 'full',
+      navEvent: 'did-navigate-in-page',
+      fallbackOnly: true,
       leftUrl: 'http://127.0.0.1:41234/3001',
       rightEntryUrl: 'http://127.0.0.1:41234/3002',
       rightNavigatedUrl: 'http://127.0.0.1:41234/3999',
       rightNavigatedTitle: '本地直播页 3999',
     },
     {
-      label: '自由网页模式（本地模拟页面）',
+      label: '自由网页模式（本地模拟页面 · did-navigate）',
       platform: 'web',
       mode: 'pure',
+      navEvent: 'did-navigate',
       leftUrl: 'http://127.0.0.1:41234/3001',
       rightEntryUrl: 'http://127.0.0.1:41234/3002',
       rightNavigatedUrl: 'http://127.0.0.1:41234/3999',
       rightNavigatedTitle: '自由网页 3999',
+    },
+    {
+      label: '自由网页模式（本地模拟页面 · did-navigate-in-page + getURL 不可用回退）',
+      platform: 'web',
+      mode: 'pure',
+      navEvent: 'did-navigate-in-page',
+      fallbackOnly: true,
+      leftUrl: 'http://127.0.0.1:41234/3001',
+      rightEntryUrl: 'http://127.0.0.1:41234/3002',
+      rightNavigatedUrl: 'http://127.0.0.1:41234/3999',
+      rightNavigatedTitle: '自由网页 SPA 3999',
     },
   ];
 
@@ -878,8 +921,10 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
     let activeSlotIndex = 0;
     const readers = new Map();
     const registerReader = (slotIndex, reader) => {
-      if (reader) readers.set(slotIndex, reader);
-      else readers.delete(slotIndex);
+      readers.set(slotIndex, reader);
+      return () => {
+        if (readers.get(slotIndex) === reader) readers.delete(slotIndex);
+      };
     };
 
     const slot0 = createSlotHarness(fakeWindow);
@@ -913,12 +958,21 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
     // 2) 点击右侧窗格 WebView 并通过页内链接跳转到 /3999
     slot1.getWebview().emit('focus');
     assert.equal(activeSlotIndex, 1, `${sc.label}: focus 应选中右侧窗格`);
-    slot1.getWebview().setUrl(sc.rightNavigatedUrl, sc.rightNavigatedTitle);
-    slot1.getWebview().emit('did-navigate', { url: sc.rightNavigatedUrl, isMainFrame: true });
-    renderSlot(slot1, 1);
-    assert.equal(slot1.getWebview().getURL(), sc.rightNavigatedUrl, sc.label);
+    if (sc.fallbackOnly) {
+      // 模拟 guest.getURL() 暂不可用（返回 about:blank），强制验证 LivePane 真实导航监听器写入的 liveGuestUrlRef / webCurrentUrl
+      slot1.getWebview().setUrl('about:blank', sc.rightNavigatedTitle);
+      slot1.getWebview().emit(sc.navEvent, { url: sc.rightNavigatedUrl, isMainFrame: true });
+      renderSlot(slot1, 1);
+      assert.equal(slot1.getWebview().getURL(), 'about:blank', sc.label);
+    } else {
+      slot1.getWebview().setUrl(sc.rightNavigatedUrl, sc.rightNavigatedTitle);
+      slot1.getWebview().emit(sc.navEvent, { url: sc.rightNavigatedUrl, isMainFrame: true });
+      renderSlot(slot1, 1);
+      assert.equal(slot1.getWebview().getURL(), sc.rightNavigatedUrl, sc.label);
+    }
 
     // 3) 点击顶栏「单屏」：读取当前主框架快照并执行布局切换
+    const prevSettingsRef = settings;
     const targetSlot = resolveSingleLayoutTargetSlot(settings, { activeSlotIndex });
     assert.equal(targetSlot, 1, sc.label);
     const slotLiveSnapshots = {
@@ -934,10 +988,17 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
     activeSlotIndex = toSingle.nextActiveSlot;
     navGens[1] += 1;
     navGens[0] += 1;
+    assert.equal(prevSettingsRef.panes[1].url, sc.rightEntryUrl, `${sc.label}: 原 settings 保持不可变`);
 
-    // 槽 1 卸载，槽 0 按迁移后的 pane 重建 WebView
+    // 槽 1 卸载，槽 0 按迁移后的 pane 重建 WebView；同时验证旧 cleanup 不会误删新注册的 reader
+    const staleReader = readers.get(1);
+    const replacementReader = () => ({ url: sc.rightNavigatedUrl });
+    const disposeReplacement = registerReader(1, replacementReader);
     slot1.unmount();
-    assert.equal(readers.has(1), false, `${sc.label}: 卸载槽 1 应注销快照读取器`);
+    assert.notEqual(staleReader, replacementReader);
+    assert.equal(readers.get(1), replacementReader, `${sc.label}: 旧 reader cleanup 不应误删新注册 reader`);
+    disposeReplacement();
+    assert.equal(readers.has(1), false, `${sc.label}: 注销新 reader 后槽 1 应清空`);
     const singleRender = renderSlot(slot0, 0);
     const singleWebviewEls = collectElements(singleRender.tree, (el) => el.type === 'webview');
     assert.equal(singleWebviewEls.length, 1, sc.label);
