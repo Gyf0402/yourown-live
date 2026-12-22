@@ -599,6 +599,7 @@ export const LivePane = memo(function LivePane({
   const liveGuestUrlRef = useRef(pane.url || '');
   const guestNavigationRef = useRef(0);
   const liveGuestTitleRef = useRef('');
+  const staleGuestTitleRef = useRef<{ normUrl: string; title: string } | null>(null);
   const [guestLiveRoom, setGuestLiveRoom] = useState<{
     platform: PlatformId;
     roomId: string;
@@ -990,6 +991,7 @@ export const LivePane = memo(function LivePane({
     setWebAddressInput(pane.url || '');
     liveGuestUrlRef.current = pane.url || '';
     liveGuestTitleRef.current = '';
+    staleGuestTitleRef.current = null;
     setGuestLiveRoom(null);
     setBookmarkingRoom(false);
     setWebAddressFocused(false);
@@ -1463,7 +1465,7 @@ export const LivePane = memo(function LivePane({
         setWebCanGoBack((cur) => (cur === nextBack ? cur : nextBack));
         setWebCanGoForward((cur) => (cur === nextFwd ? cur : nextFwd));
         const curUrl = el.getURL?.();
-        if (curUrl) {
+        if (curUrl && sanitizeLiveWebviewUrl(curUrl)) {
           setWebCurrentUrl((cur) => (cur === curUrl ? cur : curUrl));
           if (!webAddressFocusedRef.current) {
             setWebAddressInput((cur) => (cur === curUrl ? cur : curUrl));
@@ -1629,6 +1631,12 @@ export const LivePane = memo(function LivePane({
       const normChanged = normalizeWebDedupUrl(nextUrl) !== normalizeWebDedupUrl(prevUrl);
       liveGuestUrlRef.current = nextUrl;
       if (roomChanged || (isFullDocumentNav && urlChanged) || (!nextResolved && normChanged)) {
+        const invalidatedTitle = liveGuestTitleRef.current.trim() || staleGuestTitleRef.current?.title || '';
+        const nextNormUrl = normalizeWebDedupUrl(nextUrl);
+        staleGuestTitleRef.current =
+          invalidatedTitle && nextNormUrl
+            ? { normUrl: nextNormUrl, title: invalidatedTitle }
+            : null;
         liveGuestTitleRef.current = '';
       }
       if (isFullDocumentNav || roomChanged) {
@@ -1668,7 +1676,7 @@ export const LivePane = memo(function LivePane({
         }
         return;
       }
-      if (navEv.url) {
+      if (navEv.url && sanitizeLiveWebviewUrl(navEv.url)) {
         const nextUrl = navEv.url;
         setWebCurrentUrl((cur) => (cur === nextUrl ? cur : nextUrl));
         if (!webAddressFocusedRef.current) {
@@ -1682,13 +1690,14 @@ export const LivePane = memo(function LivePane({
 
     const handleNavigateInPage = (event: Event) => {
       const navEv = event as CustomEvent & { url?: string; isMainFrame?: boolean };
+      if (navEv.isMainFrame === false) return;
       if (!isWebPane) {
-        if (navEv.isMainFrame !== false && navEv.url) {
+        if (navEv.url) {
           handleLiveGuestUrlChange(navEv.url, false);
         }
         return;
       }
-      if (navEv.url) {
+      if (navEv.url && sanitizeLiveWebviewUrl(navEv.url)) {
         const nextUrl = navEv.url;
         setWebCurrentUrl((cur) => (cur === nextUrl ? cur : nextUrl));
         if (!webAddressFocusedRef.current) {
@@ -1758,6 +1767,7 @@ export const LivePane = memo(function LivePane({
             ));
         if (cleanMetaTitle && !isPlazaOrGenericFallback) {
           liveGuestTitleRef.current = cleanMetaTitle;
+          staleGuestTitleRef.current = null;
           syncWatchTrackerRef.current();
           onUpdateTitleRef.current(pane.slotIndex, cleanMetaTitle);
         }
@@ -2514,13 +2524,24 @@ export const LivePane = memo(function LivePane({
       const fallbackUrl = sanitizeLiveWebviewUrl(liveGuestUrlRef.current);
       const url = guestUrl ?? fallbackUrl;
       if (!url) return null;
+      const normUrl = normalizeWebDedupUrl(url);
       const trackedTitle =
-        fallbackUrl && normalizeWebDedupUrl(url) === normalizeWebDedupUrl(fallbackUrl)
+        fallbackUrl && normUrl && normUrl === normalizeWebDedupUrl(fallbackUrl)
           ? liveGuestTitleRef.current.trim() || null
           : null;
+      const staleGuestTitle = staleGuestTitleRef.current;
+      const safeGuestTitle =
+        !trackedTitle &&
+        guestTitle &&
+        normUrl &&
+        staleGuestTitle &&
+        staleGuestTitle.normUrl === normUrl &&
+        guestTitle === staleGuestTitle.title
+          ? null
+          : guestTitle;
       return {
         url,
-        title: trackedTitle ?? guestTitle,
+        title: trackedTitle ?? safeGuestTitle,
       };
     };
     return registerPaneLiveSnapshotReader(pane.slotIndex, reader);

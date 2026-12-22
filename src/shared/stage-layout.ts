@@ -627,6 +627,37 @@ export function sanitizeLiveWebviewUrl(rawUrl: unknown): string | null {
   }
 }
 
+type XsecTokenState = 'missing' | 'valid' | 'invalid';
+
+function inspectXsecToken(rawUrl: string): {
+  state: XsecTokenState;
+  hasAnyNonEmpty: boolean;
+} {
+  try {
+    const parsed = new URL(rawUrl);
+    const values = parsed.searchParams.getAll('xsec_token');
+    if (values.length === 0) return { state: 'missing', hasAnyNonEmpty: false };
+    const trimmed = values.map((v) => v.trim());
+    const hasAnyNonEmpty = trimmed.some((v) => v.length > 0);
+    const allNonEmpty = trimmed.every((v) => v.length > 0);
+    return {
+      state: allNonEmpty && new Set(trimmed).size === 1 ? 'valid' : 'invalid',
+      hasAnyNonEmpty,
+    };
+  } catch {
+    return { state: 'missing', hasAnyNonEmpty: false };
+  }
+}
+
+function normalizeSameRoomXhsSnapshotUrl(liveUrl: string): string {
+  const parsed = new URL(liveUrl);
+  parsed.hash = '';
+  if (!parsed.port) {
+    parsed.protocol = 'https:';
+  }
+  return parsed.toString();
+}
+
 export function applyLiveSnapshotToPane(
   pane: PaneSlot,
   snapshot?: LivePaneUrlSnapshot | null,
@@ -677,13 +708,20 @@ export function applyLiveSnapshotToPane(
         initialParsed.platform === liveParsed.platform &&
         initialParsed.roomId.trim().toLowerCase() === liveParsed.roomId.trim().toLowerCase()
     );
-    if (sameRoom) {
-      if (
-        liveParsed.platform === 'xiaohongshu' &&
-        liveParsed.url !== pane.url &&
-        (/[?&]xsec_token=/i.test(liveParsed.url) || !/[?&]xsec_token=/i.test(pane.url))
-      ) {
-        return { ...pane, url: liveParsed.url };
+    if (sameRoom && initialParsed.ok) {
+      if (liveParsed.platform === 'xiaohongshu') {
+        if (liveUrl === pane.url) return pane;
+        const nextXhsUrl = normalizeSameRoomXhsSnapshotUrl(liveUrl);
+        if (nextXhsUrl === pane.url) return pane;
+        const prevXhsUrl = sanitizeLiveWebviewUrl(pane.url) ?? initialParsed.url;
+        const prevToken = inspectXsecToken(prevXhsUrl);
+        const nextToken = inspectXsecToken(nextXhsUrl);
+        if (
+          nextToken.state === 'valid' ||
+          (nextToken.state === 'missing' && !prevToken.hasAnyNonEmpty)
+        ) {
+          return { ...pane, url: nextXhsUrl };
+        }
       }
       return pane;
     }
