@@ -256,6 +256,7 @@ export const LAYOUT_CONFIGS: Record<
   '1+2': { label: '三屏', count: 3, description: '主副三屏 (1+2)' },
   '2x2': { label: '四屏', count: 4, description: '四分屏同看 (2×2)' },
   stage: { label: '导播台', count: 4, description: '主副导播台（上主下多小屏 · 点击秒切）' },
+  custom: { label: '自定义', count: 4, description: '自定义布局（自由贴边拆分 · 独立调比例）' },
 };
 
 export function isValidLayoutMode(value: unknown): value is LayoutMode {

@@ -21,6 +21,7 @@ import type { CastConfigPatch, CastServerStatus, PaneSlot } from '../../shared/t
 interface CastModalProps {
   status: CastServerStatus | null;
   panes: ReadonlyArray<PaneSlot>;
+  visualSlotOrder?: ReadonlyArray<number>;
   bossKeyShortcut?: string;
   onClose: () => void;
   onUpdateConfig: (patch: CastConfigPatch) => Promise<void>;
@@ -53,6 +54,7 @@ function makeQrDataUri(text: string | null): string | null {
 export function CastModal({
   status,
   panes,
+  visualSlotOrder,
   bossKeyShortcut,
   onClose,
   onUpdateConfig,
@@ -173,6 +175,28 @@ export function CastModal({
   };
 
   const activeTv = status?.activeTvDevice ?? null;
+
+  const displayPanes = useMemo(() => {
+    const paneBySlot = new Map(panes.map((p) => [p.slotIndex, p]));
+    const order = visualSlotOrder && visualSlotOrder.length > 0
+      ? visualSlotOrder
+      : panes.map((p) => p.slotIndex);
+    const seen = new Set<number>();
+    const items: Array<{ pane: PaneSlot; label: string; isVisible: boolean }> = [];
+    order.forEach((slotIdx, visualIdx) => {
+      const pane = paneBySlot.get(slotIdx);
+      if (!pane || seen.has(slotIdx)) return;
+      seen.add(slotIdx);
+      items.push({ pane, label: `画面 ${visualIdx + 1}`, isVisible: true });
+    });
+    for (const pane of panes) {
+      if (seen.has(pane.slotIndex)) continue;
+      if (!pane.url && status?.targetSlotIndex !== pane.slotIndex) continue;
+      seen.add(pane.slotIndex);
+      items.push({ pane, label: `隐藏槽 ${pane.slotIndex + 1}`, isVisible: false });
+    }
+    return items;
+  }, [panes, visualSlotOrder, status?.targetSlotIndex]);
 
   return (
     <div
@@ -396,20 +420,19 @@ export function CastModal({
                 <div className="cast-field-row">
                   <span className="cast-field-label">投送画面槽位</span>
                   <div className="cast-pill-group" role="group" aria-label="选择投送到电视的画面槽位">
-                    {[0, 1, 2, 3].map((idx) => {
-                      const p = panes[idx];
-                      const active = status.targetSlotIndex === idx;
+                    {displayPanes.map(({ pane: p, label }) => {
+                      const active = status.targetSlotIndex === p.slotIndex;
                       return (
                         <button
-                          key={idx}
+                          key={p.slotIndex}
                           type="button"
                           className={`cast-seg-btn ${active ? 'active' : ''}`}
-                          title={p?.url ? `画面 ${idx + 1}：${p.title}` : `画面 ${idx + 1}（空闲）`}
+                          title={p.url ? `${label}：${p.title}` : `${label}（空闲）`}
                           onClick={() =>
-                            void runAction(() => onUpdateConfig({ targetSlotIndex: idx }))
+                            void runAction(() => onUpdateConfig({ targetSlotIndex: p.slotIndex }))
                           }
                         >
-                          画面 {idx + 1}
+                          {label}
                         </button>
                       );
                     })}

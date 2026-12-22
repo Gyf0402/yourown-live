@@ -4,8 +4,10 @@ import {
   AudioLines,
   BarChart3,
   ChevronDown,
+  Columns2,
   EyeOff,
   KeyRound,
+  LayoutGrid,
   MessageSquare,
   MessageSquareOff,
   MemoryStick,
@@ -16,6 +18,8 @@ import {
   PictureInPicture2,
   Pin,
   PinOff,
+  RotateCcw,
+  Rows2,
   Sparkles,
   Sun,
   Tv,
@@ -23,11 +27,18 @@ import {
   VolumeX,
   Wand2,
 } from 'lucide-react';
+import { CUSTOM_LAYOUT_TEMPLATES } from '../../shared/custom-layout';
 import { LAYOUT_CONFIGS, PLATFORM_LIST, formatBossKeyShortcut } from '../../shared/platforms';
-import { MAX_STAGE_DOCK_SLOTS, MIN_STAGE_DOCK_SLOTS, clampStageDockCount } from '../../shared/stage-layout';
+import {
+  MAX_STAGE_DOCK_SLOTS,
+  MIN_STAGE_DOCK_SLOTS,
+  resolveStageDockOrder,
+} from '../../shared/stage-layout';
 import type {
   AppSettings,
   AuthStatusMap,
+  CustomLayoutTemplateId,
+  CustomSplitDirection,
   DanmakuArea,
   DanmakuMode,
   LayoutMode,
@@ -35,7 +46,7 @@ import type {
   ThemeMode,
 } from '../../shared/types';
 import { DANMAKU_AREA_OPTIONS, DanmakuSettingsPopover } from './DanmakuSettingsPopover';
-import { LayoutGlyph } from './LayoutGlyph';
+import { CustomTemplateGlyph, LayoutGlyph } from './LayoutGlyph';
 import { LayoutPresetMenu, type LayoutPresetMenuProps } from './LayoutPresetMenu';
 import appIconUrl from '../assets/app-icon.png';
 
@@ -47,6 +58,12 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onChangeLayout: (layout: LayoutMode) => void;
   onChangeStageDockCount: (delta: -1 | 1) => void;
+  onQuickSplitCustom?: (direction: CustomSplitDirection) => void;
+  onApplyCustomTemplate?: (templateId: CustomLayoutTemplateId) => void;
+  onResetCustomRatios?: () => void;
+  canSplitCustomHorizontal?: boolean;
+  canSplitCustomVertical?: boolean;
+  customSplitBlockedReason?: string;
   onToggleGlobalMute: () => void;
   onToggleAlwaysOnTop: () => void;
   canEnterMiniMode?: boolean;
@@ -79,7 +96,7 @@ interface TopBarProps {
   onOpenUpdateModal: () => void;
 }
 
-const LAYOUT_ORDER: LayoutMode[] = ['1x1', '1x2', '2x1', '1+2', '2x2', 'stage'];
+const LAYOUT_ORDER: LayoutMode[] = ['1x1', '1x2', '2x1', '1+2', '2x2', 'stage', 'custom'];
 const THEME_LABELS: Record<ThemeMode, string> = {
   light: '浅色',
   dark: '暗色',
@@ -116,6 +133,12 @@ export function TopBar({
   onToggleSidebar,
   onChangeLayout,
   onChangeStageDockCount,
+  onQuickSplitCustom,
+  onApplyCustomTemplate,
+  onResetCustomRatios,
+  canSplitCustomHorizontal = true,
+  canSplitCustomVertical = true,
+  customSplitBlockedReason,
   onToggleGlobalMute,
   onToggleAlwaysOnTop,
   canEnterMiniMode = false,
@@ -148,13 +171,15 @@ export function TopBar({
   onOpenUpdateModal,
 }: TopBarProps) {
   const loggedInCount = PLATFORM_LIST.filter((p) => authStatus[p.id]?.loggedIn).length;
-  const dockCount = clampStageDockCount(settings.stageDockCount);
-  const [popover, setPopover] = useState<'danmaku' | 'preferences' | 'presets' | null>(null);
+  const dockCount = resolveStageDockOrder(settings).length;
+  const [popover, setPopover] = useState<'danmaku' | 'preferences' | 'presets' | 'custom-templates' | null>(null);
   const closePopoversEpochRef = useRef(closePopoversEpoch);
   const dmMenuOpen = popover === 'danmaku';
   const prefsOpen = popover === 'preferences';
+  const customTplOpen = popover === 'custom-templates';
   const dmPopoverRef = useRef<HTMLDivElement | null>(null);
   const prefsRef = useRef<HTMLDivElement | null>(null);
+  const customTplRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (closePopoversEpochRef.current !== closePopoversEpoch) {
       closePopoversEpochRef.current = closePopoversEpoch;
@@ -179,6 +204,7 @@ export function TopBar({
 
   usePopoverDismiss(dmMenuOpen, dmPopoverRef, () => setPopover(null));
   usePopoverDismiss(prefsOpen, prefsRef, () => setPopover(null));
+  usePopoverDismiss(customTplOpen, customTplRef, () => setPopover(null));
 
   const qualityMode = settings.stageQualityMode ?? 'quality';
   const prefsActiveCount = [settings.autoHighestQuality, settings.hideGiftEffects, settings.volumeNormalize,
@@ -247,6 +273,79 @@ export function TopBar({
             >
               +
             </button>
+          </div>
+        )}
+        {settings.layout === 'custom' && (
+          <div className="custom-layout-toolbar" role="group" aria-label="自定义布局操作">
+            <button
+              type="button"
+              className="layout-pill custom-tb-btn"
+              disabled={!canSplitCustomHorizontal}
+              onClick={() => onQuickSplitCustom?.('horizontal')}
+              data-tip={canSplitCustomHorizontal ? '左右拆分当前画面' : (customSplitBlockedReason || '无法继续拆分')}
+              aria-label="左右拆分当前画面"
+            >
+              <Columns2 size={14} />
+            </button>
+            <button
+              type="button"
+              className="layout-pill custom-tb-btn"
+              disabled={!canSplitCustomVertical}
+              onClick={() => onQuickSplitCustom?.('vertical')}
+              data-tip={canSplitCustomVertical ? '上下拆分当前画面' : (customSplitBlockedReason || '无法继续拆分')}
+              aria-label="上下拆分当前画面"
+            >
+              <Rows2 size={14} />
+            </button>
+            <div className="custom-template-anchor" ref={customTplRef}>
+              <button
+                type="button"
+                className={`layout-pill custom-tb-tpl-btn ${customTplOpen ? 'active' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={customTplOpen}
+                onClick={() => setPopover(customTplOpen ? null : 'custom-templates')}
+                data-tip="自定义快捷模板"
+              >
+                <LayoutGrid size={13} />
+                <span>模板</span>
+                <ChevronDown size={11} />
+              </button>
+              {customTplOpen && (
+                <div className="menu-popover custom-template-popover" role="menu" aria-label="自定义布局模板">
+                  <div className="menu-popover-title">快捷模板</div>
+                  <div className="custom-template-grid">
+                    {CUSTOM_LAYOUT_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        role="menuitem"
+                        className="custom-template-item"
+                        title={tpl.description}
+                        onClick={() => {
+                          setPopover(null);
+                          onApplyCustomTemplate?.(tpl.id);
+                        }}
+                      >
+                        <CustomTemplateGlyph templateId={tpl.id} />
+                        <span>{tpl.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="custom-template-reset"
+                    onClick={() => {
+                      setPopover(null);
+                      onResetCustomRatios?.();
+                    }}
+                  >
+                    <RotateCcw size={13} />
+                    <span>重置所有分屏比例</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

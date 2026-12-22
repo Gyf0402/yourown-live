@@ -1,17 +1,116 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { MiniWindowBounds, PersistedState, WindowBounds } from '../shared/types';
+import { BASE_PANE_SLOTS } from '../shared/stage-layout';
+import type { AppSettings, MiniWindowBounds, PersistedState, WindowBounds } from '../shared/types';
 
-interface StatePersistenceOptions {
+export function isExtendedLayoutSettings(
+  settings: Partial<AppSettings> | undefined | null
+): boolean {
+  if (!settings || !Array.isArray(settings.panes)) return false;
+  if (settings.panes.length > BASE_PANE_SLOTS) return true;
+  if (settings.layout === 'custom') return true;
+  const dockOrder = Array.isArray(settings.stageDockOrder) ? settings.stageDockOrder : [];
+  if (dockOrder.length > 3) return true;
+  if (dockOrder.length > 0) {
+    const denseCount = 1 + dockOrder.length;
+    if (dockOrder.some((slot) => typeof slot === 'number' && slot >= denseCount)) return true;
+    const mainSlot = typeof settings.stageMainSlotIndex === 'number' ? settings.stageMainSlotIndex : 0;
+    if (mainSlot >= denseCount) return true;
+  }
+  return false;
+}
+
+export interface StatePersistenceOptions {
   getFilePath: () => string;
   getLatestState: () => PersistedState | null;
   getWindowBounds: () => WindowBounds | undefined;
   getMiniWindowBounds?: () => MiniWindowBounds | undefined;
+  beforeOverwrite?: (filePath: string, snapshot: PersistedState) => Promise<void>;
   onStatusChanged?: (failed: boolean, error?: unknown) => void;
   onReadOnlyRecoveryChanged?: (readOnly: boolean, error?: unknown) => void;
   readFile?: (filePath: string) => Promise<string>;
   retryDelayMs?: number;
   files?: Pick<typeof fs, 'mkdir' | 'writeFile' | 'rename'>;
+}
+
+export function createPreExtendedLayoutBackupHook(
+  fileOps: Pick<typeof fs, 'access' | 'readFile' | 'writeFile' | 'rename'> = fs,
+  options?: { maxTransientFailures?: number }
+): (filePath: string, snapshot: PersistedState) => Promise<void> {
+  const maxTransientFailures = options?.maxTransientFailures ?? 2;
+  let checked = false;
+  let transientFailures = 0;
+
+  return async (stateFile: string, snapshot: PersistedState): Promise<void> => {
+    if (checked) return;
+    if (!isExtendedLayoutSettings(snapshot.settings)) return;
+
+    const backupFile = path.join(path.dirname(stateFile), 'livehub-state.pre-extended-layout.bak.json');
+    try {
+      await fileOps.access(backupFile);
+      checked = true;
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        transientFailures += 1;
+        if (transientFailures <= maxTransientFailures) {
+          throw err;
+        }
+        // Never overwrite an unverified backup file when `access` fails with non-ENOENT.
+        return;
+      }
+      // Confirmed ENOENT: backup does not exist yet.
+    }
+
+    let existingRaw: string;
+    try {
+      existingRaw = await fileOps.readFile(stateFile, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        // First save with no existing state file: allow write, keep `checked = false`.
+        return;
+      }
+      transientFailures += 1;
+      if (transientFailures <= maxTransientFailures) {
+        // Let StatePersistence retry before overwriting the original 4-slot file.
+        throw err;
+      }
+      // Persistent I/O failure: do not permanently block authoritative state saves.
+      return;
+    }
+
+    let existing: Partial<PersistedState> | null = null;
+    try {
+      existing = JSON.parse(existingRaw) as Partial<PersistedState> | null;
+    } catch {
+      // Corrupt on-disk JSON cannot be backed up as a legacy 4-slot state.
+      checked = true;
+      return;
+    }
+
+    const onDiskIsLegacy4Slot = Boolean(
+      existing?.settings &&
+      Array.isArray(existing.settings.panes) &&
+      existing.settings.panes.length === BASE_PANE_SLOTS &&
+      !isExtendedLayoutSettings(existing.settings)
+    );
+    if (!onDiskIsLegacy4Slot) {
+      checked = true;
+      return;
+    }
+
+    try {
+      const backupTmp = `${backupFile}.tmp`;
+      await fileOps.writeFile(backupTmp, existingRaw, 'utf-8');
+      await fileOps.rename(backupTmp, backupFile);
+      checked = true;
+    } catch (err) {
+      transientFailures += 1;
+      if (transientFailures <= maxTransientFailures) {
+        throw err;
+      }
+    }
+  };
 }
 
 export class StatePersistence {
@@ -126,6 +225,10 @@ export class StatePersistence {
       };
       await files.mkdir(path.dirname(filePath), { recursive: true });
       await files.writeFile(tmpPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+      if (this.readOnlyRecovery) return false;
+      if (this.options.beforeOverwrite) {
+        await this.options.beforeOverwrite(filePath, snapshot);
+      }
       if (this.readOnlyRecovery) return false;
       await files.rename(tmpPath, filePath);
       this.flushedState = state;

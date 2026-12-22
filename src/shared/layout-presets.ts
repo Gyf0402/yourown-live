@@ -1,14 +1,31 @@
 import {
+  canonicalizeCustomLayout,
+  customLayoutStructureKey,
+  customLayoutsStructurallyEqual,
+  getCustomLayoutSlots,
+  sanitizeCustomLayout,
+} from './custom-layout';
+import {
   buildCanonicalUrl, buildWebRoomId, getChannelDedupKey, isLivePlatform,
   isSafeChannelId, isValidLayoutMode, isValidLiveRoomId, LAYOUT_CONFIGS, parseLiveInput,
   sanitizeXiaohongshuHostId,
 } from './platforms';
 import {
-  clampStageDockCount, clampStageRowRatio, getVisibleSlotCount, MAX_PANE_SLOTS,
-  resolveStageMainSlotIndex, syncStageDockOrder,
+  BASE_PANE_SLOTS,
+  MAX_DESKTOP_PANE_SLOTS,
+  bumpLayoutRevision,
+  clampStageDockCount,
+  clampStageRowRatio,
+  createEmptyPane,
+  getVisibleSlotCount,
+  getVisualSlotOrder,
+  resolveStageDockOrder,
+  resolveStageMainSlotIndex,
+  sanitizeStageDockOrder,
+  syncStageDockOrder,
 } from './stage-layout';
 import type {
-  AppSettings, Channel, LayoutMode, LayoutPreset, LayoutPresetSlot, LiveRoomStatus, PaneSlot, PlatformId, SplitRatios,
+  AppSettings, Channel, CustomLayoutNode, LayoutMode, LayoutPreset, LayoutPresetSlot, LiveRoomStatus, PaneSlot, PlatformId, SplitRatios,
 } from './types';
 
 export const MAX_LAYOUT_PRESETS = 30;
@@ -90,13 +107,40 @@ function splitRatios(layout: LayoutMode, raw: unknown): SplitRatios {
   };
 }
 
-type LayoutFields = Pick<AppSettings, 'layout' | 'stageDockCount' | 'stageMainSlotIndex'>;
+type LayoutFields = Pick<AppSettings, 'layout' | 'stageDockCount' | 'stageMainSlotIndex' | 'stageDockOrder'> & {
+  panes?: ReadonlyArray<PaneSlot>;
+};
 
 function stageFields(settings: LayoutFields, order: ReadonlyArray<number> = []) {
   const stageDockCount = clampStageDockCount(settings.stageDockCount);
   const stageMainSlotIndex = resolveStageMainSlotIndex(settings);
-  const stageDockOrder = syncStageDockOrder(order, getVisibleSlotCount(settings), stageMainSlotIndex);
+  const stageDockOrder = syncStageDockOrder(order, getVisibleSlotCount({
+    layout: 'stage',
+    stageDockCount,
+    stageMainSlotIndex,
+  }), stageMainSlotIndex);
   return { stageDockCount, stageMainSlotIndex, stageDockOrder };
+}
+
+function isSparseStageInput(
+  rawDockOrder: unknown,
+  rawMain: unknown,
+  rawDockCount: number,
+  slotsLength: number
+): rawDockOrder is number[] {
+  if (!Array.isArray(rawDockOrder) || rawDockOrder.length !== rawDockCount) return false;
+  if (typeof rawMain !== 'number' || !Number.isInteger(rawMain) || rawMain < 0 || rawMain >= slotsLength) return false;
+  const maxSlots = Math.min(MAX_DESKTOP_PANE_SLOTS, slotsLength);
+  if (rawMain >= maxSlots) return false;
+  const seen = new Set<number>();
+  for (const s of rawDockOrder) {
+    if (typeof s !== 'number' || !Number.isInteger(s) || s < 0 || s >= maxSlots || s === rawMain || seen.has(s)) {
+      return false;
+    }
+    seen.add(s);
+  }
+  const denseLimit = 1 + rawDockCount;
+  return rawMain >= denseLimit || rawDockOrder.some((s) => s >= denseLimit);
 }
 
 function validSolo(index: unknown, slots: ReadonlyArray<LayoutPresetSlot | null>): number | null {
@@ -175,17 +219,83 @@ function sanitizePreset(raw: unknown, used: ReadonlySet<string>, now: number): L
   const name = normalizeLayoutPresetName(raw.name);
   if (!name) return null;
   const { layout, slots: items } = raw;
-  const fields = {
-    layout, stageDockCount: clampStageDockCount(raw.stageDockCount),
-    stageMainSlotIndex: typeof raw.stageMainSlotIndex === 'number' ? raw.stageMainSlotIndex : undefined,
-  };
-  const slots = Array.from({ length: getVisibleSlotCount(fields) }, (_, i) => sanitizeSlot(items[i], i));
-  if (!slots.some(Boolean)) return null;
   const createdAt = nonNegativeInteger(raw.createdAt, now);
+
+  if (layout === 'custom') {
+    const rawTree = sanitizeCustomLayout(raw.customLayout, MAX_DESKTOP_PANE_SLOTS);
+    if (!rawTree) return null;
+    const { tree, newToOld } = canonicalizeCustomLayout(rawTree);
+    const slots = newToOld.map((oldSlot, newSlot) => sanitizeSlot(items[oldSlot], newSlot));
+    if (!slots.some(Boolean)) return null;
+    const rawSoloIdx = typeof raw.soloSlotIndex === 'number' && Number.isInteger(raw.soloSlotIndex)
+      ? newToOld.indexOf(raw.soloSlotIndex)
+      : -1;
+    return {
+      id: uniqueId(raw.id, used, now),
+      name,
+      version: LAYOUT_PRESET_VERSION,
+      layout,
+      splitRatios: splitRatios(layout, raw.splitRatios),
+      customLayout: tree,
+      soloSlotIndex: rawSoloIdx >= 0 && slots[rawSoloIdx] ? rawSoloIdx : null,
+      slots,
+      createdAt,
+      updatedAt: nonNegativeInteger(raw.updatedAt, createdAt),
+    };
+  }
+
+  if (layout === 'stage') {
+    const dockCount = clampStageDockCount(raw.stageDockCount);
+    if (isSparseStageInput(raw.stageDockOrder, raw.stageMainSlotIndex, dockCount, items.length)) {
+      const order = [raw.stageMainSlotIndex as number, ...raw.stageDockOrder];
+      const slots = order.map((oldSlot, newSlot) => sanitizeSlot(items[oldSlot], newSlot));
+      if (!slots.some(Boolean)) return null;
+      const rawSoloIdx = typeof raw.soloSlotIndex === 'number' && Number.isInteger(raw.soloSlotIndex)
+        ? order.indexOf(raw.soloSlotIndex)
+        : -1;
+      return {
+        id: uniqueId(raw.id, used, now),
+        name,
+        version: LAYOUT_PRESET_VERSION,
+        layout,
+        splitRatios: splitRatios(layout, raw.splitRatios),
+        stageDockCount: dockCount,
+        stageMainSlotIndex: 0,
+        stageDockOrder: Array.from({ length: dockCount }, (_, i) => i + 1),
+        soloSlotIndex: rawSoloIdx >= 0 && slots[rawSoloIdx] ? rawSoloIdx : null,
+        slots,
+        createdAt,
+        updatedAt: nonNegativeInteger(raw.updatedAt, createdAt),
+      };
+    }
+    const fields = {
+      layout,
+      stageDockCount: dockCount,
+      stageMainSlotIndex: typeof raw.stageMainSlotIndex === 'number' ? raw.stageMainSlotIndex : undefined,
+    };
+    const slots = Array.from({ length: getVisibleSlotCount(fields) }, (_, i) => sanitizeSlot(items[i], i));
+    if (!slots.some(Boolean)) return null;
+    return {
+      id: uniqueId(raw.id, used, now),
+      name,
+      version: LAYOUT_PRESET_VERSION,
+      layout,
+      splitRatios: splitRatios(layout, raw.splitRatios),
+      ...stageFields(fields, Array.isArray(raw.stageDockOrder) ? raw.stageDockOrder : []),
+      soloSlotIndex: validSolo(raw.soloSlotIndex, slots),
+      slots,
+      createdAt,
+      updatedAt: nonNegativeInteger(raw.updatedAt, createdAt),
+    };
+  }
+
+  const slots = Array.from({ length: getVisibleSlotCount({ layout }) }, (_, i) => sanitizeSlot(items[i], i));
+  if (!slots.some(Boolean)) return null;
+  const dualSplitReversed = (layout === '1x2' || layout === '2x1') && raw.dualSplitReversed === true ? true : undefined;
   return {
     id: uniqueId(raw.id, used, now), name, version: LAYOUT_PRESET_VERSION, layout,
     splitRatios: splitRatios(layout, raw.splitRatios),
-    ...(layout === 'stage' ? stageFields(fields, Array.isArray(raw.stageDockOrder) ? raw.stageDockOrder : []) : {}),
+    ...(dualSplitReversed ? { dualSplitReversed } : {}),
     soloSlotIndex: validSolo(raw.soloSlotIndex, slots), slots,
     createdAt, updatedAt: nonNegativeInteger(raw.updatedAt, createdAt),
   };
@@ -335,10 +445,8 @@ export function suggestLayoutPresetName(
   settings: AppSettings, stageDockOrder: ReadonlyArray<number>, channels: ReadonlyArray<Channel>,
   existingPresets: ReadonlyArray<LayoutPreset>
 ): string {
-  const stage = stageFields(settings, stageDockOrder);
-  const order = settings.layout === 'stage' ? [stage.stageMainSlotIndex, ...stage.stageDockOrder]
-    : Array.from({ length: getVisibleSlotCount(settings) }, (_, i) => i);
-  const names = order.map((i) => captureSlot(settings.panes[i], channels)?.title).filter(Boolean);
+  const order = getVisualSlotOrder(settings, stageDockOrder);
+  const names = order.map((i) => settings.panes[i] && captureSlot(settings.panes[i], channels)?.title).filter(Boolean);
   return uniqueName(names.join(' / ') || LAYOUT_CONFIGS[settings.layout].label, existingPresets);
 }
 
@@ -349,19 +457,119 @@ export function captureLayoutPreset({
   existingId?: string; createdAt?: number; now?: number;
 }): { ok: true; preset: LayoutPreset } | { ok: false; error: string } {
   const { layout, layoutPresets = [] } = settings;
-  const slots = Array.from({ length: getVisibleSlotCount(settings) }, (_, i) => captureSlot(settings.panes[i], channels));
+  const checked = validateLayoutPresetName(name, layoutPresets, existingId);
+  const presetId = uniqueId(existingId, new Set(layoutPresets.filter((p) => p.id !== existingId).map((p) => p.id)), now);
+
+  if (layout === 'custom') {
+    const sanitizedTree = sanitizeCustomLayout(settings.customLayout, MAX_DESKTOP_PANE_SLOTS);
+    if (!sanitizedTree) {
+      return { ok: false, error: '当前自定义布局结构异常，无法保存看播分组' };
+    }
+    const { tree, oldToNew, newToOld } = canonicalizeCustomLayout(sanitizedTree);
+    const slots = newToOld.map((oldSlot) => {
+      const pane = settings.panes[oldSlot];
+      return pane ? captureSlot(pane, channels) : null;
+    });
+    if (!slots.some(Boolean)) {
+      return { ok: false, error: '当前没有正在打开的直播间或网页，无法保存看播分组' };
+    }
+    if (!checked.ok) return { ok: false, error: checked.message };
+    const mappedSolo = settings.soloSlotIndex === null ? null : (oldToNew.get(settings.soloSlotIndex) ?? null);
+    return {
+      ok: true,
+      preset: {
+        id: presetId,
+        name: checked.name,
+        version: LAYOUT_PRESET_VERSION,
+        layout,
+        splitRatios: splitRatios(layout, settings.splitRatios),
+        customLayout: tree,
+        soloSlotIndex: validSolo(mappedSolo, slots),
+        slots,
+        createdAt: createdAt ?? now,
+        updatedAt: now,
+      },
+    };
+  }
+
+  if (layout === 'stage') {
+    const main = resolveStageMainSlotIndex(settings);
+    const dockOrder = resolveStageDockOrder(settings, stageDockOrder);
+    const denseCount = 1 + dockOrder.length;
+    const isSparse = main >= denseCount || dockOrder.some((s) => s >= denseCount);
+    if (isSparse) {
+      const visualOrder = [main, ...dockOrder];
+      const oldToNew = new Map(visualOrder.map((oldSlot, newSlot) => [oldSlot, newSlot]));
+      const slots = visualOrder.map((oldSlot) => {
+        const pane = settings.panes[oldSlot];
+        return pane ? captureSlot(pane, channels) : null;
+      });
+      if (!slots.some(Boolean)) {
+        return { ok: false, error: '当前没有正在打开的直播间或网页，无法保存看播分组' };
+      }
+      if (!checked.ok) return { ok: false, error: checked.message };
+      const mappedSolo = settings.soloSlotIndex === null ? null : (oldToNew.get(settings.soloSlotIndex) ?? null);
+      return {
+        ok: true,
+        preset: {
+          id: presetId,
+          name: checked.name,
+          version: LAYOUT_PRESET_VERSION,
+          layout,
+          splitRatios: splitRatios(layout, settings.splitRatios),
+          stageDockCount: dockOrder.length,
+          stageMainSlotIndex: 0,
+          stageDockOrder: Array.from({ length: dockOrder.length }, (_, i) => i + 1),
+          soloSlotIndex: validSolo(mappedSolo, slots),
+          slots,
+          createdAt: createdAt ?? now,
+          updatedAt: now,
+        },
+      };
+    }
+    const slots = Array.from({ length: denseCount }, (_, i) => {
+      const pane = settings.panes[i];
+      return pane ? captureSlot(pane, channels) : null;
+    });
+    if (!slots.some(Boolean)) {
+      return { ok: false, error: '当前没有正在打开的直播间或网页，无法保存看播分组' };
+    }
+    if (!checked.ok) return { ok: false, error: checked.message };
+    return {
+      ok: true,
+      preset: {
+        id: presetId,
+        name: checked.name,
+        version: LAYOUT_PRESET_VERSION,
+        layout,
+        splitRatios: splitRatios(layout, settings.splitRatios),
+        stageDockCount: dockOrder.length,
+        stageMainSlotIndex: main,
+        stageDockOrder: dockOrder,
+        soloSlotIndex: validSolo(settings.soloSlotIndex, slots),
+        slots,
+        createdAt: createdAt ?? now,
+        updatedAt: now,
+      },
+    };
+  }
+
+  const slots = Array.from({ length: getVisibleSlotCount(settings) }, (_, i) => {
+    const pane = settings.panes[i];
+    return pane ? captureSlot(pane, channels) : null;
+  });
   if (!slots.some(Boolean)) {
     return { ok: false, error: '当前没有正在打开的直播间或网页，无法保存看播分组' };
   }
-  const checked = validateLayoutPresetName(name, layoutPresets, existingId);
   if (!checked.ok) return { ok: false, error: checked.message };
+  const dualSplitReversed = (layout === '1x2' || layout === '2x1') && settings.dualSplitReversed === true ? true : undefined;
   return {
     ok: true,
     preset: {
-      id: uniqueId(existingId, new Set(layoutPresets.filter((p) => p.id !== existingId).map((p) => p.id)), now),
+      id: presetId,
       name: checked.name, version: LAYOUT_PRESET_VERSION, layout,
       splitRatios: splitRatios(layout, settings.splitRatios),
-      ...(layout === 'stage' ? stageFields(settings, stageDockOrder) : {}),
+      ...(dualSplitReversed ? { dualSplitReversed } : {}),
       soloSlotIndex: validSolo(settings.soloSlotIndex, slots), slots,
       createdAt: createdAt ?? now, updatedAt: now,
     },
@@ -380,10 +588,7 @@ export interface LayoutPresetApplyPlan {
 }
 
 function emptyPane(slotIndex: number): PaneSlot {
-  return {
-    slotIndex, channelId: null, url: null, platform: null, title: `画面 ${slotIndex + 1}`,
-    muted: slotIndex !== 0, mode: 'pure', volume: 1, fitMode: 'contain',
-  };
+  return createEmptyPane(slotIndex, slotIndex !== 0);
 }
 
 export function buildLayoutPresetPlan({
@@ -392,15 +597,54 @@ export function buildLayoutPresetPlan({
   currentSettings: AppSettings; currentStageDockOrder: ReadonlyArray<number>; preset: LayoutPreset;
   channels: ReadonlyArray<Channel>; castTargetSlotIndex?: number | null; castActive?: boolean;
 }): LayoutPresetApplyPlan {
-  const visibleSlotCount = getVisibleSlotCount(preset);
-  const stage = preset.layout === 'stage' ? stageFields(preset, preset.stageDockOrder) : null;
+  const customTree: CustomLayoutNode | null = preset.layout === 'custom'
+    ? sanitizeCustomLayout(preset.customLayout, MAX_DESKTOP_PANE_SLOTS)
+    : null;
+  const stage = preset.layout === 'stage'
+    ? (() => {
+        const dockCount = clampStageDockCount(preset.stageDockCount);
+        const maxSlots = Math.min(MAX_DESKTOP_PANE_SLOTS, Math.max(1 + dockCount, preset.slots.length));
+        const mainSlot = resolveStageMainSlotIndex({
+          layout: 'stage',
+          stageDockCount: dockCount,
+          stageMainSlotIndex: preset.stageMainSlotIndex,
+          stageDockOrder: preset.stageDockOrder,
+          panes: Array.from({ length: maxSlots }, (_, i) => emptyPane(i)),
+        });
+        const dockOrder = preset.stageDockOrder && preset.stageDockOrder.length > 0
+          ? sanitizeStageDockOrder(preset.stageDockOrder, maxSlots, mainSlot)
+          : [];
+        const resolvedDockOrder = dockOrder.length > 0
+          ? dockOrder
+          : stageFields({ layout: 'stage', stageDockCount: dockCount, stageMainSlotIndex: mainSlot }, []).stageDockOrder;
+        return {
+          stageDockCount: resolvedDockOrder.length,
+          stageMainSlotIndex: mainSlot,
+          stageDockOrder: resolvedDockOrder,
+        };
+      })()
+    : null;
+
+  const visualOrder = preset.layout === 'custom' && customTree
+    ? getCustomLayoutSlots(customTree)
+    : stage
+      ? [stage.stageMainSlotIndex, ...stage.stageDockOrder]
+      : getVisualSlotOrder(preset);
+  const visibleSlotCount = visualOrder.length;
+  const visibleSet = new Set(visualOrder);
+  const requiredSlotCount = visualOrder.reduce((max, s) => Math.max(max, s + 1), 1);
+  const totalSlots = Math.min(
+    MAX_DESKTOP_PANE_SLOTS,
+    Math.max(currentSettings.panes.length, BASE_PANE_SLOTS, requiredSlotCount)
+  );
+
   const preservedPlaybackSlots: number[] = [];
   let fallbackSlotCount = 0;
   let castImpact: LayoutPresetApplyPlan['castImpact'] = null;
-  const invalidatedSlots = Array.from({ length: MAX_PANE_SLOTS }, (_, i) => i);
+  const invalidatedSlots = Array.from({ length: totalSlots }, (_, i) => i);
   const panes = invalidatedSlots.map((slotIndex): PaneSlot => {
     const current = currentSettings.panes[slotIndex] ?? emptyPane(slotIndex);
-    if (slotIndex >= visibleSlotCount) return current;
+    if (!visibleSet.has(slotIndex)) return current;
     const slot = preset.slots[slotIndex];
     const target = slot && resolvePresetSlot(slot, channels);
     // 主播可以续接新场次，但播放线路和投屏目标必须按实际房间判断。
@@ -430,21 +674,47 @@ export function buildLayoutPresetPlan({
     }
     return pane;
   });
+
+  const validSoloSlot = typeof preset.soloSlotIndex === 'number' &&
+    Number.isInteger(preset.soloSlotIndex) &&
+    visibleSet.has(preset.soloSlotIndex) &&
+    Boolean(preset.slots[preset.soloSlotIndex])
+    ? preset.soloSlotIndex
+    : null;
+
+  const firstOccupiedVisual = visualOrder.find((s) => Boolean(panes[s]?.url));
+  const activeSlotIndex = stage?.stageMainSlotIndex ?? firstOccupiedVisual ?? visualOrder[0] ?? 0;
+
   return {
     settings: {
-      ...currentSettings, layout: preset.layout, panes,
+      ...currentSettings,
+      layout: preset.layout,
+      panes,
       splitRatios: splitRatios(preset.layout, preset.splitRatios),
-      ...(stage && { stageDockCount: stage.stageDockCount, stageMainSlotIndex: stage.stageMainSlotIndex }),
-      soloSlotIndex: validSolo(preset.soloSlotIndex, preset.slots.slice(0, visibleSlotCount)),
+      dualSplitReversed: (preset.layout === '1x2' || preset.layout === '2x1') && preset.dualSplitReversed === true
+        ? true
+        : undefined,
+      customLayout: customTree ?? undefined,
+      ...(stage && {
+        stageDockCount: stage.stageDockCount,
+        stageMainSlotIndex: stage.stageMainSlotIndex,
+        stageDockOrder: stage.stageDockOrder,
+      }),
+      soloSlotIndex: validSoloSlot,
+      layoutRevision: bumpLayoutRevision(currentSettings),
     },
-    stageDockOrder: stage?.stageDockOrder ?? [], visibleSlotCount,
-    activeSlotIndex: stage?.stageMainSlotIndex ?? Math.max(0, panes.slice(0, visibleSlotCount).findIndex((p) => p.url)),
-    invalidatedSlots, preservedPlaybackSlots, fallbackSlotCount, castImpact,
+    stageDockOrder: stage?.stageDockOrder ?? [],
+    visibleSlotCount,
+    activeSlotIndex,
+    invalidatedSlots,
+    preservedPlaybackSlots,
+    fallbackSlotCount,
+    castImpact,
   };
 }
 
 const SPLIT_AXES: Record<LayoutMode, Array<keyof SplitRatios>> = {
-  '1x1': [], '1x2': ['col'], '2x1': ['row'], '1+2': ['col', 'row'], '2x2': ['col', 'row'], stage: ['row'],
+  '1x1': [], '1x2': ['col'], '2x1': ['row'], '1+2': ['col', 'row'], '2x2': ['col', 'row'], stage: ['row'], custom: [],
 };
 
 export function matchesLayoutPreset(
@@ -452,11 +722,60 @@ export function matchesLayoutPreset(
 ): boolean {
   const { layout } = settings;
   if (layout !== preset.layout) return false;
+  if ((layout === '1x2' || layout === '2x1') && Boolean(settings.dualSplitReversed) !== Boolean(preset.dualSplitReversed)) {
+    return false;
+  }
+  if (layout === 'custom') {
+    const curTree = sanitizeCustomLayout(settings.customLayout, MAX_DESKTOP_PANE_SLOTS);
+    const expTree = sanitizeCustomLayout(preset.customLayout, MAX_DESKTOP_PANE_SLOTS);
+    if (!curTree || !expTree || !customLayoutsStructurallyEqual(curTree, expTree, 0.01)) return false;
+    const curSlots = getCustomLayoutSlots(curTree);
+    const expSlots = getCustomLayoutSlots(expTree);
+    if (curSlots.length !== expSlots.length) return false;
+    for (let i = 0; i < curSlots.length; i += 1) {
+      const slot = preset.slots[expSlots[i]];
+      const pane = settings.panes[curSlots[i]];
+      if (!slot && !pane?.url) continue;
+      const room = sanitizeSlot(pane, curSlots[i]);
+      if (!slot || !room || !sameRoom(room, resolvePresetSlot(slot, channels))) return false;
+    }
+    return true;
+  }
   if (layout === 'stage') {
-    const current = stageFields(settings, stageDockOrder);
-    const expected = stageFields(preset, preset.stageDockOrder);
-    if (current.stageDockCount !== expected.stageDockCount || current.stageMainSlotIndex !== expected.stageMainSlotIndex ||
-        current.stageDockOrder.some((slot, i) => slot !== expected.stageDockOrder[i])) return false;
+    const curMain = resolveStageMainSlotIndex(settings);
+    const hasOwnOrder = Array.isArray(settings.stageDockOrder) && settings.stageDockOrder.length > 0;
+    const curDock = hasOwnOrder
+      ? resolveStageDockOrder(settings)
+      : stageFields(settings, stageDockOrder).stageDockOrder;
+    const presetPaneLen = Math.max(BASE_PANE_SLOTS, preset.slots.length);
+    const expMain = resolveStageMainSlotIndex({
+      layout: 'stage',
+      stageDockCount: preset.stageDockCount,
+      stageMainSlotIndex: preset.stageMainSlotIndex,
+      stageDockOrder: preset.stageDockOrder,
+      panes: Array.from({ length: presetPaneLen }, (_, i) => emptyPane(i)),
+    });
+    const expDock = resolveStageDockOrder({
+      layout: 'stage',
+      stageDockCount: preset.stageDockCount,
+      stageMainSlotIndex: expMain,
+      stageDockOrder: preset.stageDockOrder,
+      panes: Array.from({ length: presetPaneLen }, (_, i) => emptyPane(i)),
+    });
+    if (curDock.length !== expDock.length) return false;
+    const currentRatios = splitRatios(layout, settings.splitRatios);
+    const expectedRatios = splitRatios(layout, preset.splitRatios);
+    if (Math.abs(currentRatios.row - expectedRatios.row) > 1) return false;
+    const curOrder = [curMain, ...curDock];
+    const expOrder = [expMain, ...expDock];
+    for (let i = 0; i < curOrder.length; i += 1) {
+      const slot = preset.slots[expOrder[i]];
+      const pane = settings.panes[curOrder[i]];
+      if (!slot && !pane?.url) continue;
+      const room = sanitizeSlot(pane, curOrder[i]);
+      if (!slot || !room || !sameRoom(room, resolvePresetSlot(slot, channels))) return false;
+    }
+    return true;
   }
   const current = splitRatios(layout, settings.splitRatios);
   const expected = splitRatios(layout, preset.splitRatios);
@@ -543,14 +862,20 @@ export function deleteLayoutPreset(settings: AppSettings, id: string): AppSettin
 // 导入按恢复结果去重。忽略分组名、收藏 ID、标题和时间，保留会影响恢复的槽位偏好。
 function presetContentKey(preset: LayoutPreset, channels: ReadonlyArray<Channel>): string {
   const { layout } = preset;
+  const customTree = layout === 'custom' ? sanitizeCustomLayout(preset.customLayout, MAX_DESKTOP_PANE_SLOTS) : null;
   const slots = preset.slots.map((slot) => slot && [
     getChannelDedupKey(resolvePresetSlot(slot, channels)), slot.mode, slot.muted, slot.volume,
     slot.fitMode, slot.danmakuEnabled, slot.webZoom ?? 'auto', slot.webUserAgentMode ?? 'desktop',
     slot.platform === 'xiaohongshu' ? getSignedXiaohongshuToken(resolvePresetSlot(slot, channels).url, slot.roomId) ?? '' : '',
   ]);
   return JSON.stringify([
-    layout, SPLIT_AXES[layout].map((axis) => preset.splitRatios[axis]),
-    layout === 'stage' && stageFields(preset, preset.stageDockOrder), preset.soloSlotIndex, slots,
+    layout,
+    SPLIT_AXES[layout].map((axis) => preset.splitRatios[axis]),
+    (layout === '1x2' || layout === '2x1') && Boolean(preset.dualSplitReversed),
+    layout === 'custom' && customTree ? customLayoutStructureKey(customTree) : false,
+    layout === 'stage' && stageFields(preset, preset.stageDockOrder),
+    preset.soloSlotIndex,
+    slots,
   ]);
 }
 

@@ -84,6 +84,8 @@ interface RemoteChannelItem {
 
 interface RemotePaneSummary {
   slotIndex: number;
+  visualIndex?: number | null;
+  isVisible?: boolean;
   channelId: string | null;
   platform: ChannelPlatform | null;
   title: string;
@@ -466,7 +468,19 @@ export function RemoteApp() {
   const stream = remoteState?.stream;
   const tvSettings = remoteState?.tvSettings;
   const targetSlot = remoteState?.targetSlotIndex ?? 0;
-  const activePane = remoteState?.panes[targetSlot];
+  const remotePanes = remoteState?.panes ?? [];
+  const activePaneIdx = remotePanes.findIndex((p) => p.slotIndex === targetSlot);
+  const activePane = activePaneIdx >= 0 ? remotePanes[activePaneIdx] : undefined;
+  const formatRemotePaneLabel = (
+    p: Pick<RemotePaneSummary, 'slotIndex' | 'visualIndex' | 'isVisible'>,
+    idx: number
+  ) =>
+    p.isVisible === false
+      ? `隐藏槽 ${p.slotIndex + 1}`
+      : `画面 ${(typeof p.visualIndex === 'number' ? p.visualIndex : idx) + 1}`;
+  const activePaneLabel = activePane
+    ? formatRemotePaneLabel(activePane, activePaneIdx)
+    : `画面 ${targetSlot + 1}`;
   const displayVol = localVol ?? tvSettings?.volume ?? 1;
   const isMuted = Boolean(tvSettings?.muted || displayVol === 0);
 
@@ -490,22 +504,29 @@ export function RemoteApp() {
 
       <section className="rm-card">
         <div className="rm-slot-tabs" role="tablist" aria-label="选择投射画面">
-          {[0, 1, 2, 3].map((idx) => (
-            <button
-              key={idx}
-              type="button"
-              className={`rm-slot-tab ${targetSlot === idx ? 'active' : ''}`}
-              onClick={() => sendCommand({ action: 'select-slot', slotIndex: idx }, `已切换投射 画面 ${idx + 1}`)}
-            >
-              画面 {idx + 1}
-            </button>
-          ))}
+          {(remotePanes.length > 0
+            ? remotePanes
+            : [0, 1, 2, 3].map((slotIndex) => ({ slotIndex, visualIndex: slotIndex, isVisible: true }))
+          ).map((p, idx) => {
+            const label = formatRemotePaneLabel(p, idx);
+            return (
+              <button
+                key={p.slotIndex}
+                type="button"
+                className={`rm-slot-tab ${targetSlot === p.slotIndex ? 'active' : ''}`}
+                onClick={() => sendCommand({ action: 'select-slot', slotIndex: p.slotIndex }, `已切换投射 ${label}`)}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
 
         <div className="rm-now-playing">
           <div className="rm-now-info">
             <div className="rm-now-title">
-              {stream?.anchorName || activePane?.title || `画面 ${targetSlot + 1}（空闲）`}
+              {stream?.anchorName ||
+                (activePane?.hasStream ? activePane.title : `${activePaneLabel}（空闲）`)}
             </div>
             <div className="rm-now-sub">
               {stream?.title && stream.title !== stream.anchorName

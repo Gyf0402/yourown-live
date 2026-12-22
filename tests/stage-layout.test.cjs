@@ -14,15 +14,19 @@ const {
   MIN_STAGE_DOCK_SLOTS,
   MIN_STAGE_ROW_RATIO,
   applyLiveSnapshotToPane,
+  bumpLayoutRevision,
   changeLayoutInSettings,
   clampStageDockCount,
   clampStageRowRatio,
   getVisibleSlotCount,
+  getVisualSlotOrder,
   promoteStageMainInSettings,
   resizeStageDockInSettings,
   resolveSingleLayoutTargetSlot,
   resolveStageMainSlotIndex,
+  sanitizeLayoutRevision,
   sanitizeLiveWebviewUrl,
+  sanitizePersistedLayoutRevision,
   syncStageDockOrder,
 } = require('../dist-electron/shared/stage-layout.js');
 
@@ -62,17 +66,19 @@ test('只接受已注册的布局，可见槽数始终在四槽范围内', () =>
   assert.equal(getVisibleSlotCount({ layout: 'stage' }), 4);
   assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 1 }), 2);
   assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 2 }), 3);
-  assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 6 }), 4);
+  assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 6 }), 7);
+  assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 99 }), 24);
+  assert.equal(isValidLayoutMode('custom'), true);
 });
 
 test('副屏数量和主屏行高限制在各自范围内，异常值使用默认配置', () => {
-  assert.deepEqual([MIN_STAGE_DOCK_SLOTS, MAX_STAGE_DOCK_SLOTS, DEFAULT_STAGE_DOCK_SLOTS], [1, 3, 3]);
+  assert.deepEqual([MIN_STAGE_DOCK_SLOTS, MAX_STAGE_DOCK_SLOTS, DEFAULT_STAGE_DOCK_SLOTS], [1, 23, 3]);
   assert.deepEqual([MIN_STAGE_ROW_RATIO, MAX_STAGE_ROW_RATIO, DEFAULT_STAGE_ROW_RATIO], [45, 85, 74]);
   for (const value of [undefined, null, '2', false, {}, NaN, Infinity, -Infinity]) {
     assert.equal(clampStageDockCount(value), 3);
     assert.equal(clampStageRowRatio(value), 74);
   }
-  assert.deepEqual([-4, 1, 2.8, 3, 99].map(clampStageDockCount), [1, 1, 2, 3, 3]);
+  assert.deepEqual([-4, 1, 2.8, 3, 23, 99].map(clampStageDockCount), [1, 1, 2, 3, 23, 23]);
   assert.deepEqual([0, 45, 64.5, 85, 100].map(clampStageRowRatio), [45, 45, 64.5, 85, 85]);
 });
 
@@ -150,10 +156,12 @@ test('无效目标、已是主屏或常规布局时切换保持原设置对象',
   assert.equal(result.settings, nonStage);
 });
 
-test('增加副屏只在底部顺序末尾追加槽位', () => {
-  const prev = createSettings({ stageDockCount: 1, stageMainSlotIndex: 1, soloSlotIndex: 1 });
-  const three = resizeStageDockInSettings(prev, 2, [0]);
-  const four = resizeStageDockInSettings(three.settings, 9, three.dockOrder);
+test('增加副屏优先复用空未引用槽，隐藏槽有内容时动态扩容且零重载', () => {
+  const emptyHidden = createSettings({ stageDockCount: 1, stageMainSlotIndex: 1, soloSlotIndex: 1 });
+  emptyHidden.panes[2] = { ...emptyHidden.panes[2], url: null, channelId: null };
+  emptyHidden.panes[3] = { ...emptyHidden.panes[3], url: null, channelId: null };
+  const three = resizeStageDockInSettings(emptyHidden, 2, [0]);
+  const four = resizeStageDockInSettings(three.settings, 3, three.dockOrder);
   assert.deepEqual(three.dockOrder, [0, 2]);
   assert.deepEqual(four.dockOrder, [0, 2, 3]);
   for (const [result, visible] of [[three, 3], [four, 4]]) {
@@ -161,65 +169,76 @@ test('增加副屏只在底部顺序末尾追加槽位', () => {
     assert.equal(result.migratedSlots, null);
     assert.equal(result.settings.stageDockCount, visible - 1);
     assert.equal(result.settings.stageMainSlotIndex, 1);
-    assert.equal(result.settings.panes, prev.panes);
     assert.equal(result.settings.soloSlotIndex, 1);
+    assert.equal(result.settings.panes.length, 4);
   }
+
+  // 隐藏槽仍有内容（如电视投屏占用）时绝不劫持，改为动态追加新槽位
+  const occupiedHidden = createSettings({ stageDockCount: 1, stageMainSlotIndex: 1, soloSlotIndex: 1 });
+  const expanded = resizeStageDockInSettings(occupiedHidden, 2, [0]);
+  assert.deepEqual(expanded.dockOrder, [0, 4]);
+  assert.equal(expanded.settings.panes.length, 5);
+  assert.equal(expanded.settings.panes[2].url, 'https://example.com/2');
+  assert.equal(expanded.settings.panes[4].url, null);
+  assert.equal(expanded.settings.panes[4].muted, true);
+
+  // 可继续扩容超过旧 3 副屏限制，最多 23 副屏（24 总槽）
+  const sevenDock = resizeStageDockInSettings(occupiedHidden, 7, [0]);
+  assert.equal(sevenDock.dockOrder.length, 7);
+  assert.equal(sevenDock.settings.stageDockCount, 7);
+  const cappedDock = resizeStageDockInSettings(occupiedHidden, 99, [0]);
+  assert.equal(cappedDock.dockOrder.length, MAX_STAGE_DOCK_SLOTS);
+  assert.equal(cappedDock.settings.panes.length, 24);
 });
 
-test('缩减副屏时保留仍可见的主屏与独听，清理隐藏的独听', () => {
+test('缩减副屏严格按视觉尾部移除，保留主屏与可见独听且零重载', () => {
   for (const soloSlotIndex of [null, 0, 3]) {
     const prev = createSettings({ stageMainSlotIndex: 2, soloSlotIndex });
     const result = resizeStageDockInSettings(prev, 2, [1, 3, 0]);
     assert.equal(result.nextVisibleCount, 3);
     assert.equal(result.migratedSlots, null);
     assert.equal(result.settings.stageMainSlotIndex, 2);
-    assert.equal(result.settings.soloSlotIndex, soloSlotIndex === 3 ? null : soloSlotIndex);
+    assert.equal(result.settings.soloSlotIndex, soloSlotIndex === 0 ? null : soloSlotIndex);
     assert.equal(result.settings.panes, prev.panes);
-    assert.deepEqual(result.dockOrder, [1, 0]);
+    assert.deepEqual(result.dockOrder, [1, 3]);
+    assert.deepEqual(result.removedSlots, [0]);
   }
 });
 
-test('主屏所属槽位即将隐藏时，优先迁移到第一个可见空槽', () => {
+test('稀疏副屏缩减时主屏即使位于高编号槽位也原地保留，不触发迁移或重载', () => {
   const prev = createSettings({ stageMainSlotIndex: 3, soloSlotIndex: 3, globalMuted: true });
-  prev.panes[1] = { ...prev.panes[1], url: null, channelId: null };
-  prev.panes[2] = { ...prev.panes[2], url: null, channelId: null };
   const result = resizeStageDockInSettings(prev, 2, [2, 0, 1]);
   assert.equal(result.nextVisibleCount, 3);
-  assert.deepEqual(result.migratedSlots, { from: 3, to: 1 });
-  assert.equal(result.settings.stageMainSlotIndex, 1);
-  assert.equal(result.settings.soloSlotIndex, 1);
+  assert.equal(result.migratedSlots, null);
+  assert.equal(result.settings.stageMainSlotIndex, 3);
+  assert.equal(result.settings.soloSlotIndex, 3);
   assert.equal(result.settings.globalMuted, true);
   assert.deepEqual(result.dockOrder, [2, 0]);
-  assert.deepEqual(result.settings.panes, [
-    prev.panes[0], { ...prev.panes[3], slotIndex: 1 }, prev.panes[2], { ...prev.panes[1], slotIndex: 3 },
-  ]);
-  assert.equal(prev.panes[1].url, null);
-  assert.equal(prev.panes[3].url, 'https://example.com/3');
+  assert.deepEqual(result.removedSlots, [1]);
+  assert.equal(result.settings.panes, prev.panes);
 });
 
-test('可见槽已满时与最后一个保留的副屏交换，取消被移到隐藏槽的独听', () => {
+test('移除视觉尾部副屏时清理对应独听，保留主屏和其他副屏对象引用不变', () => {
   const prev = createSettings({ stageMainSlotIndex: 3, soloSlotIndex: 0 });
   const result = resizeStageDockInSettings(prev, 2, [2, 1, 0]);
-  assert.deepEqual(result.migratedSlots, { from: 3, to: 0 });
-  assert.equal(result.settings.stageMainSlotIndex, 0);
+  assert.equal(result.migratedSlots, null);
+  assert.equal(result.settings.stageMainSlotIndex, 3);
   assert.equal(result.settings.soloSlotIndex, null);
   assert.deepEqual(result.dockOrder, [2, 1]);
-  assert.deepEqual(result.settings.panes, [
-    { ...prev.panes[3], slotIndex: 0 }, prev.panes[1], prev.panes[2], { ...prev.panes[0], slotIndex: 3 },
-  ]);
+  assert.deepEqual(result.removedSlots, [0]);
+  assert.equal(result.settings.panes, prev.panes);
 });
 
-test('缺少可用副屏顺序时迁移到槽 0，保留其他可见槽的独听', () => {
+test('副屏顺序异常时安全排除主屏及非法值，按剩余顺序缩减至目标数量', () => {
   const prev = createSettings({ stageMainSlotIndex: 3, soloSlotIndex: 1 });
   const result = resizeStageDockInSettings(prev, -1, [3, 2, -1, 0.5]);
   assert.equal(result.nextVisibleCount, 2);
-  assert.deepEqual(result.migratedSlots, { from: 3, to: 0 });
+  assert.equal(result.migratedSlots, null);
   assert.equal(result.settings.stageDockCount, 1);
-  assert.equal(result.settings.stageMainSlotIndex, 0);
-  assert.equal(result.settings.soloSlotIndex, 1);
-  assert.deepEqual(result.dockOrder, [1]);
-  assert.equal(result.settings.panes[0].url, prev.panes[3].url);
-  assert.equal(result.settings.panes[3].url, prev.panes[0].url);
+  assert.equal(result.settings.stageMainSlotIndex, 3);
+  assert.equal(result.settings.soloSlotIndex, null);
+  assert.deepEqual(result.dockOrder, [2]);
+  assert.equal(result.settings.panes, prev.panes);
 });
 
 test('左右双屏及其他分屏切回单屏时，未选中或选中空槽默认回退第一个直播间', () => {
@@ -976,5 +995,144 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
 
     slot0.unmount();
     slot1.unmount();
+  }
+});
+
+test('R-03/R-10/R-11/R-16/R-20: 超大导播台转自定义截断、单叶自定义转导播台保房、导播台往返与切主屏持久化、layoutRevision 单调性', () => {
+  // R-03: 20-pane stage (1+19) -> custom truncates safely to 16 leaves, computes removedSlots & clears removed solo
+  const panes20 = Array.from({ length: 20 }, (_, i) => ({
+    slotIndex: i,
+    channelId: `ch-${i}`,
+    url: `https://example.com/${i}`,
+    platform: 'web',
+    title: `画面 ${i + 1}`,
+    muted: i !== 0,
+    mode: 'pure',
+    volume: 1,
+    fitMode: 'contain',
+  }));
+  const stage20 = createSettings({
+    layout: 'stage',
+    stageMainSlotIndex: 0,
+    stageDockCount: 19,
+    stageDockOrder: Array.from({ length: 19 }, (_, i) => i + 1),
+    soloSlotIndex: 18,
+    panes: panes20,
+  });
+  const toCustom = changeLayoutInSettings(stage20, 'custom', { activeSlotIndex: 18 });
+  assert.equal(toCustom.truncatedToMaxCustomLeaves, true);
+  assert.equal(toCustom.nextVisibleCount, 16);
+  assert.deepEqual(toCustom.removedSlots, [16, 17, 18, 19]);
+  assert.equal(toCustom.settings.soloSlotIndex, null);
+  assert.equal(toCustom.nextActiveSlot, 0);
+
+  // R-10: Single-leaf custom on high slot [5] -> stage keeps slot 5 as main & respects protectedCastSlotIndex
+  const singleHighCustom = createSettings({
+    layout: 'custom',
+    customLayout: { type: 'leaf', id: 'leaf-5', slotIndex: 5 },
+    panes: Array.from({ length: 6 }, (_, i) => ({
+      slotIndex: i,
+      channelId: i === 5 ? 'ch-5' : null,
+      url: i === 5 ? 'https://example.com/5' : null,
+      platform: i === 5 ? 'web' : null,
+      title: `画面 ${i + 1}`,
+      muted: i !== 5,
+      mode: 'pure',
+      volume: 1,
+      fitMode: 'contain',
+    })),
+  });
+  const custom1ToStage = changeLayoutInSettings(singleHighCustom, 'stage', {
+    activeSlotIndex: 5,
+    protectedCastSlotIndex: 0,
+  });
+  assert.equal(custom1ToStage.settings.stageMainSlotIndex, 5);
+  assert.deepEqual(custom1ToStage.settings.stageDockOrder, [1]);
+  assert.equal(custom1ToStage.settings.panes[5].url, 'https://example.com/5');
+
+  // R-11: Sparse stage -> 1x2 -> stage round-trip preserves all 4 rooms & exact dock count
+  const sparseStage = createSettings({
+    layout: 'stage',
+    stageMainSlotIndex: 5,
+    stageDockCount: 3,
+    stageDockOrder: [1, 3, 4],
+    panes: panes20.slice(0, 6),
+  });
+  const toDual = changeLayoutInSettings(sparseStage, '1x2', { activeSlotIndex: 5 });
+  assert.equal(toDual.settings.panes[0].url, 'https://example.com/5');
+  assert.equal(toDual.settings.stageMainSlotIndex, 0);
+  assert.deepEqual(toDual.settings.stageDockOrder, [1, 3, 4]);
+  const backToStage = changeLayoutInSettings(toDual.settings, 'stage', { activeSlotIndex: 1 });
+  assert.equal(backToStage.settings.stageMainSlotIndex, 1);
+  assert.deepEqual(backToStage.settings.stageDockOrder, [0, 3, 4]);
+  assert.equal(backToStage.settings.stageDockCount, 3);
+
+  // R-11: Stage -> 1x1 (swapping dock slot 3 into slot 0) -> stage preserves all rooms
+  const stage5 = createSettings({
+    layout: 'stage',
+    stageMainSlotIndex: 0,
+    stageDockCount: 4,
+    stageDockOrder: [1, 2, 3, 4],
+    panes: panes20.slice(0, 5),
+  });
+  const to1x1 = changeLayoutInSettings(stage5, '1x1', { activeSlotIndex: 3 });
+  assert.equal(to1x1.settings.stageMainSlotIndex, 3);
+  assert.deepEqual(to1x1.settings.stageDockOrder, [1, 2, 0, 4]);
+  const returnStage = changeLayoutInSettings(to1x1.settings, 'stage', { activeSlotIndex: 0 });
+  assert.equal(returnStage.settings.stageMainSlotIndex, 0);
+  assert.deepEqual(returnStage.settings.stageDockOrder, [1, 2, 3, 4]);
+  assert.equal(returnStage.settings.panes[0].url, 'https://example.com/3');
+
+  // R-16: Legacy 4-slot stage without stageDockOrder persists swapped order on promote
+  const legacyStage = createSettings({
+    layout: 'stage',
+    stageMainSlotIndex: 0,
+    stageDockCount: 3,
+    stageDockOrder: undefined,
+  });
+  const promoted = promoteStageMainInSettings(legacyStage, 3);
+  assert.equal(promoted.promoted, true);
+  assert.deepEqual(promoted.settings.stageDockOrder, [1, 2, 0]);
+  assert.deepEqual(getVisualSlotOrder(promoted.settings), [3, 1, 2, 0]);
+
+  // R-20: layoutRevision bumps monotonically past old cap; persisted abnormal values near MAX_SAFE_INTEGER reset to 0
+  const nearCap = Number.MAX_SAFE_INTEGER - 1024;
+  assert.equal(sanitizeLayoutRevision(nearCap), nearCap);
+  assert.equal(bumpLayoutRevision({ layoutRevision: nearCap }), nearCap + 1);
+  assert.equal(sanitizeLayoutRevision(nearCap + 1), nearCap + 1);
+  assert.equal(sanitizePersistedLayoutRevision(Number.MAX_SAFE_INTEGER), 0);
+  assert.equal(sanitizePersistedLayoutRevision(nearCap), 0);
+  assert.equal(sanitizePersistedLayoutRevision(42), 42);
+
+  // F2-3: Switching from 4-slot 1x2 with saved stageDockCount=7 into stage expands panes to 8 with zero missing slots
+  const fourSlotDualWithBigStage = createSettings({
+    layout: '1x2',
+    stageDockCount: 7,
+    stageMainSlotIndex: 0,
+    stageDockOrder: undefined,
+    panes: panes20.slice(0, 4),
+  });
+  const enterBigStage = changeLayoutInSettings(fourSlotDualWithBigStage, 'stage', { activeSlotIndex: 0 });
+  assert.equal(enterBigStage.settings.panes.length, 8);
+  const bigStageVisual = getVisualSlotOrder(enterBigStage.settings);
+  assert.deepEqual(bigStageVisual, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(bigStageVisual.every((slot) => Boolean(enterBigStage.settings.panes[slot])), true);
+
+  // F3-05: Reversed dual split ([1, 0]) -> custom -> 1x2/2x1 keeps dualSplitReversed with zero physical swap
+  for (const dualLayout of ['1x2', '2x1']) {
+    const revDual = createSettings({
+      layout: dualLayout,
+      dualSplitReversed: true,
+      panes: panes20.slice(0, 4),
+    });
+    assert.deepEqual(getVisualSlotOrder(revDual), [1, 0]);
+    const toCust = changeLayoutInSettings(revDual, 'custom', { activeSlotIndex: 1 });
+    assert.deepEqual(getVisualSlotOrder(toCust.settings), [1, 0]);
+    const backDual = changeLayoutInSettings(toCust.settings, dualLayout, { activeSlotIndex: 1 });
+    assert.equal(backDual.settings.dualSplitReversed, true);
+    assert.deepEqual(backDual.migratedSlotMap, []);
+    assert.deepEqual(getVisualSlotOrder(backDual.settings), [1, 0]);
+    assert.equal(backDual.settings.panes[0].url, 'https://example.com/0');
+    assert.equal(backDual.settings.panes[1].url, 'https://example.com/1');
   }
 });
