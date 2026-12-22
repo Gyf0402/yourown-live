@@ -26,7 +26,11 @@ const {
   reorderStageDockInSettings,
 } = require('../dist-electron/shared/stage-layout.js');
 const { WatchStatsTracker } = require('../dist-electron/shared/watch-stats-tracker.js');
-const { StatePersistence, createPreExtendedLayoutBackupHook } = require('../dist-electron/main/state-persistence.js');
+const {
+  StatePersistence,
+  createPreExtendedLayoutBackupHook,
+  finishStateSaveForQuit,
+} = require('../dist-electron/main/state-persistence.js');
 const { CastServer } = require('../dist-electron/main/cast-server.js');
 
 function ch(id, roomId, name) {
@@ -528,6 +532,845 @@ test('R-06: StatePersistence 串行队列内执行扩展前自动备份，且首
   assert.equal(await fsp.readFile(backupFile6, 'utf-8'), sentinelBackup);
   assert.equal(await persistence6.saveLatest(), true);
   assert.equal(await fsp.readFile(backupFile6, 'utf-8'), sentinelBackup);
+});
+
+test('R-06 持续失败回归：首次迁移备份持续失败时绝不覆盖原四窗格文件，重试多次后原文件逐字节不变，恢复后补写完整备份', async (t) => {
+  const fourSlot = {
+    channels: [ch('c-0', '200', 'A')],
+    settings: makeSixSlotSettings({
+      layout: '2x2',
+      stageDockCount: 3,
+      stageDockOrder: undefined,
+      panes: makeSixSlotSettings().panes.slice(0, 4),
+    }),
+  };
+  const sixSlot = {
+    channels: [ch('c-0', '200', 'A')],
+    settings: makeSixSlotSettings(),
+  };
+
+  // Case 1: Persistent EACCES on backup rename (manual retries + flushForQuit + recovery)
+  const dir1 = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-bak-persist-rename-'));
+  t.after(() => fsp.rm(dir1, { recursive: true, force: true }));
+  const stateFile1 = path.join(dir1, 'livehub-state.json');
+  const backupFile1 = path.join(dir1, 'livehub-state.pre-extended-layout.bak.json');
+  const originalRaw1 = `${JSON.stringify(fourSlot, null, 2)}\n`;
+  await fsp.writeFile(stateFile1, originalRaw1, 'utf-8');
+  const originalBytes1 = await fsp.readFile(stateFile1);
+
+  let failRename = true;
+  let renameAttempts = 0;
+  const hook1 = createPreExtendedLayoutBackupHook({
+    ...fsp,
+    rename: async (from, to) => {
+      renameAttempts += 1;
+      if (failRename) {
+        throw Object.assign(new Error('EACCES: permission denied, rename'), { code: 'EACCES' });
+      }
+      return fsp.rename(from, to);
+    },
+  });
+  const persistence1 = new StatePersistence({
+    getFilePath: () => stateFile1,
+    getLatestState: () => sixSlot,
+    getWindowBounds: () => undefined,
+    retryDelayMs: 60_000,
+    beforeOverwrite: hook1,
+  });
+  t.after(() => persistence1.pauseRetries());
+
+  // Repeated explicit saves beyond any previous transient retry threshold must all fail closed
+  for (let i = 1; i <= 5; i += 1) {
+    assert.equal(await persistence1.saveLatest(), false, `第 ${i} 次保存应因备份 rename EACCES 而中止`);
+    assert.equal(persistence1.hasFailed, true);
+    assert.equal(fs.existsSync(backupFile1), false);
+    assert.deepEqual(await fsp.readFile(stateFile1), originalBytes1);
+  }
+  assert.equal(renameAttempts, 5);
+
+  // Quit flush must also fail closed without overwriting original 4-slot file
+  assert.equal(await persistence1.flushForQuit(2000), 'failed');
+  assert.equal(renameAttempts, 6);
+  assert.equal(fs.existsSync(backupFile1), false);
+  assert.deepEqual(await fsp.readFile(stateFile1), originalBytes1);
+
+  // Once EACCES clears, next save writes exact byte-for-byte backup before committing 6-slot state
+  failRename = false;
+  assert.equal(await persistence1.saveLatest(), true);
+  assert.equal(persistence1.hasFailed, false);
+  assert.equal(fs.existsSync(backupFile1), true);
+  assert.deepEqual(await fsp.readFile(backupFile1), originalBytes1);
+  assert.equal(JSON.parse(await fsp.readFile(stateFile1, 'utf-8')).settings.panes.length, 6);
+
+  // Case 2: Persistent EACCES on backup writeFile, state readFile, and backup access must all fail closed
+  for (const fault of ['writeFile', 'readFile', 'access']) {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-bak-persist-${fault}-`));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, originalRaw1, 'utf-8');
+    const originalBytes = await fsp.readFile(stateFile);
+
+    const fileOps = {
+      ...fsp,
+      [fault]: async () => {
+        throw Object.assign(new Error(`EACCES on ${fault}`), { code: 'EACCES' });
+      },
+    };
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlot,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook(fileOps),
+    });
+    try {
+      for (let i = 1; i <= 4; i += 1) {
+        assert.equal(await persistence.saveLatest(), false, `${fault} 持续 EACCES 第 ${i} 次应失败`);
+        assert.equal(fs.existsSync(backupFile), false);
+        assert.deepEqual(await fsp.readFile(stateFile), originalBytes);
+      }
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // Case 2b: Persistent readFile EACCES specifically on an existing backup file must fail closed and keep both files untouched
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-bak-persist-bakread-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, originalRaw1, 'utf-8');
+    await fsp.writeFile(backupFile, originalRaw1, 'utf-8');
+    const originalBytes = await fsp.readFile(stateFile);
+    const originalBackupBytes = await fsp.readFile(backupFile);
+
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlot,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        readFile: async (target, ...rest) => {
+          if (String(target) === backupFile) {
+            throw Object.assign(new Error('EACCES reading backupFile'), { code: 'EACCES' });
+          }
+          return fsp.readFile(target, ...rest);
+        },
+      }),
+    });
+    try {
+      for (let i = 1; i <= 4; i += 1) {
+        assert.equal(await persistence.saveLatest(), false);
+        assert.deepEqual(await fsp.readFile(stateFile), originalBytes);
+        assert.deepEqual(await fsp.readFile(backupFile), originalBackupBytes);
+      }
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // Case 3: Scheduled auto-retry loop under persistent rename EACCES never falls through to overwrite
+  const dir3 = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-bak-persist-timer-'));
+  t.after(() => fsp.rm(dir3, { recursive: true, force: true }));
+  const stateFile3 = path.join(dir3, 'livehub-state.json');
+  const backupFile3 = path.join(dir3, 'livehub-state.pre-extended-layout.bak.json');
+  await fsp.writeFile(stateFile3, originalRaw1, 'utf-8');
+  const originalBytes3 = await fsp.readFile(stateFile3);
+  let timerRenameAttempts = 0;
+  let resolveEnoughRetries;
+  const enoughRetries = new Promise((resolve) => {
+    resolveEnoughRetries = resolve;
+  });
+  const persistence3 = new StatePersistence({
+    getFilePath: () => stateFile3,
+    getLatestState: () => sixSlot,
+    getWindowBounds: () => undefined,
+    retryDelayMs: 5,
+    beforeOverwrite: createPreExtendedLayoutBackupHook({
+      ...fsp,
+      rename: async () => {
+        timerRenameAttempts += 1;
+        if (timerRenameAttempts >= 4) resolveEnoughRetries();
+        throw Object.assign(new Error('EACCES: permission denied, rename'), { code: 'EACCES' });
+      },
+    }),
+  });
+  let retryWaitTimer;
+  try {
+    assert.equal(await persistence3.saveLatest(), false);
+    await Promise.race([
+      enoughRetries,
+      new Promise((_, reject) => {
+        retryWaitTimer = setTimeout(() => reject(new Error('定时自动重试未在限定时间内触发')), 5000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(retryWaitTimer);
+    persistence3.pauseRetries();
+    await persistence3.waitForIdle();
+  }
+  assert.ok(timerRenameAttempts >= 4);
+  assert.equal(persistence3.hasFailed, true);
+  assert.equal(fs.existsSync(backupFile3), false);
+  assert.deepEqual(await fsp.readFile(stateFile3), originalBytes3);
+});
+
+test('R-06 审计加固回归：覆盖全部旧版六种布局(R-01)、首次扩展回切四槽(F-01)、无效/不可解码备份(F-02/R-04)、已迁移不阻断(F-03)、扩展分组与四槽来源(F-04/R-02)、导播台跨版本残留(F-05/R-03)、退出放弃竞态(F-06)、失联备份重建(R-06)、宽松四槽来源(R-07)、字节保真/异常JSON(F-08)及同引用恢复(F-09)', async (t) => {
+  const fourSlot2x2 = {
+    channels: [ch('c-0', '200', 'A')],
+    settings: makeSixSlotSettings({
+      layout: '2x2',
+      stageDockCount: 3,
+      stageDockOrder: undefined,
+      panes: makeSixSlotSettings().panes.slice(0, 4),
+    }),
+  };
+  const fourSlotCustom = {
+    channels: [ch('c-0', '200', 'A')],
+    settings: makeSixSlotSettings({
+      layout: 'custom',
+      customLayout: createCustomTemplateTree('top-1-bottom-2', [0, 1, 2]),
+      stageDockCount: 3,
+      stageDockOrder: undefined,
+      panes: makeSixSlotSettings().panes.slice(0, 4),
+    }),
+  };
+  const fiveSlotCustom = {
+    channels: [ch('c-0', '200', 'A')],
+    settings: makeSixSlotSettings({
+      layout: 'custom',
+      customLayout: createCustomTemplateTree('grid-2x2', [0, 1, 2, 4]),
+      stageDockCount: 3,
+      stageDockOrder: undefined,
+      panes: makeSixSlotSettings().panes.slice(0, 5),
+    }),
+  };
+  const sixSlotStage = {
+    channels: [ch('c-0', '200', 'A')],
+    settings: makeSixSlotSettings(),
+  };
+
+  // R-01: All 6 v0.1.24/origin/main legacy layouts (including 1+2) must be protected on disk AND accepted as valid backups
+  for (const legacyLayout of ['1x1', '1x2', '2x1', '1+2', '2x2', 'stage']) {
+    const legacyState = {
+      channels: [ch('c-0', '200', 'A')],
+      settings: makeSixSlotSettings({
+        layout: legacyLayout,
+        stageDockCount: 3,
+        stageDockOrder: undefined,
+        panes: makeSixSlotSettings().panes.slice(0, 4),
+      }),
+    };
+
+    // Part A: On-disk legacy layout must block under EACCES and create byte-for-byte backup once recovered
+    const dirA = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-r01-src-${legacyLayout.replace('+', 'p')}-`));
+    t.after(() => fsp.rm(dirA, { recursive: true, force: true }));
+    const stateFileA = path.join(dirA, 'livehub-state.json');
+    const backupFileA = path.join(dirA, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFileA, JSON.stringify(legacyState, null, 2), 'utf-8');
+    const origBytesA = await fsp.readFile(stateFileA);
+    let blockRenameA = true;
+    let renameCallsA = 0;
+    const persistenceA = new StatePersistence({
+      getFilePath: () => stateFileA,
+      getLatestState: () => fiveSlotCustom,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        rename: async (from, to) => {
+          renameCallsA += 1;
+          if (blockRenameA) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+          return fsp.rename(from, to);
+        },
+      }),
+    });
+    try {
+      assert.equal(await persistenceA.saveLatest(), false, `旧版 ${legacyLayout} 在备份 EACCES 时必须阻断覆盖`);
+      assert.equal(renameCallsA, 1);
+      assert.equal(fs.existsSync(backupFileA), false);
+      assert.deepEqual(await fsp.readFile(stateFileA), origBytesA);
+
+      blockRenameA = false;
+      assert.equal(await persistenceA.saveLatest(), true);
+      assert.deepEqual(await fsp.readFile(backupFileA), origBytesA);
+      assert.equal(JSON.parse(await fsp.readFile(stateFileA, 'utf-8')).settings.panes.length, 5);
+    } finally {
+      persistenceA.pauseRetries();
+      await persistenceA.waitForIdle();
+    }
+
+    // Part B: Pre-existing valid backup of any of the 6 legacy layouts must be accepted without overwriting the backup
+    const dirB = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-r01-bak-${legacyLayout.replace('+', 'p')}-`));
+    t.after(() => fsp.rm(dirB, { recursive: true, force: true }));
+    const stateFileB = path.join(dirB, 'livehub-state.json');
+    const backupFileB = path.join(dirB, 'livehub-state.pre-extended-layout.bak.json');
+    const backupPayloadB = JSON.stringify({ ...legacyState, sentinel: `bak-${legacyLayout}` }, null, 2);
+    await fsp.writeFile(stateFileB, JSON.stringify(fourSlot2x2, null, 2), 'utf-8');
+    await fsp.writeFile(backupFileB, backupPayloadB, 'utf-8');
+    const persistenceB = new StatePersistence({
+      getFilePath: () => stateFileB,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook(),
+    });
+    try {
+      assert.equal(await persistenceB.saveLatest(), true, `已有合法 ${legacyLayout} 备份应放行首次迁移`);
+      assert.equal(await fsp.readFile(backupFileB, 'utf-8'), backupPayloadB);
+      assert.equal(JSON.parse(await fsp.readFile(stateFileB, 'utf-8')).settings.panes.length, 6);
+    } finally {
+      persistenceB.pauseRetries();
+      await persistenceB.waitForIdle();
+    }
+  }
+
+  // F-01: Fresh install saves 4-slot custom twice -> switches to 2x2 -> expands to 6-slot stage; plus direct 2x2 -> 4-slot custom
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-f01-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    let latest = fourSlotCustom;
+    let blockRename = true;
+    let backupRenameCalls = 0;
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => latest,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        rename: async (from, to) => {
+          backupRenameCalls += 1;
+          if (blockRename) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+          return fsp.rename(from, to);
+        },
+      }),
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), true);
+      latest = { ...fourSlotCustom, settings: { ...fourSlotCustom.settings, globalMuted: true } };
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(fs.existsSync(backupFile), false);
+
+      latest = fourSlot2x2;
+      assert.equal(await persistence.saveLatest(), true);
+      const fourSlotDiskBytes = await fsp.readFile(stateFile);
+
+      // Direct 4-slot 2x2 -> 4-slot custom must also trigger backup protection
+      latest = fourSlotCustom;
+      assert.equal(await persistence.saveLatest(), false);
+      assert.equal(backupRenameCalls, 1);
+      assert.deepEqual(await fsp.readFile(stateFile), fourSlotDiskBytes);
+
+      latest = sixSlotStage;
+      assert.equal(await persistence.saveLatest(), false);
+      assert.equal(backupRenameCalls, 2);
+      assert.equal(fs.existsSync(backupFile), false);
+      assert.deepEqual(await fsp.readFile(stateFile), fourSlotDiskBytes);
+
+      blockRename = false;
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(fs.existsSync(backupFile), true);
+      assert.deepEqual(await fsp.readFile(backupFile), fourSlotDiskBytes);
+      assert.equal(JSON.parse(await fsp.readFile(stateFile, 'utf-8')).settings.panes.length, 6);
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // F-02 & R-04: Invalid/unbootable pre-existing backup files must block overwrite and keep both files intact
+  for (const [label, invalidBackupContent] of [
+    ['empty', ''],
+    ['corrupt', '{'],
+    ['null', 'null'],
+    ['six-slot', JSON.stringify(sixSlotStage)],
+    ['custom-4-slot', JSON.stringify(fourSlotCustom)],
+    ['null-channel', JSON.stringify({ channels: [null], settings: { layout: '2x2', panes: [{}, {}, {}, {}] } })],
+    ['empty-channel', JSON.stringify({ channels: [{}], settings: { layout: '2x2', panes: [{}, {}, {}, {}] } })],
+  ]) {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-f02-${label}-`));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, JSON.stringify(fourSlot2x2, null, 2), 'utf-8');
+    await fsp.writeFile(backupFile, invalidBackupContent, 'utf-8');
+    const stateBytes = await fsp.readFile(stateFile);
+    const backupBytes = await fsp.readFile(backupFile);
+
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook(),
+    });
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        assert.equal(await persistence.saveLatest(), false, `无效备份(${label})应阻止覆盖原四窗格文件`);
+        assert.deepEqual(await fsp.readFile(stateFile), stateBytes);
+        assert.deepEqual(await fsp.readFile(backupFile), backupBytes);
+      }
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // F-03: Already-migrated 6-slot state file is NOT blocked when backup path persistently fails with EPERM
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-f03-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, JSON.stringify(sixSlotStage, null, 2), 'utf-8');
+    await fsp.writeFile(backupFile, JSON.stringify(fourSlot2x2, null, 2), 'utf-8');
+
+    const updatedSixSlot = {
+      ...sixSlotStage,
+      settings: { ...sixSlotStage.settings, globalMuted: true },
+    };
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => updatedSixSlot,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        access: async () => {
+          throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        },
+      }),
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(persistence.hasFailed, false);
+      assert.equal(JSON.parse(await fsp.readFile(stateFile, 'utf-8')).settings.globalMuted, true);
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // F-04 & R-02: Extended layoutPresets (custom preset and 5-slot stage preset) block under EACCES, recover cleanly,
+  // AND an existing 4-slot file already containing an extended preset is STILL protected before expanding to 5-slot
+  {
+    const makePresetSlot = (roomId) => ({
+      channelId: 'c-0',
+      platform: 'huya',
+      roomId,
+      url: buildCanonicalUrl('huya', roomId),
+      title: `R-${roomId}`,
+      mode: 'pure',
+      muted: false,
+      volume: 1,
+      fitMode: 'contain',
+    });
+    const customPreset = {
+      id: 'preset-1',
+      name: '自定义分组',
+      version: 1,
+      layout: 'custom',
+      customLayout: createCustomTemplateTree('top-1-bottom-2', [0, 1, 2]),
+      splitRatios: { col: 50, row: 50 },
+      soloSlotIndex: null,
+      slots: [makePresetSlot('200'), null, null],
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const fiveSlotStagePreset = {
+      id: 'preset-stage-5',
+      name: '五槽导播分组',
+      version: 1,
+      layout: 'stage',
+      stageDockCount: 4,
+      stageMainSlotIndex: 0,
+      stageDockOrder: [1, 2, 3, 4],
+      splitRatios: { col: 50, row: 74 },
+      soloSlotIndex: null,
+      slots: [makePresetSlot('200'), makePresetSlot('201'), makePresetSlot('202'), makePresetSlot('203'), makePresetSlot('204')],
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    for (const [label, extPreset] of [['custom', customPreset], ['stage-5', fiveSlotStagePreset]]) {
+      const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-f04-${label}-`));
+      t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+      const stateFile = path.join(dir, 'livehub-state.json');
+      const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+      await fsp.writeFile(stateFile, JSON.stringify(fourSlot2x2, null, 2), 'utf-8');
+      const originalBytes = await fsp.readFile(stateFile);
+
+      const twoByTwoWithExtPreset = {
+        ...fourSlot2x2,
+        settings: { ...fourSlot2x2.settings, layoutPresets: [extPreset] },
+      };
+      let failRename = true;
+      const persistence = new StatePersistence({
+        getFilePath: () => stateFile,
+        getLatestState: () => twoByTwoWithExtPreset,
+        getWindowBounds: () => undefined,
+        retryDelayMs: 60_000,
+        beforeOverwrite: createPreExtendedLayoutBackupHook({
+          ...fsp,
+          rename: async (from, to) => {
+            if (failRename) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            return fsp.rename(from, to);
+          },
+        }),
+      });
+      try {
+        for (let i = 0; i < 3; i += 1) {
+          assert.equal(await persistence.saveLatest(), false, `扩展分组(${label})在 EACCES 时应阻断`);
+          assert.equal(fs.existsSync(backupFile), false);
+          assert.deepEqual(await fsp.readFile(stateFile), originalBytes);
+        }
+        failRename = false;
+        assert.equal(await persistence.saveLatest(), true);
+        assert.deepEqual(await fsp.readFile(backupFile), originalBytes);
+        assert.equal(JSON.parse(await fsp.readFile(stateFile, 'utf-8')).settings.layoutPresets[0].id, extPreset.id);
+      } finally {
+        persistence.pauseRetries();
+        await persistence.waitForIdle();
+      }
+    }
+
+    // R-02: Existing 4-slot 2x2 file carrying an extended preset (no backup yet) must STILL be backed up before 5-slot write
+    const dirR02 = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-r02-'));
+    t.after(() => fsp.rm(dirR02, { recursive: true, force: true }));
+    const stateFileR02 = path.join(dirR02, 'livehub-state.json');
+    const backupFileR02 = path.join(dirR02, 'livehub-state.pre-extended-layout.bak.json');
+    const fourSlotWithCustomPreset = {
+      ...fourSlot2x2,
+      settings: { ...fourSlot2x2.settings, layoutPresets: [customPreset] },
+    };
+    await fsp.writeFile(stateFileR02, JSON.stringify(fourSlotWithCustomPreset, null, 2), 'utf-8');
+    const origR02Bytes = await fsp.readFile(stateFileR02);
+    let failR02 = true;
+    const persistenceR02 = new StatePersistence({
+      getFilePath: () => stateFileR02,
+      getLatestState: () => fiveSlotCustom,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        rename: async (from, to) => {
+          if (failR02) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+          return fsp.rename(from, to);
+        },
+      }),
+    });
+    try {
+      assert.equal(await persistenceR02.saveLatest(), false);
+      assert.equal(fs.existsSync(backupFileR02), false);
+      assert.deepEqual(await fsp.readFile(stateFileR02), origR02Bytes);
+
+      failR02 = false;
+      assert.equal(await persistenceR02.saveLatest(), true);
+      assert.deepEqual(await fsp.readFile(backupFileR02), origR02Bytes);
+      assert.equal(JSON.parse(await fsp.readFile(stateFileR02, 'utf-8')).settings.panes.length, 5);
+    } finally {
+      persistenceR02.pauseRetries();
+      await persistenceR02.waitForIdle();
+    }
+  }
+
+  // F-05 & R-03: Downgraded v0.1.24 4-slot files (fixed 2x2 or stage) retaining cross-version stageDockOrder are still backed up
+  for (const [label, downgradedSettings] of [
+    ['2x2-leftover-sparse', { ...fourSlot2x2.settings, layout: '2x2', stageDockOrder: [2, 3] }],
+    ['stage-leftover-main3-dock12', { ...fourSlot2x2.settings, layout: 'stage', stageDockCount: 3, stageMainSlotIndex: 3, stageDockOrder: [1, 2] }],
+    ['stage-leftover-6dock-order', { ...fourSlot2x2.settings, layout: 'stage', stageDockCount: 3, stageMainSlotIndex: 0, stageDockOrder: [1, 2, 3, 4, 5] }],
+  ]) {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-r03-${label}-`));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, JSON.stringify({ channels: fourSlot2x2.channels, settings: downgradedSettings }, null, 2), 'utf-8');
+    const originalBytes = await fsp.readFile(stateFile);
+
+    let failRename = true;
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        rename: async (from, to) => {
+          if (failRename) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+          return fsp.rename(from, to);
+        },
+      }),
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), false, `跨版本残留(${label})在备份 EACCES 时应阻断覆盖`);
+      assert.deepEqual(await fsp.readFile(stateFile), originalBytes);
+
+      failRename = false;
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(fs.existsSync(backupFile), true);
+      assert.deepEqual(await fsp.readFile(backupFile), originalBytes);
+      assert.equal(JSON.parse(await fsp.readFile(stateFile, 'utf-8')).settings.panes.length, 6);
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // F-06: Deterministic two-promise barrier ensures quit timeout occurs INSIDE backup rename and abandoning skips main commit
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-f06-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    await fsp.writeFile(stateFile, JSON.stringify(fourSlot2x2, null, 2), 'utf-8');
+    const originalBytes = await fsp.readFile(stateFile);
+
+    let markEnteredRename;
+    const enteredRename = new Promise((resolve) => {
+      markEnteredRename = resolve;
+    });
+    let releaseRename;
+    const renameBlocked = new Promise((resolve) => {
+      releaseRename = resolve;
+    });
+    let backupRenameCalls = 0;
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        rename: async (from, to) => {
+          backupRenameCalls += 1;
+          markEnteredRename();
+          await renameBlocked;
+          return fsp.rename(from, to);
+        },
+      }),
+    });
+    persistence.pauseRetries();
+    const reasons = [];
+    let enterTimer;
+    try {
+      const quitPromise = finishStateSaveForQuit(
+        persistence,
+        () => undefined,
+        async (reason) => {
+          reasons.push(reason);
+          return false; // User chooses "放弃改动并退出"
+        },
+        100
+      );
+      await Promise.race([
+        enteredRename,
+        new Promise((_, reject) => {
+          enterTimer = setTimeout(() => reject(new Error('测试未进入备份 rename 阻塞点')), 2000);
+        }),
+      ]);
+      await quitPromise;
+      assert.equal(backupRenameCalls, 1);
+      assert.deepEqual(reasons, ['timeout']);
+    } finally {
+      clearTimeout(enterTimer);
+      releaseRename();
+      await persistence.waitForIdle();
+    }
+    // Main state file must still be untouched 4-slot bytes after user abandoned pending save
+    assert.deepEqual(await fsp.readFile(stateFile), originalBytes);
+  }
+
+  // R-06: If main rename fails after backup succeeded and external cleanup removes backup, retry re-creates backup before commit
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-r06-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, JSON.stringify(fourSlot2x2, null, 2), 'utf-8');
+    const originalBytes = await fsp.readFile(stateFile);
+
+    let failMainRenameOnce = true;
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook(),
+      files: {
+        ...fsp,
+        rename: async (from, to) => {
+          if (failMainRenameOnce) {
+            failMainRenameOnce = false;
+            throw Object.assign(new Error('main rename EIO'), { code: 'EIO' });
+          }
+          return fsp.rename(from, to);
+        },
+      },
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), false);
+      assert.equal(fs.existsSync(backupFile), true);
+      assert.deepEqual(await fsp.readFile(stateFile), originalBytes);
+
+      // External tool removes backup before main save retries
+      await fsp.rm(backupFile);
+      assert.equal(fs.existsSync(backupFile), false);
+
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(fs.existsSync(backupFile), true);
+      assert.deepEqual(await fsp.readFile(backupFile), originalBytes);
+      assert.equal(JSON.parse(await fsp.readFile(stateFile, 'utf-8')).settings.panes.length, 6);
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // R-07: On-disk 4-slot file with a null pane entry or unknown non-custom layout string is still backed up
+  for (const [label, quirkySettings] of [
+    ['null-pane', { ...fourSlot2x2.settings, panes: [fourSlot2x2.settings.panes[0], null, fourSlot2x2.settings.panes[2], fourSlot2x2.settings.panes[3]] }],
+    ['unknown-layout', { ...fourSlot2x2.settings, layout: 'legacy-unknown' }],
+  ]) {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-r07-${label}-`));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    await fsp.writeFile(stateFile, JSON.stringify({ channels: fourSlot2x2.channels, settings: quirkySettings }, null, 2), 'utf-8');
+    const originalBytes = await fsp.readFile(stateFile);
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook(),
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), true);
+      assert.deepEqual(await fsp.readFile(backupFile), originalBytes);
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
+
+  // F-08: Raw Buffer backup preserves invalid UTF-8 bytes byte-for-byte, and mid-session BOM/truncated JSON fails closed
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-f08-raw-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    const backupFile = path.join(dir, 'livehub-state.pre-extended-layout.bak.json');
+    const marker = 'RAW_BYTE_MARKER';
+    const jsonBuf = Buffer.from(
+      JSON.stringify({
+        ...fourSlot2x2,
+        settings: {
+          ...fourSlot2x2.settings,
+          panes: fourSlot2x2.settings.panes.map((p, idx) => (idx === 0 ? { ...p, title: marker } : p)),
+        },
+      }),
+      'utf-8'
+    );
+    const idx = jsonBuf.indexOf(marker);
+    assert.ok(idx !== -1);
+    jsonBuf[idx] = 0x80; // Raw invalid UTF-8 byte inside title string
+    await fsp.writeFile(stateFile, jsonBuf);
+
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => sixSlotStage,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook(),
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), true);
+      assert.deepEqual(await fsp.readFile(backupFile), jsonBuf);
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+
+    // Mid-session BOM or truncated JSON must fail closed (both with and without a pre-existing valid backup)
+    for (const [label, badPayload] of [
+      ['bom', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(fourSlot2x2), 'utf-8')])],
+      ['truncated', Buffer.from('{"settings":{"panes":[', 'utf-8')],
+    ]) {
+      for (const withExistingBackup of [false, true]) {
+        const badDir = await fsp.mkdtemp(path.join(os.tmpdir(), `yourown-live-audit-f08-${label}-${withExistingBackup ? 'bak' : 'nobak'}-`));
+        t.after(() => fsp.rm(badDir, { recursive: true, force: true }));
+        const badStateFile = path.join(badDir, 'livehub-state.json');
+        const badBackupFile = path.join(badDir, 'livehub-state.pre-extended-layout.bak.json');
+        const validBackupRaw = JSON.stringify(fourSlot2x2, null, 2);
+        await fsp.writeFile(badStateFile, badPayload);
+        if (withExistingBackup) {
+          await fsp.writeFile(badBackupFile, validBackupRaw, 'utf-8');
+        }
+        const badPersistence = new StatePersistence({
+          getFilePath: () => badStateFile,
+          getLatestState: () => sixSlotStage,
+          getWindowBounds: () => undefined,
+          retryDelayMs: 60_000,
+          beforeOverwrite: createPreExtendedLayoutBackupHook(),
+        });
+        try {
+          assert.equal(await badPersistence.saveLatest(), false, `运行期 ${label} 文件应阻断覆盖`);
+          if (withExistingBackup) {
+            assert.equal(await fsp.readFile(badBackupFile, 'utf-8'), validBackupRaw);
+          } else {
+            assert.equal(fs.existsSync(badBackupFile), false);
+          }
+          assert.deepEqual(await fsp.readFile(badStateFile), badPayload);
+        } finally {
+          badPersistence.pauseRetries();
+          await badPersistence.waitForIdle();
+        }
+      }
+    }
+  }
+
+  // F-09: Reverting to the exact previously flushed object reference clears failed status instead of sticking forever
+  {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yourown-live-audit-f09-'));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const stateFile = path.join(dir, 'livehub-state.json');
+    let latest = fourSlot2x2;
+    const persistence = new StatePersistence({
+      getFilePath: () => stateFile,
+      getLatestState: () => latest,
+      getWindowBounds: () => undefined,
+      retryDelayMs: 60_000,
+      beforeOverwrite: createPreExtendedLayoutBackupHook({
+        ...fsp,
+        rename: async () => {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        },
+      }),
+    });
+    try {
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(persistence.hasFailed, false);
+
+      latest = sixSlotStage;
+      assert.equal(await persistence.saveLatest(), false);
+      assert.equal(persistence.hasFailed, true);
+
+      // Revert to exact same object reference A
+      latest = fourSlot2x2;
+      assert.equal(await persistence.saveLatest(), true);
+      assert.equal(persistence.hasFailed, false);
+      assert.equal(await persistence.flushForQuit(2000), 'saved');
+    } finally {
+      persistence.pauseRetries();
+      await persistence.waitForIdle();
+    }
+  }
 });
 
 test('R-02 & R-18: SplitGrid 不清空固定分屏/导播台内联轨道样式，且自定义分隔条拖动耐受 resize 并支持 Escape 取消', () => {
