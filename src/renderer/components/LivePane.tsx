@@ -62,6 +62,12 @@ import type {
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
 import { matchesPanePlayback, matchesWebviewBookmarkTarget } from '../../shared/pane-navigation';
+import {
+  buildWebviewHasPlayingMediaScript,
+  buildWebviewPauseMediaScript,
+  buildWebviewResumeMediaScript,
+  parseWebviewPauseMediaResult,
+} from '../../shared/global-playback';
 import { getClientFlvCodecCapabilities, supportsMseHevc } from '../codec-probe';
 import { getStreamerWatchKey, resolveTrackedLiveTarget } from '../../shared/watch-stats';
 import {
@@ -310,49 +316,8 @@ function adaptUrlForUaMode(
   return rawUrl;
 }
 
-const WEBVIEW_PAUSE_MEDIA_SCRIPT = `(() => {
-  const docs = [document];
-  document.querySelectorAll('iframe').forEach((f) => {
-    try { if (f.contentDocument) docs.push(f.contentDocument); } catch {}
-  });
-  let pausedCount = 0;
-  for (const doc of docs) {
-    doc.querySelectorAll('video, audio').forEach((m) => {
-      try {
-        if (!m.paused) {
-          m.__livehubGlobalPaused = true;
-          m.pause();
-          pausedCount += 1;
-        }
-      } catch {}
-    });
-  }
-  return pausedCount;
-})()`;
-
-const WEBVIEW_RESUME_MEDIA_SCRIPT = `(() => {
-  const docs = [document];
-  document.querySelectorAll('iframe').forEach((f) => {
-    try { if (f.contentDocument) docs.push(f.contentDocument); } catch {}
-  });
-  const marked = [];
-  const fallbackVideos = [];
-  for (const doc of docs) {
-    doc.querySelectorAll('video, audio').forEach((m) => {
-      if (m.__livehubGlobalPaused) marked.push(m);
-      else if (m.tagName === 'VIDEO' && m.paused && m.readyState >= 1) fallbackVideos.push(m);
-    });
-  }
-  const targets = marked.length > 0 ? marked : fallbackVideos.slice(0, 1);
-  for (const m of targets) {
-    try {
-      delete m.__livehubGlobalPaused;
-      const p = m.play();
-      if (p && typeof p.catch === 'function') p.catch(() => {});
-    } catch {}
-  }
-  return targets.length;
-})()`;
+const WEBVIEW_INITIAL_PAUSE_WINDOW_MS = 8_000;
+const WEBVIEW_POST_PAUSE_VERIFY_WINDOW_MS = 400;
 
 export interface PaneRoomBinding {
   slotIndex: number;
@@ -615,9 +580,191 @@ export const LivePane = memo(function LivePane({
   );
   const setUserPausedRef = useRef(setUserPaused);
   setUserPausedRef.current = setUserPaused;
-  const webviewPauseAppliedRef = useRef(false);
-  const webviewPendingInitialPauseRef = useRef(false);
-  const lastWebviewPauseCmdAtRef = useRef(0);
+  const [webviewDocEpoch, setWebviewDocEpoch] = useState(0);
+  const webviewDocEpochRef = useRef(0);
+  const domReadyDocEpochRef = useRef(-1);
+  const webviewPauseOpSeqRef = useRef(0);
+  const activeWebviewPauseOpIdRef = useRef<number | null>(null);
+  const webviewPauseInFlightOpIdRef = useRef<number | null>(null);
+  const webviewPauseSettledAtRef = useRef(0);
+  const webviewPendingInitialPauseRef = useRef<{
+    opId: number;
+    docEpoch: number;
+    deadline: number;
+    onlyPendingAutoplay: boolean;
+  } | null>(null);
+  const webviewDomReadyAtRef = useRef(0);
+  const webviewMediaSeenInDocRef = useRef(false);
+  const webviewMediaPlayDuringPauseRef = useRef(false);
+  const resetWebviewPauseTracking = useCallback((resetDocState = false) => {
+    activeWebviewPauseOpIdRef.current = null;
+    webviewPauseInFlightOpIdRef.current = null;
+    webviewPauseSettledAtRef.current = 0;
+    webviewPendingInitialPauseRef.current = null;
+    webviewMediaPlayDuringPauseRef.current = false;
+    if (resetDocState) {
+      webviewDocEpochRef.current += 1;
+      webviewDomReadyAtRef.current = 0;
+      webviewMediaSeenInDocRef.current = false;
+    }
+  }, []);
+  const runWebviewPauseCommand = useCallback(
+    (
+      el: WebviewElement,
+      opId: number,
+      docEpoch: number,
+      opts: {
+        onlyPendingAutoplay: boolean;
+        mediaSeenBeforePause: boolean;
+        allowCompensationRetry: boolean;
+        onManualPlayDetected?: () => void;
+      }
+    ) => {
+      webviewPauseInFlightOpIdRef.current = opId;
+      webviewMediaPlayDuringPauseRef.current = false;
+      const promise = el.executeJavaScript?.(
+        buildWebviewPauseMediaScript(opId, { onlyPendingAutoplay: opts.onlyPendingAutoplay })
+      );
+      if (!promise) {
+        if (
+          activeWebviewPauseOpIdRef.current === opId &&
+          webviewDocEpochRef.current === docEpoch
+        ) {
+          webviewPauseInFlightOpIdRef.current = null;
+        }
+        return;
+      }
+      void promise
+        .then((res) => {
+          if (
+            activeWebviewPauseOpIdRef.current !== opId ||
+            webviewDocEpochRef.current !== docEpoch ||
+            !userPausedRef.current
+          ) {
+            return;
+          }
+          webviewPauseInFlightOpIdRef.current = null;
+          const parsed = parseWebviewPauseMediaResult(res);
+          const playSeenWhileInFlight = webviewMediaPlayDuringPauseRef.current;
+          webviewMediaPlayDuringPauseRef.current = false;
+
+          if (
+            parsed.pausedCount > 0 ||
+            parsed.adoptedCount > 0 ||
+            parsed.alreadyPausedCount > 0 ||
+            parsed.playingCount > 0
+          ) {
+            webviewMediaSeenInDocRef.current = true;
+          }
+
+          if (opts.onlyPendingAutoplay && parsed.pausedCount === 0 && parsed.playingCount > 0) {
+            activeWebviewPauseOpIdRef.current = null;
+            webviewPendingInitialPauseRef.current = null;
+            webviewPauseSettledAtRef.current = 0;
+            setUserPausedRef.current(false);
+            opts.onManualPlayDetected?.();
+            return;
+          }
+
+          if (parsed.pausedCount > 0 || parsed.adoptedCount > 0) {
+            webviewPendingInitialPauseRef.current = null;
+            webviewPauseSettledAtRef.current = Date.now();
+            if (playSeenWhileInFlight) {
+              const checkPromise = el.executeJavaScript?.(buildWebviewHasPlayingMediaScript());
+              if (checkPromise) {
+                void checkPromise
+                  .then((isPlaying) => {
+                    if (
+                      activeWebviewPauseOpIdRef.current !== opId ||
+                      webviewDocEpochRef.current !== docEpoch ||
+                      !userPausedRef.current
+                    ) {
+                      return;
+                    }
+                    if (Boolean(isPlaying)) {
+                      activeWebviewPauseOpIdRef.current = null;
+                      webviewPendingInitialPauseRef.current = null;
+                      webviewPauseSettledAtRef.current = 0;
+                      setUserPausedRef.current(false);
+                      opts.onManualPlayDetected?.();
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
+            return;
+          }
+
+          webviewPauseSettledAtRef.current = 0;
+          const now = Date.now();
+          const hasExplicitPendingAutoplay = parsed.pendingAutoplayCount > 0;
+          const emptyDocDeadline = webviewDomReadyAtRef.current + WEBVIEW_INITIAL_PAUSE_WINDOW_MS;
+          const canCatchEmptyDocAutoplay =
+            !hasExplicitPendingAutoplay &&
+            parsed.alreadyPausedCount === 0 &&
+            !opts.mediaSeenBeforePause &&
+            webviewDomReadyAtRef.current > 0 &&
+            now <= emptyDocDeadline;
+
+          if (opts.allowCompensationRetry && (hasExplicitPendingAutoplay || canCatchEmptyDocAutoplay)) {
+            const deadline = hasExplicitPendingAutoplay
+              ? now + WEBVIEW_INITIAL_PAUSE_WINDOW_MS
+              : emptyDocDeadline;
+            const nextOnlyPendingAutoplay = hasExplicitPendingAutoplay;
+            if (playSeenWhileInFlight) {
+              runWebviewPauseCommand(el, opId, docEpoch, {
+                onlyPendingAutoplay: nextOnlyPendingAutoplay,
+                mediaSeenBeforePause: opts.mediaSeenBeforePause,
+                allowCompensationRetry: false,
+                onManualPlayDetected: opts.onManualPlayDetected,
+              });
+              return;
+            }
+            webviewPendingInitialPauseRef.current = {
+              opId,
+              docEpoch,
+              deadline,
+              onlyPendingAutoplay: nextOnlyPendingAutoplay,
+            };
+            return;
+          }
+
+          webviewPendingInitialPauseRef.current = null;
+          if (playSeenWhileInFlight) {
+            const checkPromise = el.executeJavaScript?.(buildWebviewHasPlayingMediaScript());
+            if (checkPromise) {
+              void checkPromise
+                .then((isPlaying) => {
+                  if (
+                    activeWebviewPauseOpIdRef.current !== opId ||
+                    webviewDocEpochRef.current !== docEpoch ||
+                    !userPausedRef.current
+                  ) {
+                    return;
+                  }
+                  if (Boolean(isPlaying)) {
+                    activeWebviewPauseOpIdRef.current = null;
+                    webviewPauseSettledAtRef.current = 0;
+                    setUserPausedRef.current(false);
+                    opts.onManualPlayDetected?.();
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+        })
+        .catch(() => {
+          if (
+            activeWebviewPauseOpIdRef.current === opId &&
+            webviewDocEpochRef.current === docEpoch
+          ) {
+            webviewPauseInFlightOpIdRef.current = null;
+            webviewPauseSettledAtRef.current = 0;
+          }
+        });
+    },
+    []
+  );
   const playbackSuspended = hiddenSuspended || isCastSuspended;
   const autoRetryCountRef = useRef(0);
   const recentFailTimestampsRef = useRef<number[]>([]);
@@ -1038,8 +1185,7 @@ export const LivePane = memo(function LivePane({
     setDirectStats(null);
     setDirectPlayError(null);
     setDanmakuStatus(null);
-    webviewPauseAppliedRef.current = false;
-    webviewPendingInitialPauseRef.current = false;
+    resetWebviewPauseTracking(true);
     setUserPaused(false);
     autoRetryCountRef.current = 0;
     recentFailTimestampsRef.current = [];
@@ -1140,17 +1286,17 @@ export const LivePane = memo(function LivePane({
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
       }
+      resetWebviewPauseTracking(true);
       stopMediaWatchTracking();
     };
-  }, [stopMediaWatchTracking]);
+  }, [resetWebviewPauseTracking, stopMediaWatchTracking]);
 
   // Respond to keyboard-triggered slot reload
   useEffect(() => {
     if (slotReloadTick === lastSlotReloadRef.current) return;
     lastSlotReloadRef.current = slotReloadTick;
     if (!pane.url) return;
-    webviewPauseAppliedRef.current = false;
-    webviewPendingInitialPauseRef.current = false;
+    resetWebviewPauseTracking(true);
     setUserPaused(false);
     if (useDirectStream) {
       if (retryTimerRef.current !== null) {
@@ -1207,10 +1353,11 @@ export const LivePane = memo(function LivePane({
       setIsLoading(true);
     } else if (isCastSuspended && !isWebPane) {
       // 投屏挂起会卸载 WebView。保留入口标识，避免恢复本机同看后把同房分组误判为换房。
+      resetWebviewPauseTracking(true);
       setDomReady(false);
       setIsLoading(Boolean(pane.url));
     }
-  }, [playbackSuspended, isCastSuspended, useDirectStream, isWebPane, pane.url, stopMediaWatchTracking]);
+  }, [playbackSuspended, isCastSuspended, useDirectStream, isWebPane, pane.url, resetWebviewPauseTracking, stopMediaWatchTracking]);
 
   // Shallow-compare stats updates so LivePane does not re-render when badge text is unchanged
   const handleDirectStats = useCallback(
@@ -1608,7 +1755,13 @@ export const LivePane = memo(function LivePane({
     };
 
     const handleDomReady = () => {
+      if (domReadyDocEpochRef.current === webviewDocEpochRef.current) {
+        resetWebviewPauseTracking(true);
+      }
+      domReadyDocEpochRef.current = webviewDocEpochRef.current;
+      webviewDomReadyAtRef.current = Date.now();
       setDomReady(true);
+      setWebviewDocEpoch(webviewDocEpochRef.current);
       setIsLoading(false);
       try {
         el.setAudioMuted(effectiveMutedRef.current);
@@ -1701,6 +1854,9 @@ export const LivePane = memo(function LivePane({
 
     const handleNavigate = (event: Event) => {
       const navEv = event as CustomEvent & { url?: string; isMainFrame?: boolean };
+      if (navEv.isMainFrame !== false) {
+        resetWebviewPauseTracking(true);
+      }
       if (!isWebPane) {
         if (navEv.isMainFrame !== false && navEv.url) {
           handleLiveGuestUrlChange(navEv.url, true);
@@ -1745,22 +1901,7 @@ export const LivePane = memo(function LivePane({
       scheduleTimer(tryBoostFreeWebVideoQuality, 900);
     };
 
-    const handleMediaPlay = () => {
-      setIsLoading(false);
-      if (userPausedRef.current) {
-        if (webviewPendingInitialPauseRef.current) {
-          webviewPendingInitialPauseRef.current = false;
-          lastWebviewPauseCmdAtRef.current = Date.now();
-          void el.executeJavaScript?.(WEBVIEW_PAUSE_MEDIA_SCRIPT)?.catch(() => {});
-          return;
-        }
-        if (Date.now() - lastWebviewPauseCmdAtRef.current >= 600) {
-          webviewPauseAppliedRef.current = false;
-          setUserPausedRef.current(false);
-        } else {
-          return;
-        }
-      }
+    const finalizeWebviewMediaPlay = () => {
       if (!isWebPane) {
         isMediaActivelyPlayingRef.current = true;
         syncWatchTrackerRef.current();
@@ -1773,6 +1914,68 @@ export const LivePane = memo(function LivePane({
       } catch {
         // Ignore
       }
+    };
+
+    const handleMediaPlay = () => {
+      setIsLoading(false);
+      webviewMediaSeenInDocRef.current = true;
+      if (userPausedRef.current) {
+        const activeOpId = activeWebviewPauseOpIdRef.current;
+        const currentDocEpoch = webviewDocEpochRef.current;
+        if (webviewPauseInFlightOpIdRef.current !== null) {
+          webviewMediaPlayDuringPauseRef.current = true;
+          return;
+        }
+        const pendingInitial = webviewPendingInitialPauseRef.current;
+        if (
+          pendingInitial &&
+          activeOpId !== null &&
+          pendingInitial.opId === activeOpId &&
+          pendingInitial.docEpoch === currentDocEpoch &&
+          Date.now() <= pendingInitial.deadline
+        ) {
+          webviewPendingInitialPauseRef.current = null;
+          runWebviewPauseCommand(el, activeOpId, currentDocEpoch, {
+            onlyPendingAutoplay: pendingInitial.onlyPendingAutoplay,
+            mediaSeenBeforePause: false,
+            allowCompensationRetry: false,
+            onManualPlayDetected: finalizeWebviewMediaPlay,
+          });
+          return;
+        }
+        webviewPendingInitialPauseRef.current = null;
+        if (
+          activeOpId !== null &&
+          webviewPauseSettledAtRef.current > 0 &&
+          Date.now() - webviewPauseSettledAtRef.current < WEBVIEW_POST_PAUSE_VERIFY_WINDOW_MS
+        ) {
+          const checkPromise = el.executeJavaScript?.(buildWebviewHasPlayingMediaScript());
+          if (checkPromise) {
+            void checkPromise
+              .then((isPlaying) => {
+                if (
+                  activeWebviewPauseOpIdRef.current !== activeOpId ||
+                  webviewDocEpochRef.current !== currentDocEpoch ||
+                  !userPausedRef.current
+                ) {
+                  return;
+                }
+                if (Boolean(isPlaying)) {
+                  activeWebviewPauseOpIdRef.current = null;
+                  webviewPauseSettledAtRef.current = 0;
+                  setUserPausedRef.current(false);
+                  finalizeWebviewMediaPlay();
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+        }
+        activeWebviewPauseOpIdRef.current = null;
+        webviewPauseSettledAtRef.current = 0;
+        setUserPausedRef.current(false);
+      }
+      finalizeWebviewMediaPlay();
     };
 
     const handleMediaPaused = () => {
@@ -1848,6 +2051,7 @@ export const LivePane = memo(function LivePane({
     el.addEventListener('ipc-message', handleIpcMessage);
 
     return () => {
+      resetWebviewPauseTracking(true);
       pendingTimers.forEach((id) => window.clearTimeout(id));
       pendingTimers.clear();
       if (inHtmlFullscreen) {
@@ -1867,7 +2071,18 @@ export const LivePane = memo(function LivePane({
       el.removeEventListener('leave-html-full-screen', handleLeaveHtmlFullscreen);
       el.removeEventListener('ipc-message', handleIpcMessage);
     };
-  }, [isCastSuspended, useDirectStream, isWebPane, pane.url, pane.slotIndex, webviewPreloadPath, mountReady, webUaMode]);
+  }, [
+    isCastSuspended,
+    useDirectStream,
+    isWebPane,
+    pane.url,
+    pane.slotIndex,
+    webviewPreloadPath,
+    mountReady,
+    webUaMode,
+    resetWebviewPauseTracking,
+    runWebviewPauseCommand,
+  ]);
 
   // Keep adaptive/manual zoom factor synced smoothly (debounced during auto-resize to prevent OOPIF thrashing)
   useEffect(() => {
@@ -1917,28 +2132,40 @@ export const LivePane = memo(function LivePane({
   useEffect(() => {
     const el = webviewRef.current;
     if (useDirectStream || !pane.url || !el || !domReady) return;
-    let cancelled = false;
     if (userPaused) {
-      webviewPauseAppliedRef.current = true;
-      lastWebviewPauseCmdAtRef.current = Date.now();
-      const promise = el.executeJavaScript?.(WEBVIEW_PAUSE_MEDIA_SCRIPT);
-      if (promise) {
-        void promise
-          .then((count) => {
-            if (cancelled || !userPausedRef.current) return;
-            webviewPendingInitialPauseRef.current = Number(count) === 0;
-          })
-          .catch(() => {});
-      }
-    } else if (webviewPauseAppliedRef.current) {
-      webviewPauseAppliedRef.current = false;
-      webviewPendingInitialPauseRef.current = false;
-      void el.executeJavaScript?.(WEBVIEW_RESUME_MEDIA_SCRIPT)?.catch(() => {});
+      if (activeWebviewPauseOpIdRef.current !== null) return;
+      const opId = ++webviewPauseOpSeqRef.current;
+      const docEpoch = webviewDocEpochRef.current;
+      const mediaSeenBeforePause = webviewMediaSeenInDocRef.current;
+      activeWebviewPauseOpIdRef.current = opId;
+      webviewPauseSettledAtRef.current = 0;
+      webviewPendingInitialPauseRef.current = null;
+      runWebviewPauseCommand(el, opId, docEpoch, {
+        onlyPendingAutoplay: false,
+        mediaSeenBeforePause,
+        allowCompensationRetry: true,
+        onManualPlayDetected: () => {
+          if (!isWebPane) {
+            isMediaActivelyPlayingRef.current = true;
+            syncWatchTrackerRef.current();
+          }
+          try {
+            el.setAudioMuted(effectiveMutedRef.current);
+          } catch {
+            // Ignore
+          }
+        },
+      });
+    } else if (activeWebviewPauseOpIdRef.current !== null) {
+      const opId = activeWebviewPauseOpIdRef.current;
+      activeWebviewPauseOpIdRef.current = null;
+      webviewPauseInFlightOpIdRef.current = null;
+      webviewPauseSettledAtRef.current = 0;
+      webviewPendingInitialPauseRef.current = null;
+      webviewMediaPlayDuringPauseRef.current = false;
+      void el.executeJavaScript?.(buildWebviewResumeMediaScript(opId))?.catch(() => {});
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [useDirectStream, pane.url, domReady, userPaused]);
+  }, [useDirectStream, isWebPane, pane.url, domReady, webviewDocEpoch, userPaused, runWebviewPauseCommand]);
 
   // Keep purification config synced after domReady (live webviews only)
   useEffect(() => {
@@ -2224,8 +2451,7 @@ export const LivePane = memo(function LivePane({
   };
 
   const handleReload = () => {
-    webviewPauseAppliedRef.current = false;
-    webviewPendingInitialPauseRef.current = false;
+    resetWebviewPauseTracking(true);
     setUserPaused(false);
     if (useDirectStream) {
       if (retryTimerRef.current !== null) {
@@ -2538,6 +2764,7 @@ export const LivePane = memo(function LivePane({
     }
     lastAppliedZoomRef.current = null;
     lastWebTargetKeyRef.current = pane.url ? `web:${pane.slotIndex}:${pane.url}:${nextMode}` : null;
+    resetWebviewPauseTracking(true);
     setDomReady(false);
     setIsLoading(true);
     onUpdatePanePrefs(pane.slotIndex, {
