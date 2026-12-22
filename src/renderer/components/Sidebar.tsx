@@ -73,6 +73,8 @@ interface SidebarProps {
   onRenameGroup: (oldName: string, newName: string) => void;
   onRestoreDefaultGroups: () => void;
   onOpenChannel: (channel: Channel) => void;
+  onChannelDragStart?: (channel: Channel) => void;
+  onChannelDragEnd?: () => void;
   onLoginPlatform: (platform: PlatformId) => void;
   onOpenWatchStats: () => void;
   onOpenLoginModal: () => void;
@@ -131,6 +133,8 @@ export function Sidebar({
   onRenameGroup,
   onRestoreDefaultGroups,
   onOpenChannel,
+  onChannelDragStart,
+  onChannelDragEnd,
   onLoginPlatform,
   onOpenWatchStats,
   onOpenLoginModal,
@@ -860,6 +864,7 @@ export function Sidebar({
                   e.dataTransfer.setData('text/plain', channel.id);
                   e.dataTransfer.effectAllowed = 'copyMove';
                   setDraggingId(channel.id);
+                  onChannelDragStart?.(channel);
                 }}
                 onDragOver={(e) => {
                   if (!draggingId || draggingId === channel.id) return;
@@ -887,10 +892,12 @@ export function Sidebar({
                   onReorderChannels(draggingId, channel.id, pos);
                   setDraggingId(null);
                   setDropTarget(null);
+                  onChannelDragEnd?.();
                 }}
                 onDragEnd={() => {
                   setDraggingId(null);
                   setDropTarget(null);
+                  onChannelDragEnd?.();
                 }}
                 onClick={() => {
                   if (!isEditing) onOpenChannel(channel);

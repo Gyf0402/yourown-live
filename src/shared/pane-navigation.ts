@@ -1,5 +1,5 @@
 import { parseLiveInput } from './platforms';
-import { getVisibleSlotCount } from './stage-layout';
+import { getVisualSlotOrder } from './stage-layout';
 import type { AppSettings, PaneSlot, PlatformId } from './types';
 
 type PlaybackBinding = Pick<PaneSlot, 'slotIndex' | 'url' | 'platform' | 'mode'>;
@@ -18,12 +18,12 @@ export function matchesWebviewBookmarkTarget(
 }
 
 export function pickChannelOpenSlot(settings: AppSettings, activeSlotIndex: number, channelId?: string): number {
-  const visibleCount = getVisibleSlotCount(settings);
-  const panes = settings.panes.slice(0, visibleCount);
+  const visualOrder = getVisualSlotOrder(settings);
+  const panes = visualOrder.map((slot) => settings.panes[slot]).filter((pane): pane is PaneSlot => Boolean(pane));
   const existing = channelId ? panes.find((pane) => pane.channelId === channelId && pane.url) : undefined;
   const active = panes.find((pane) => pane.slotIndex === activeSlotIndex);
   return existing?.slotIndex ?? (active && !active.url ? active.slotIndex : undefined) ??
-    panes.find((pane) => !pane.url)?.slotIndex ?? (active?.slotIndex ?? 0);
+    panes.find((pane) => !pane.url)?.slotIndex ?? (active?.slotIndex ?? panes[0]?.slotIndex ?? 0);
 }
 
 export class PaneNavigation {

@@ -11,6 +11,7 @@ import {
   shouldCaptureNormalWindowBounds,
   type DisplayWorkArea,
 } from '../shared/mini-window';
+import { MAX_DESKTOP_PANE_SLOTS } from '../shared/stage-layout';
 import type { MiniWindowBounds, MiniWindowPhase, MiniWindowState, WindowBounds } from '../shared/types';
 
 export interface MiniWindowNormalSnapshot {
@@ -309,7 +310,7 @@ export class MiniWindowController {
       gen !== this.windowGeneration ||
       this.latestIntent === null ||
       this.latestIntent.seq !== seq;
-    if (!isValidMiniSlot(slotIndex, 4)) {
+    if (!isValidMiniSlot(slotIndex, MAX_DESKTOP_PANE_SLOTS)) {
       this.commitState({
         ...this.state,
         error: '请选择正在播放的画面进入小窗',
