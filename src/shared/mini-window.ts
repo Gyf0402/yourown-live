@@ -1,4 +1,8 @@
-import { getVisibleSlotCount, resolveStageMainSlotIndex } from './stage-layout';
+import {
+  MAX_DESKTOP_PANE_SLOTS,
+  getVisualSlotOrder,
+  resolveStageMainSlotIndex,
+} from './stage-layout';
 import type {
   AppSettings,
   DanmakuArea,
@@ -53,12 +57,12 @@ export function createInitialMiniWindowState(): MiniWindowState {
   };
 }
 
-export function isValidMiniSlot(slot: unknown, visibleSlotCount = 4): slot is number {
+export function isValidMiniSlot(slot: unknown, visibleSlotCount = MAX_DESKTOP_PANE_SLOTS): slot is number {
   return (
     typeof slot === 'number' &&
     Number.isInteger(slot) &&
     slot >= 0 &&
-    slot < Math.max(0, Math.min(4, visibleSlotCount))
+    slot < Math.max(0, Math.min(MAX_DESKTOP_PANE_SLOTS, visibleSlotCount))
   );
 }
 
@@ -68,14 +72,18 @@ export function isValidMiniSlot(slot: unknown, visibleSlotCount = 4): slot is nu
  * follows: fullscreen > maximized > stage main / active > first playable visible slot.
  */
 export function resolveMiniTargetSlot(
-  settings: Pick<AppSettings, 'layout' | 'stageDockCount' | 'stageMainSlotIndex' | 'panes'>,
+  settings: Pick<
+    AppSettings,
+    'layout' | 'stageDockCount' | 'stageMainSlotIndex' | 'stageDockOrder' | 'dualSplitReversed' | 'customLayout' | 'panes'
+  >,
   options: MiniTargetResolutionOptions = {}
 ): MiniTargetResolution {
-  const visibleCount = getVisibleSlotCount(settings);
+  const visualOrder = getVisualSlotOrder(settings);
+  const visibleSet = new Set(visualOrder);
   const castSuspended = options.castSuspendedSlotIndex ?? null;
 
   const inspectSlot = (slot: number | null | undefined): 'ok' | 'empty' | 'cast-suspended' => {
-    if (!isValidMiniSlot(slot, visibleCount)) return 'empty';
+    if (!isValidMiniSlot(slot) || !visibleSet.has(slot)) return 'empty';
     const pane = settings.panes[slot];
     if (!pane?.url) return 'empty';
     if (castSuspended === slot) return 'cast-suspended';
@@ -94,16 +102,14 @@ export function resolveMiniTargetSlot(
     options.maximizedSlotIndex,
     stageMain,
     options.activeSlotIndex,
+    ...visualOrder,
   ];
-  for (let i = 0; i < visibleCount; i += 1) {
-    preferredOrder.push(i);
-  }
 
   const seen = new Set<number>();
   let sawCastSuspended = false;
 
   for (const candidate of preferredOrder) {
-    if (!isValidMiniSlot(candidate, visibleCount) || seen.has(candidate)) continue;
+    if (!isValidMiniSlot(candidate) || !visibleSet.has(candidate) || seen.has(candidate)) continue;
     seen.add(candidate);
     const status = inspectSlot(candidate);
     if (status === 'ok') return { slotIndex: candidate };
@@ -457,15 +463,14 @@ export class BossVisibilityCoordinator {
 export function resolveActiveSlotAfterOverlayExit(
   currentSlotIndex: number,
   maximizedSlotIndex: number | null,
-  visibleSlotCount: number
+  visibleSlotsOrCount: number | ReadonlyArray<number>
 ): number {
-  if (
-    maximizedSlotIndex !== null &&
-    Number.isInteger(maximizedSlotIndex) &&
-    maximizedSlotIndex >= 0 &&
-    maximizedSlotIndex < visibleSlotCount
-  ) {
-    return maximizedSlotIndex;
+  if (maximizedSlotIndex !== null && Number.isInteger(maximizedSlotIndex) && maximizedSlotIndex >= 0) {
+    if (Array.isArray(visibleSlotsOrCount)) {
+      if (visibleSlotsOrCount.includes(maximizedSlotIndex)) return maximizedSlotIndex;
+    } else if (maximizedSlotIndex < (visibleSlotsOrCount as number)) {
+      return maximizedSlotIndex;
+    }
   }
   return currentSlotIndex;
 }

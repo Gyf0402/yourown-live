@@ -162,22 +162,31 @@ button, input, select, textarea {
 }
 
 .rm-slot-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  display: flex;
+  overflow-x: auto;
   gap: 4px;
   padding: 3px;
   border-radius: 11px;
   background: rgba(255, 255, 255, 0.05);
+  scrollbar-width: none;
+}
+
+.rm-slot-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .rm-slot-tab {
+  flex: 1 0 auto;
+  min-width: 68px;
   height: 32px;
+  padding: 0 10px;
   border: none;
   border-radius: 8px;
   background: transparent;
   color: #9e9fae;
   font-size: var(--text-body);
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .rm-slot-tab.active {

@@ -308,7 +308,80 @@
   color: var(--text-2);
   font-size: 12px;
   font-weight: 500;
+  gap: 4px;
   font-variant-numeric: tabular-nums;
+}
+
+.custom-layout-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-track);
+}
+
+.custom-template-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.custom-template-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px 2px 8px;
+}
+
+.custom-template-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 8px 4px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.custom-template-item:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.custom-template-reset {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+
+.custom-template-reset:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
 }
 
 .stage-dock-stepper .layout-pill {
@@ -469,6 +542,27 @@ html[data-theme='dark'] .layout-pill.active {
   .update-available-pill span { display: none; }
 }
 
+.topbar .custom-layout-toolbar .layout-pill.custom-tb-btn {
+  width: 28px;
+  padding: 0;
+}
+
+.topbar .custom-layout-toolbar .layout-pill.custom-tb-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.topbar .custom-layout-toolbar .layout-pill.custom-tb-tpl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  width: auto;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
 .dm-control-anchor {
   position: relative;
   display: inline-flex;
@@ -546,6 +640,14 @@ html[data-theme='dark'] .layout-pill.active {
   font-weight: 500;
   color: var(--text-3);
   letter-spacing: 0.02em;
+}
+
+.menu-popover.custom-template-popover {
+  left: 0;
+  right: auto;
+  width: 268px;
+  padding: 8px;
+  transform-origin: top left;
 }
 
 .layout-preset-anchor {

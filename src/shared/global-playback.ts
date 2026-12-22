@@ -1,5 +1,16 @@
-import { getVisibleSlotCount } from './stage-layout';
+import { getVisualSlotOrder } from './stage-layout';
 import type { AppSettings, PadSnapshot } from './types';
+
+export type DesktopGlobalPlaybackSettings = Pick<
+  AppSettings,
+  'layout' | 'stageDockCount' | 'panes'
+> &
+  Partial<
+    Pick<
+      AppSettings,
+      'stageMainSlotIndex' | 'stageDockOrder' | 'dualSplitReversed' | 'customLayout'
+    >
+  >;
 
 export type PausedSlotSet = ReadonlySet<number>;
 
@@ -86,14 +97,20 @@ export function setSlotPaused(
 
 /**
  * 桌面端：返回当前可见布局内已加载直播间/网页且未处于电视投屏本机挂起的槽位索引。
+ * 兼容标准分屏、稀疏槽位导播台（>3 副屏）及自定义 BSP 分屏布局。
  */
 export function getVisiblePlayableSlotIndices(
-  settings: Pick<AppSettings, 'layout' | 'stageDockCount' | 'panes'>,
+  settings: DesktopGlobalPlaybackSettings,
   castSuspendedSlotIndex: number | null = null
 ): number[] {
-  const visibleCount = getVisibleSlotCount(settings);
+  const visibleSlots = getVisualSlotOrder(settings);
+  const paneBySlot = new Map<number, AppSettings['panes'][number]>();
+  for (const pane of settings.panes) {
+    if (pane) paneBySlot.set(pane.slotIndex, pane);
+  }
   const result: number[] = [];
-  for (const pane of settings.panes.slice(0, visibleCount)) {
+  for (const slotIndex of visibleSlots) {
+    const pane = paneBySlot.get(slotIndex);
     if (pane && pane.url && pane.slotIndex !== castSuspendedSlotIndex) {
       result.push(pane.slotIndex);
     }
@@ -102,7 +119,7 @@ export function getVisiblePlayableSlotIndices(
 }
 
 export function resolveGlobalPlaybackState(
-  settings: Pick<AppSettings, 'layout' | 'stageDockCount' | 'panes'>,
+  settings: DesktopGlobalPlaybackSettings,
   pausedSlots: PausedSlotSet,
   castSuspendedSlotIndex: number | null = null
 ): GlobalPlaybackState {
@@ -113,7 +130,7 @@ export function resolveGlobalPlaybackState(
 }
 
 export function toggleGlobalPausedSlots(
-  settings: Pick<AppSettings, 'layout' | 'stageDockCount' | 'panes'>,
+  settings: DesktopGlobalPlaybackSettings,
   pausedSlots: PausedSlotSet,
   castSuspendedSlotIndex: number | null = null
 ): Set<number> {
@@ -124,7 +141,7 @@ export function toggleGlobalPausedSlots(
 }
 
 export function prunePausedSlots(
-  settings: Pick<AppSettings, 'layout' | 'stageDockCount' | 'panes'>,
+  settings: DesktopGlobalPlaybackSettings,
   pausedSlots: Set<number>,
   castSuspendedSlotIndex: number | null = null
 ): Set<number> {

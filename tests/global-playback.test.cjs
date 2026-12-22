@@ -172,6 +172,42 @@ test('缩小布局、清空槽位或进入投屏挂起时，自动修剪失效�
   assert.deepEqual([...prunePausedSlots(shrunk, paused, 0)], [1]);
 });
 
+test('自定义分屏与稀疏槽位导播台按真实可见槽位顺序计算并修剪全局暂停集合', () => {
+  const panes = [0, 1, 2, 3, 4, 5].map((i) =>
+    makePane(i, [0, 1, 4, 5].includes(i) ? `https://live.bilibili.com/${100 + i}` : null)
+  );
+  // 自定义分屏仅显示稀疏槽位 0 与 5（槽位 1、4 有内容但不在自定义树中）
+  const customSettings = {
+    layout: 'custom',
+    stageDockCount: 2,
+    panes,
+    customLayout: {
+      type: 'split',
+      id: 'root',
+      direction: 'horizontal',
+      ratio: 0.5,
+      first: { type: 'leaf', id: 'l0', slotIndex: 0 },
+      second: { type: 'leaf', id: 'l5', slotIndex: 5 },
+    },
+  };
+  assert.deepEqual(getVisiblePlayableSlotIndices(customSettings), [0, 5]);
+  const customPaused = toggleGlobalPausedSlots(customSettings, new Set());
+  assert.deepEqual([...customPaused], [0, 5]);
+  assert.equal(resolveGlobalPlaybackState(customSettings, customPaused).allVisiblePaused, true);
+  assert.deepEqual([...prunePausedSlots(customSettings, new Set([0, 1, 4, 5]))], [0, 5]);
+
+  // 导播台稀疏 stageDockOrder：主屏 4 + 副屏 [0, 5]，槽位 1 不可见
+  const stageSettings = {
+    layout: 'stage',
+    stageDockCount: 2,
+    stageMainSlotIndex: 4,
+    stageDockOrder: [0, 5],
+    panes,
+  };
+  assert.deepEqual(getVisiblePlayableSlotIndices(stageSettings), [4, 0, 5]);
+  assert.deepEqual([...prunePausedSlots(stageSettings, new Set([0, 1, 4, 5]))], [0, 4, 5]);
+});
+
 test('Pad 端仅将可见且处于开播态（含省流挂起）的槽位纳入全局暂停与播放联动', () => {
   const slots = {
     0: { status: 'live', platform: 'bilibili', roomId: '100', playbackIntent: 'active' },
@@ -253,18 +289,21 @@ test('桌面端 TopBar 与 Pad 端 PadTopBar 均在全局静音旁渲染全局�
       'react/jsx-runtime': jsxRuntime,
       react: reactMock,
       'lucide-react': iconStubs,
+      '../../shared/custom-layout': {
+        CUSTOM_LAYOUT_TEMPLATES: [],
+      },
       '../../shared/platforms': {
         LAYOUT_CONFIGS: new Proxy({}, { get: () => ({ description: '布局' }) }),
         PLATFORM_LIST: [],
         formatBossKeyShortcut: () => '',
       },
       '../../shared/stage-layout': {
-        MAX_STAGE_DOCK_SLOTS: 3,
+        MAX_STAGE_DOCK_SLOTS: 23,
         MIN_STAGE_DOCK_SLOTS: 1,
-        clampStageDockCount: (v) => v ?? 2,
+        resolveStageDockOrder: () => [1, 2],
       },
       './DanmakuSettingsPopover': { DANMAKU_AREA_OPTIONS: [], DanmakuSettingsPopover: 'DanmakuSettingsPopover' },
-      './LayoutGlyph': { LayoutGlyph: 'LayoutGlyph' },
+      './LayoutGlyph': { CustomTemplateGlyph: 'CustomTemplateGlyph', LayoutGlyph: 'LayoutGlyph' },
       './LayoutPresetMenu': { LayoutPresetMenu: 'LayoutPresetMenu' },
       '../assets/app-icon.png': 'app-icon.png',
     });

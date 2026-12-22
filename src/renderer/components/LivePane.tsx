@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -36,10 +37,12 @@ import {
   formatWebUrlLabel,
   getChannelPlatformMeta,
   isLivePlatform,
+  normalizeWebDedupUrl,
   normalizeWebUrl,
   parseLiveInput,
   supportsDirectDanmaku,
 } from '../../shared/platforms';
+import { sanitizeLiveWebviewUrl, type LivePaneUrlSnapshot } from '../../shared/stage-layout';
 import type {
   AuthStatusMap,
   Channel,
@@ -334,6 +337,17 @@ export type BookmarkFromPane = (
 
 interface LivePaneProps {
   pane: PaneSlot;
+  paneStyle?: CSSProperties;
+  visualIndex?: number;
+  visualFirstSlot?: number;
+  customLeafId?: string;
+  isCustomLayout?: boolean;
+  canRemovePane?: boolean;
+  removePaneTitle?: string;
+  onRemovePane?: (slotIndex: number) => void;
+  isFocusFlash?: boolean;
+  onPaneDragStart?: (slotIndex: number) => void;
+  onPaneDragEnd?: () => void;
   stageRole?: 'main' | 'dock';
   stageDockColumn?: number;
   onPromoteStageMain?: (slotIndex: number) => void;
@@ -407,6 +421,10 @@ interface LivePaneProps {
   onDetectedCategory?: (binding: PaneRoomBinding, result: DirectStreamResult) => void;
   onBookmarkFromPane?: BookmarkFromPane;
   getPaneNavigationGeneration: (slotIndex: number) => number;
+  registerPaneLiveSnapshotReader?: (
+    slotIndex: number,
+    reader: (() => LivePaneUrlSnapshot | null) | null
+  ) => void;
   onSelectPane: (slotIndex: number) => void;
   onLoadUrlInPane: (
     slotIndex: number,
@@ -438,6 +456,17 @@ interface LivePaneProps {
 
 export const LivePane = memo(function LivePane({
   pane,
+  paneStyle,
+  visualIndex,
+  visualFirstSlot = 0,
+  customLeafId,
+  isCustomLayout = false,
+  canRemovePane = false,
+  removePaneTitle,
+  onRemovePane,
+  isFocusFlash = false,
+  onPaneDragStart,
+  onPaneDragEnd,
   stageRole,
   stageDockColumn,
   onPromoteStageMain,
@@ -497,9 +526,9 @@ export const LivePane = memo(function LivePane({
   onDetectedCategory,
   onBookmarkFromPane,
   getPaneNavigationGeneration,
+  registerPaneLiveSnapshotReader,
   onSelectPane,
   onLoadUrlInPane,
-  onLoadChannelInPane,
   onSelectChannelId,
   onToggleMute,
   onToggleSolo,
@@ -523,8 +552,7 @@ export const LivePane = memo(function LivePane({
   const [paneWidth, setPaneWidth] = useState(0);
   const [domReady, setDomReady] = useState(false);
   const [isLoading, setIsLoading] = useState(Boolean(pane.url));
-  const [mountReady, setMountReady] = useState(pane.slotIndex === 0);
-  const [dragOver, setDragOver] = useState(false);
+  const [mountReady, setMountReady] = useState((visualIndex ?? pane.slotIndex) === 0);
   const [quickInput, setQuickInput] = useState('');
   const [quickPendingRoomId, setQuickPendingRoomId] = useState<string | null>(null);
   const [quickResolving, setQuickResolving] = useState(false);
@@ -779,6 +807,8 @@ export const LivePane = memo(function LivePane({
   onDetectedCategoryRef.current = onDetectedCategory;
   const onWebviewHtmlFullscreenChangeRef = useRef(onWebviewHtmlFullscreenChange);
   onWebviewHtmlFullscreenChangeRef.current = onWebviewHtmlFullscreenChange;
+  const onSelectPaneRef = useRef(onSelectPane);
+  onSelectPaneRef.current = onSelectPane;
   const lastEpochRef = useRef(platformReloadEpoch);
   const lastSlotReloadRef = useRef(slotReloadTick);
   const isMediaActivelyPlayingRef = useRef(false);
@@ -818,6 +848,8 @@ export const LivePane = memo(function LivePane({
   const dockPreview = stageRole === 'dock' && !isMaximized && !isPlayerFullscreen;
   const compactDock = dockPreview && !isMiniTarget;
   const isDockInteractiveSwitch = compactDock && Boolean(pane.url);
+  const isDockInteractiveSwitchRef = useRef(isDockInteractiveSwitch);
+  isDockInteractiveSwitchRef.current = isDockInteractiveSwitch;
 
   const platformMeta = pane.platform ? getChannelPlatformMeta(pane.platform) : null;
 
@@ -1102,12 +1134,13 @@ export const LivePane = memo(function LivePane({
     }, durationMs);
   }, []);
 
-  // Stagger initial multi-pane webview mounts slightly to avoid cold-start CPU/network spikes
+  // Stagger initial multi-pane webview mounts with a bounded cap so high slot indices never stall
   useEffect(() => {
     if (mountReady) return;
-    const timer = window.setTimeout(() => setMountReady(true), pane.slotIndex * 260);
+    const delayMs = Math.min(visualIndex ?? pane.slotIndex, 4) * 180;
+    const timer = window.setTimeout(() => setMountReady(true), delayMs);
     return () => window.clearTimeout(timer);
-  }, [mountReady, pane.slotIndex]);
+  }, [mountReady, visualIndex, pane.slotIndex]);
 
   const navigationGeneration = getPaneNavigationGeneration(pane.slotIndex);
   const getSlotNavigationGeneration = useCallback(
@@ -1444,9 +1477,11 @@ export const LivePane = memo(function LivePane({
       !playbackSuspended &&
       !isLoading &&
       Boolean(pane.url) &&
-      (Boolean(directPlayError) || (directStream !== null && !directStream.ok)) &&
-      directStream?.status !== 'offline' &&
-      directStream?.status !== 'replay';
+      (Boolean(directPlayError) ||
+        (directStream !== null &&
+          !directStream.ok &&
+          directStream.status !== 'offline' &&
+          directStream.status !== 'replay'));
     if (!isErrorState) return;
 
     const timer = window.setTimeout(() => {
@@ -1819,8 +1854,9 @@ export const LivePane = memo(function LivePane({
         setGuestLiveRoom(null);
       }
 
+      const urlChanged = nextUrl !== liveGuestUrlRef.current;
       liveGuestUrlRef.current = nextUrl;
-      if (roomChanged) {
+      if (roomChanged || (isFullDocumentNav && urlChanged)) {
         liveGuestTitleRef.current = '';
       }
       if (isFullDocumentNav || roomChanged) {
@@ -2036,6 +2072,13 @@ export const LivePane = memo(function LivePane({
       }
     };
 
+    const handleWebviewFocus = () => {
+      if (!isDockInteractiveSwitchRef.current) {
+        onSelectPaneRef.current(pane.slotIndex);
+      }
+    };
+
+    el.addEventListener('focus', handleWebviewFocus);
     el.addEventListener('did-start-loading', handleStartLoading);
     el.addEventListener('did-stop-loading', handleStopLoading);
     el.addEventListener('did-finish-load', handleFinishLoad);
@@ -2057,6 +2100,7 @@ export const LivePane = memo(function LivePane({
       if (inHtmlFullscreen) {
         onWebviewHtmlFullscreenChangeRef.current(pane.slotIndex, false);
       }
+      el.removeEventListener('focus', handleWebviewFocus);
       el.removeEventListener('did-start-loading', handleStartLoading);
       el.removeEventListener('did-stop-loading', handleStopLoading);
       el.removeEventListener('did-finish-load', handleFinishLoad);
@@ -2655,30 +2699,6 @@ export const LivePane = memo(function LivePane({
     streamOptions.lines[0]?.id ??
     '';
 
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-
-    const fromSlotRaw = e.dataTransfer.getData('application/x-livehub-pane');
-    if (fromSlotRaw !== '') {
-      const fromSlot = Number(fromSlotRaw);
-      if (!Number.isNaN(fromSlot) && fromSlot !== pane.slotIndex) {
-        onSwapPanes(fromSlot, pane.slotIndex);
-      }
-      return;
-    }
-
-    const channelRaw = e.dataTransfer.getData('application/x-livehub-channel');
-    if (channelRaw) {
-      try {
-        const ch = JSON.parse(channelRaw) as Channel;
-        onLoadChannelInPane(pane.slotIndex, ch);
-      } catch {
-        // Ignore invalid payload
-      }
-    }
-  };
-
   const handleWebAddressSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const raw = webAddressInput.trim();
@@ -2729,6 +2749,7 @@ export const LivePane = memo(function LivePane({
   const ultraCompactWebBar = paneWidth === 0 || paneWidth < 600;
   const microCompactWebBar = paneWidth > 0 && paneWidth < 420;
   const nanoCompactWebBar = paneWidth > 0 && paneWidth < 290;
+  const tinyCompactWebBar = paneWidth > 0 && paneWidth < 260;
   const compactStageWebBar = isDockInteractiveSwitch && (paneWidth === 0 || paneWidth < 380);
 
   const handleStepWebZoom = (delta: number) => {
@@ -2785,15 +2806,98 @@ export const LivePane = memo(function LivePane({
       ? webUaResume.targetUrl
       : pane.url || '';
 
+  const liveSnapshotStateRef = useRef({
+    paneUrl: pane.url,
+    isWebPane,
+    useDirectStream,
+    isCastSuspended,
+    webCurrentUrl,
+    resolvedWebSrc,
+  });
+  liveSnapshotStateRef.current = {
+    paneUrl: pane.url,
+    isWebPane,
+    useDirectStream,
+    isCastSuspended,
+    webCurrentUrl,
+    resolvedWebSrc,
+  };
+
+  useEffect(() => {
+    if (!registerPaneLiveSnapshotReader) return;
+    const reader = (): LivePaneUrlSnapshot | null => {
+      const state = liveSnapshotStateRef.current;
+      if (!state.paneUrl || state.useDirectStream || state.isCastSuspended) return null;
+      let guestUrl: string | null = null;
+      let guestTitle: string | null = null;
+      const el = webviewRef.current;
+      if (el) {
+        try {
+          guestUrl = sanitizeLiveWebviewUrl(el.getURL?.());
+        } catch {
+          guestUrl = null;
+        }
+        try {
+          const rawTitle = el.getTitle?.();
+          if (typeof rawTitle === 'string') {
+            const trimmedTitle = rawTitle.trim();
+            if (trimmedTitle && trimmedTitle.toLowerCase() !== 'about:blank') {
+              guestTitle = trimmedTitle;
+            }
+          }
+        } catch {
+          guestTitle = null;
+        }
+      }
+      if (state.isWebPane) {
+        const url =
+          guestUrl ??
+          sanitizeLiveWebviewUrl(state.webCurrentUrl) ??
+          sanitizeLiveWebviewUrl(state.resolvedWebSrc);
+        if (!url) return null;
+        return { url, title: guestTitle };
+      }
+      const fallbackUrl = sanitizeLiveWebviewUrl(liveGuestUrlRef.current);
+      const url = guestUrl ?? fallbackUrl;
+      if (!url) return null;
+      const trackedTitle =
+        fallbackUrl && normalizeWebDedupUrl(url) === normalizeWebDedupUrl(fallbackUrl)
+          ? liveGuestTitleRef.current.trim() || null
+          : null;
+      return {
+        url,
+        title: trackedTitle ?? guestTitle,
+      };
+    };
+    registerPaneLiveSnapshotReader(pane.slotIndex, reader);
+    return () => {
+      registerPaneLiveSnapshotReader(pane.slotIndex, null);
+    };
+  }, [pane.slotIndex, registerPaneLiveSnapshotReader]);
+
   const livePlatformForAuth: PlatformId | null = isLivePlatform(pane.platform)
     ? pane.platform
     : webCookiePlatform;
 
+  const displayNumber = (visualIndex ?? pane.slotIndex) + 1;
+  const shortcutSuffix = displayNumber >= 1 && displayNumber <= 9 ? `（快捷键 ${displayNumber}）` : '';
+
   const handleMakeMain = () => {
     if (stageRole === 'dock') onPromoteStageMain?.(pane.slotIndex);
-    else onSwapPanes(pane.slotIndex, 0);
+    else onSwapPanes(pane.slotIndex, visualFirstSlot);
   };
-  const showMakeMain = isDockInteractiveSwitch || (!stageRole && pane.slotIndex > 0 && !isMaximized);
+  const showMakeMain =
+    !isCustomLayout &&
+    (isDockInteractiveSwitch || (!stageRole && (visualIndex ?? pane.slotIndex) > 0 && !isMaximized));
+  const mergedWrapperStyle: CSSProperties | undefined =
+    compactDock && stageDockColumn
+      ? { ...paneStyle, gridColumn: stageDockColumn }
+      : paneStyle;
+  const handleCloseButton = () => {
+    if (canRemovePane && onRemovePane) onRemovePane(pane.slotIndex);
+    else onClearPane(pane.slotIndex);
+  };
+  const closeButtonTitle = canRemovePane ? (removePaneTitle || '关闭并移除此分屏') : '关闭此画面';
   const hasInteractiveStatus = isCastSuspended || (!isLoading && (
     (useDirectStream && (!directStream?.ok || Boolean(directPlayError))) ||
     (isWebPane && Boolean(webLoadError))
@@ -2838,21 +2942,17 @@ export const LivePane = memo(function LivePane({
   return (
     <div
       ref={paneWrapperRef}
+      data-pane-slot={pane.slotIndex}
+      data-custom-leaf-id={customLeafId}
       className={`pane-wrapper ${isActive ? 'active-pane' : ''} ${!pane.url ? 'empty' : ''} ${
         isWebPane ? 'is-web-pane' : ''
-      } ${dragOver ? 'drag-over' : ''} ${isMaximized ? 'is-maximized' : ''} ${
+      } ${isFocusFlash ? 'is-focus-flash' : ''} ${isMaximized ? 'is-maximized' : ''} ${
         isHiddenByMaximize ? 'is-hidden-by-max' : ''
       } ${isMiniTarget ? 'is-mini-target' : ''} ${
         isHiddenByMini ? 'is-hidden-by-mini' : ''
       } ${isPlayerFullscreen ? 'is-player-fullscreen' : ''} ${stageRole ? `is-stage-${stageRole}` : ''}`}
-      style={compactDock && stageDockColumn ? { gridColumn: stageDockColumn } : undefined}
+      style={mergedWrapperStyle}
       onMouseDown={() => onSelectPane(pane.slotIndex)}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={handleDrop}
     >
       {isMiniTarget && !hasDirectMiniVideo && onExitMiniMode && onToggleMiniAlwaysOnTop && (
         <MiniWindowControls
@@ -2877,19 +2977,21 @@ export const LivePane = memo(function LivePane({
             ultraCompactWebBar ? 'is-ultra-compact' : ''
           } ${microCompactWebBar ? 'is-micro-compact' : ''} ${
             nanoCompactWebBar ? 'is-nano-compact' : ''
-          }`}
+          } ${tinyCompactWebBar ? 'is-tiny-compact' : ''}`}
           onMouseDown={isDockInteractiveSwitch ? (e) => e.stopPropagation() : undefined}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="web-bar-left">
             <div
               className="pane-drag-handle web-drag-handle"
-              draggable={!isMaximized}
+              draggable={!isMaximized && !isPlayerFullscreen}
               onDragStart={(e) => {
-                if (isMaximized) return;
+                if (isMaximized || isPlayerFullscreen) return;
                 e.dataTransfer.setData('application/x-livehub-pane', String(pane.slotIndex));
                 e.dataTransfer.effectAllowed = 'move';
+                onPaneDragStart?.(pane.slotIndex);
               }}
+              onDragEnd={() => onPaneDragEnd?.()}
               onDoubleClick={(e) => {
                 if (!canMaximize) return;
                 e.stopPropagation();
@@ -2912,7 +3014,7 @@ export const LivePane = memo(function LivePane({
               )}
             </div>
 
-            {(!nanoCompactWebBar || webCanGoBack) && (
+            {!tinyCompactWebBar && (!nanoCompactWebBar || webCanGoBack) && (
               <button
                 className="pane-btn web-icon-btn"
                 onClick={handleWebGoBack}
@@ -2973,7 +3075,7 @@ export const LivePane = memo(function LivePane({
               </button>
             )}
 
-            {!compactStageWebBar && (
+            {!compactStageWebBar && !nanoCompactWebBar && (
               <div className="web-zoom-group">
                 {!ultraCompactWebBar && (
                   <button
@@ -3017,7 +3119,7 @@ export const LivePane = memo(function LivePane({
               </div>
             )}
 
-            {freeWebDetectedLiveRoom && !compactStageWebBar && (
+            {freeWebDetectedLiveRoom && !compactStageWebBar && !tinyCompactWebBar && (
               <button
                 className="pane-btn direct-badge"
                 onClick={() =>
@@ -3037,7 +3139,7 @@ export const LivePane = memo(function LivePane({
               </button>
             )}
 
-            {!compactStageWebBar && (
+            {!compactStageWebBar && !nanoCompactWebBar && (
               <button
                 className={`pane-btn ${compactWebBar ? 'web-icon-btn' : ''} ${
                   webUaMode === 'mobile' ? 'web-ua-mobile' : ''
@@ -3054,13 +3156,13 @@ export const LivePane = memo(function LivePane({
               </button>
             )}
 
-            {(!microCompactWebBar || isDockInteractiveSwitch) && (
+            {(!microCompactWebBar || isDockInteractiveSwitch) && !tinyCompactWebBar && (
               <button
                 className={`pane-btn ${compactWebBar ? 'web-icon-btn' : ''} ${
                   isSolo ? 'solo-active' : ''
                 }`}
                 onClick={() => onToggleSolo(pane.slotIndex)}
-                title={isSolo ? '取消独听' : `独听此网页（快捷键 ${pane.slotIndex + 1}）`}
+                title={isSolo ? '取消独听' : `独听此网页${shortcutSuffix}`}
               >
                 <Headphones size={12} />
                 {!compactWebBar && <span>{isSolo ? '独听中' : '独听'}</span>}
@@ -3075,7 +3177,7 @@ export const LivePane = memo(function LivePane({
               {effectiveMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
             </button>
 
-            {onEnterMiniMode && !isMiniTarget && (
+            {onEnterMiniMode && !isMiniTarget && !nanoCompactWebBar && (
               <button
                 className="pane-btn web-icon-btn"
                 onClick={() => onEnterMiniMode(pane.slotIndex)}
@@ -3086,7 +3188,7 @@ export const LivePane = memo(function LivePane({
               </button>
             )}
 
-            {canMaximize && (
+            {canMaximize && !nanoCompactWebBar && (
               <button
                 className={`pane-btn web-icon-btn ${isMaximized ? 'solo-active' : ''}`}
                 onClick={() => onToggleMaximize(pane.slotIndex)}
@@ -3096,7 +3198,7 @@ export const LivePane = memo(function LivePane({
               </button>
             )}
 
-            {showMakeMain && (isDockInteractiveSwitch || !ultraCompactWebBar) && (
+            {showMakeMain && !tinyCompactWebBar && (isDockInteractiveSwitch || !ultraCompactWebBar) && (
               <button
                 className="pane-btn web-icon-btn"
                 onClick={handleMakeMain}
@@ -3118,8 +3220,9 @@ export const LivePane = memo(function LivePane({
 
             <button
               className="pane-btn web-icon-btn"
-              onClick={() => onClearPane(pane.slotIndex)}
-              title="关闭此画面"
+              onClick={handleCloseButton}
+              title={closeButtonTitle}
+              aria-label={closeButtonTitle}
             >
               <X size={12} />
             </button>
@@ -3134,12 +3237,14 @@ export const LivePane = memo(function LivePane({
           <div className="pane-toolbar-left">
             <div
               className="pane-drag-handle"
-              draggable={!isMaximized}
+              draggable={!isMaximized && !isPlayerFullscreen}
               onDragStart={(e) => {
-                if (isMaximized) return;
+                if (isMaximized || isPlayerFullscreen) return;
                 e.dataTransfer.setData('application/x-livehub-pane', String(pane.slotIndex));
                 e.dataTransfer.effectAllowed = 'move';
+                onPaneDragStart?.(pane.slotIndex);
               }}
+              onDragEnd={() => onPaneDragEnd?.()}
               onDoubleClick={(e) => {
                 if (!canMaximize) return;
                 e.stopPropagation();
@@ -3161,7 +3266,7 @@ export const LivePane = memo(function LivePane({
                 </span>
               )}
               <span className="pane-title">
-                {pane.url ? pane.title : `画面 ${pane.slotIndex + 1}（空闲）`}
+                {pane.url ? pane.title : `画面 ${displayNumber}（空闲）`}
               </span>
               {isCastTarget && (
                 <button
@@ -3408,7 +3513,7 @@ export const LivePane = memo(function LivePane({
                 <button
                   className={`pane-btn stage-dock-control ${isSolo ? 'solo-active' : ''}`}
                   onClick={() => onToggleSolo(pane.slotIndex)}
-                  title={isSolo ? '取消独听' : `独听（快捷键 ${pane.slotIndex + 1}）`}
+                  title={isSolo ? '取消独听' : `独听${shortcutSuffix}`}
                 >
                   <Headphones size={12} />
                   <span>{isSolo ? '独听中' : '独听'}</span>
@@ -3527,13 +3632,24 @@ export const LivePane = memo(function LivePane({
                 </button>
 
                 <button
-                  className="pane-btn stage-dock-control"
-                  onClick={() => onClearPane(pane.slotIndex)}
-                  title="关闭此画面"
+                  className="pane-btn stage-dock-control pane-close-btn"
+                  onClick={handleCloseButton}
+                  title={closeButtonTitle}
+                  aria-label={closeButtonTitle}
                 >
                   <X size={12} />
                 </button>
               </>
+            )}
+            {!pane.url && canRemovePane && (
+              <button
+                className="pane-btn stage-dock-control pane-close-btn"
+                onClick={handleCloseButton}
+                title={closeButtonTitle}
+                aria-label={closeButtonTitle}
+              >
+                <X size={12} />
+              </button>
             )}
           </div>
         </div>
@@ -3841,9 +3957,9 @@ export const LivePane = memo(function LivePane({
               <div className="direct-status-wrap">
                 <div className="direct-status-card">
                   <div className="pane-empty-title">
-                    {directStream?.status === 'offline'
+                    {!directStream?.ok && directStream?.status === 'offline'
                       ? `${directStream.anchorName ? `${directStream.anchorName} · ` : ''}暂未开播`
-                      : directStream?.status === 'replay'
+                      : !directStream?.ok && directStream?.status === 'replay'
                         ? `${directStream.anchorName ? `${directStream.anchorName} · ` : ''}正在轮播`
                         : '直连拉流暂未成功'}
                   </div>

@@ -621,6 +621,7 @@ test('P1-1 回归：分屏放大后进入小窗并切换目标槽位，不产生
   const LivePaneStub = () => null;
   const noop = () => {};
   const stubReact = {
+    useCallback: (fn) => fn,
     useEffect: noop,
     useLayoutEffect: noop,
     useMemo: (fn) => fn(),
@@ -637,6 +638,7 @@ test('P1-1 回归：分屏放大后进入小窗并切换目标槽位，不产生
   const settings = makeSettings({ layout: '1x2' });
   const baseProps = {
     settings,
+    channels: [],
     stageMainSlotIndex: 0,
     stageDockOrder: [],
     onPromoteStageMain: noop,

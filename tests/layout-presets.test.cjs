@@ -319,7 +319,7 @@ test('损坏分组和无效槽位独立降级，限制长度并修正导播台�
   assert.equal(normal.slots[2].webUserAgentMode, undefined);
   assert.equal(normal.slots[3], null);
   assert.equal(large.splitRatios.row, 85);
-  assert.equal(large.stageDockCount, 3);
+  assert.equal(large.stageDockCount, 23);
   assert.deepEqual(sanitizeLayoutPresets({}), []);
   assert.equal(sanitizeLayoutPresets(Array(35).fill(base)).length, MAX_LAYOUT_PRESETS);
   for (const url of ['file:///abc', 'data:text/plain,test', 'https://', 'ftp://site.test/', 'www.huya.com/200']) {
@@ -1491,4 +1491,106 @@ test('PR#24 回归3：调音后立即恢复分组，待提交计时器被取消�
   harness.unmount();
   t.mock.timers.tick(500);
   assert.deepEqual(persistedCalls, [], '卸载清理读取最新导航代次后，不得把旧槽位待提交音量冲刷写入新分组');
+});
+
+test('custom 稀疏布局、扩展导播台（>3 副屏）和 dualSplitReversed 看播分组保存、去重与恢复', () => {
+  const { createCustomTemplateTree, getCustomLayoutSlots } = require('../dist-electron/shared/custom-layout.js');
+  const rooms = [a, b, c, d, f, channel('bilibili', '700', 'B站G')];
+  const sixPaneSettings = {
+    layout: 'custom',
+    globalMuted: false,
+    soloSlotIndex: 5,
+    splitRatios: { col: 50, row: 50 },
+    customLayout: createCustomTemplateTree('top-1-bottom-2', [5, 1, 3]),
+    panes: rooms.map((room, slotIndex) => ({
+      slotIndex,
+      channelId: room.id,
+      platform: room.platform,
+      url: room.url,
+      title: room.name,
+      mode: 'pure',
+      muted: slotIndex !== 5,
+      volume: 0.8,
+      fitMode: 'contain',
+    })),
+  };
+
+  // Capture canonicalizes [5, 1, 3] -> [0, 1, 2] and remaps soloSlotIndex 5 -> 0
+  const saved = capture(sixPaneSettings, { channels: rooms });
+  assert.equal(saved.layout, 'custom');
+  assert.deepEqual(getCustomLayoutSlots(saved.customLayout), [0, 1, 2]);
+  assert.deepEqual(saved.slots.map((s) => s.title), [rooms[5].name, b.name, d.name]);
+  assert.equal(saved.soloSlotIndex, 0);
+
+  // Round-trip sanitize & dedup ignores random node IDs
+  const [clean] = sanitizeLayoutPresets(JSON.parse(JSON.stringify([saved])));
+  const dupWithDiffIds = {
+    ...clean,
+    id: 'other-id',
+    name: '换名分组',
+    customLayout: createCustomTemplateTree('top-1-bottom-2', [0, 1, 2]),
+  };
+  assert.equal(mergeImportedLayoutPresets([clean], [dupWithDiffIds], rooms).skipped, 1);
+
+  // Applying onto a 6-slot state preserves hidden slots 3, 4, 5 and matches preset
+  const restored = plan(clean, sixPaneSettings, { channels: rooms });
+  assert.equal(restored.settings.panes.length, 6);
+  assert.equal(restored.settings.panes[0].url, rooms[5].url);
+  assert.equal(restored.settings.panes[1].url, b.url);
+  assert.equal(restored.settings.panes[2].url, d.url);
+  assert.equal(restored.settings.panes[5].url, rooms[5].url);
+  assert.equal(restored.settings.soloSlotIndex, 0);
+  assert.equal(matchesLayoutPreset(restored.settings, [], clean, rooms), true);
+
+  // Applying a 1x1 preset onto a 6-slot state keeps 6 slots; onto a 4-slot state keeps 4 slots
+  const singlePreset = capture(settings([a], { layout: '1x1' }));
+  assert.equal(plan(singlePreset, sixPaneSettings, { channels: rooms }).settings.panes.length, 6);
+  assert.equal(plan(singlePreset, settings([b]), { channels: rooms }).settings.panes.length, 4);
+
+  // Extended stage (1+5 = 6 slots) round-trips cleanly
+  const extStage = {
+    ...sixPaneSettings,
+    layout: 'stage',
+    customLayout: undefined,
+    stageDockCount: 5,
+    stageMainSlotIndex: 5,
+    stageDockOrder: [2, 0, 4, 1, 3],
+    splitRatios: { col: 50, row: 72 },
+  };
+  const savedStage = capture(extStage, { stageDockOrder: [2, 0, 4, 1, 3], channels: rooms });
+  assert.equal(savedStage.stageDockCount, 5);
+  assert.deepEqual(savedStage.stageDockOrder, [2, 0, 4, 1, 3]);
+  const [cleanStage] = sanitizeLayoutPresets(JSON.parse(JSON.stringify([savedStage])));
+  const restoredStage = plan(cleanStage, settings([a]), { channels: rooms });
+  assert.equal(restoredStage.settings.panes.length, 6);
+  assert.equal(restoredStage.settings.stageDockCount, 5);
+  assert.deepEqual(restoredStage.stageDockOrder, [2, 0, 4, 1, 3]);
+  assert.equal(matchesLayoutPreset(restoredStage.settings, restoredStage.stageDockOrder, cleanStage, rooms), true);
+
+  // dualSplitReversed preserved & distinguished in match/dedup
+  const revDual = capture(settings([a, b], { layout: '1x2', dualSplitReversed: true }));
+  const normDual = capture(settings([a, b], { layout: '1x2', dualSplitReversed: false }));
+  assert.equal(revDual.dualSplitReversed, true);
+  assert.equal(normDual.dualSplitReversed, undefined);
+  assert.equal(matchesLayoutPreset(settings([a, b], { layout: '1x2' }), [], revDual, channels), false);
+  assert.equal(mergeImportedLayoutPresets([revDual], [normDual], channels).added, 1);
+
+  // R-15: Sparse stage preset canonicalized on save must immediately match the live sparse stage
+  const sparseStage = {
+    ...sixPaneSettings,
+    layout: 'stage',
+    customLayout: undefined,
+    stageDockCount: 4,
+    stageMainSlotIndex: 0,
+    stageDockOrder: [1, 3, 4, 5],
+    splitRatios: { col: 50, row: 74 },
+  };
+  const savedSparseStage = capture(sparseStage, { stageDockOrder: [1, 3, 4, 5], channels: rooms });
+  assert.equal(savedSparseStage.stageMainSlotIndex, 0);
+  assert.deepEqual(savedSparseStage.stageDockOrder, [1, 2, 3, 4]);
+  assert.equal(matchesLayoutPreset(sparseStage, [1, 3, 4, 5], savedSparseStage, rooms), true);
+  assert.equal(
+    matchesLayoutPreset({ ...sparseStage, stageDockOrder: [3, 1, 4, 5] }, [3, 1, 4, 5], savedSparseStage, rooms),
+    false
+  );
 });

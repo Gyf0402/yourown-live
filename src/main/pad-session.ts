@@ -771,7 +771,7 @@ export class PadSessionController {
         ids.push(ticketId);
         return proxyUrl;
       };
-      if (result?.status !== 'live' || !result.ok) {
+      if (!result?.ok || (result.status !== 'live' && result.status !== 'replay')) {
         next.status = result?.status === 'offline' || result?.status === 'replay' ? 'offline' : 'error';
         next.error = result?.status === 'replay'
           ? '主播当前正在轮播'

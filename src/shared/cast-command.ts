@@ -10,12 +10,19 @@ import type {
   DanmakuArea,
   DanmakuMode,
   PersistedState,
+  SlotMigrationStep,
 } from './types';
 import {
   createUniqueChannelId, DEFAULT_GROUPS, findMatchingLiveChannel, getChannelPlatformMeta,
   getFallbackGroup, getVisibleGroups, getChannelDedupKey, isLivePlatform, isSafeChannelId, matchChannelGroup, mergeImportedChannels,
   parseLiveInput, sanitizeXiaohongshuHostId,
 } from './platforms';
+import {
+  BASE_PANE_SLOTS,
+  MAX_DESKTOP_PANE_SLOTS,
+  ensurePaneSlots,
+  sanitizeLayoutRevision,
+} from './stage-layout';
 import { sanitizeLayoutPresetsRevision } from './layout-presets';
 
 const VALID_AREAS = new Set<DanmakuArea>(['third', 'half', 'full']);
@@ -47,22 +54,40 @@ export function isSameRemoteStreamTarget(a: Pick<PaneSlot, 'mode' | 'platform' |
     left.roomId.trim().toLowerCase() === right.roomId.trim().toLowerCase();
 }
 
+function isAllocatedSlot(settings: Pick<AppSettings, 'panes'>, slotIndex: unknown): slotIndex is number {
+  return (
+    typeof slotIndex === 'number' &&
+    Number.isInteger(slotIndex) &&
+    slotIndex >= 0 &&
+    slotIndex < Math.min(MAX_DESKTOP_PANE_SLOTS, settings.panes.length)
+  );
+}
+
+function resolveValidatedCommandSlot(
+  settings: Pick<AppSettings, 'panes'>,
+  cmd: CastRemoteControlCommand
+): number | null {
+  if (cmd.slotIndex === undefined) return 0;
+  return isAllocatedSlot(settings, cmd.slotIndex) ? cmd.slotIndex : null;
+}
+
 export function applyCastRemoteCommandToSettings(
   prev: AppSettings,
   channels: ReadonlyArray<Channel>,
   cmd: CastRemoteControlCommand
 ): AppSettings {
-  const slotIndex =
-    typeof cmd.slotIndex === 'number' && cmd.slotIndex >= 0 && cmd.slotIndex <= 3
-      ? Math.floor(cmd.slotIndex)
-      : 0;
+  const slotIndex = resolveValidatedCommandSlot(prev, cmd);
+  if (slotIndex === null && cmd.type !== 'update-danmaku-prefs' && cmd.type !== 'reload-stream') {
+    return prev;
+  }
+  const targetSlot = slotIndex ?? 0;
 
   switch (cmd.type) {
     case 'select-slot': {
-      if (prev.castTargetSlotIndex === slotIndex) return prev;
+      if (prev.castTargetSlotIndex === targetSlot) return prev;
       return {
         ...prev,
-        castTargetSlotIndex: slotIndex,
+        castTargetSlotIndex: targetSlot,
       };
     }
 
@@ -73,7 +98,7 @@ export function applyCastRemoteCommandToSettings(
       return {
         ...prev,
         panes: prev.panes.map((p) =>
-          p.slotIndex === slotIndex
+          p.slotIndex === targetSlot
             ? {
                 ...p,
                 url: chosen.url,
@@ -94,7 +119,7 @@ export function applyCastRemoteCommandToSettings(
       return {
         ...prev,
         panes: prev.panes.map((p) =>
-          p.slotIndex === slotIndex ? { ...p, preferredQualityId: nextQ } : p
+          p.slotIndex === targetSlot ? { ...p, preferredQualityId: nextQ } : p
         ),
       };
     }
@@ -105,35 +130,35 @@ export function applyCastRemoteCommandToSettings(
       return {
         ...prev,
         panes: prev.panes.map((p) =>
-          p.slotIndex === slotIndex ? { ...p, preferredLineId: nextL } : p
+          p.slotIndex === targetSlot ? { ...p, preferredLineId: nextL } : p
         ),
       };
     }
 
     case 'toggle-mute': {
       // Never clear globalMuted here so Alt+X Boss Key keeps desktop PC silent while TV audio toggles cleanly
-      if (prev.soloSlotIndex === slotIndex) {
+      if (prev.soloSlotIndex === targetSlot) {
         return {
           ...prev,
           soloSlotIndex: null,
           panes: prev.panes.map((p) =>
-            p.slotIndex === slotIndex ? { ...p, muted: true } : p
+            p.slotIndex === targetSlot ? { ...p, muted: true } : p
           ),
         };
       }
-      if (prev.soloSlotIndex !== null && prev.soloSlotIndex !== slotIndex) {
+      if (prev.soloSlotIndex !== null && prev.soloSlotIndex !== targetSlot) {
         return {
           ...prev,
           soloSlotIndex: null,
           panes: prev.panes.map((p) =>
-            p.slotIndex === slotIndex ? { ...p, muted: false } : p
+            p.slotIndex === targetSlot ? { ...p, muted: false } : p
           ),
         };
       }
       return {
         ...prev,
         panes: prev.panes.map((p) =>
-          p.slotIndex === slotIndex ? { ...p, muted: !p.muted } : p
+          p.slotIndex === targetSlot ? { ...p, muted: !p.muted } : p
         ),
       };
     }
@@ -144,7 +169,7 @@ export function applyCastRemoteCommandToSettings(
       return {
         ...prev,
         panes: prev.panes.map((p) =>
-          p.slotIndex === slotIndex
+          p.slotIndex === targetSlot
             ? {
                 ...p,
                 volume: vol,
@@ -159,7 +184,7 @@ export function applyCastRemoteCommandToSettings(
       return {
         ...prev,
         panes: prev.panes.map((p) => {
-          if (p.slotIndex !== slotIndex) return p;
+          if (p.slotIndex !== targetSlot) return p;
           const cur = p.danmakuEnabled ?? prev.danmakuEnabled;
           return { ...p, danmakuEnabled: !cur };
         }),
@@ -226,8 +251,13 @@ export function mergeCastRemoteSettings(
     };
   }
   const slotIndex = cmd.slotIndex ?? 0;
+  if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= MAX_DESKTOP_PANE_SLOTS) return local;
   const source = authority.panes.find((pane) => pane.slotIndex === slotIndex);
   if (!source || cmd.type === 'reload-stream') return local;
+  const localPanes = slotIndex >= local.panes.length
+    ? ensurePaneSlots(local.panes, Math.max(local.panes.length, authority.panes.length, slotIndex + 1))
+    : local.panes;
+  const localPane = localPanes.find((pane) => pane.slotIndex === slotIndex);
   let patch: Partial<PaneSlot>;
   switch (cmd.type) {
     case 'select-channel':
@@ -237,10 +267,10 @@ export function mergeCastRemoteSettings(
       };
       break;
     case 'select-quality':
-      if (!isSameRemoteStreamTarget(local.panes[slotIndex] ?? {}, source)) return local;
+      if (!isSameRemoteStreamTarget(localPane ?? { mode: 'pure', platform: null, url: null }, source)) return local;
       patch = { preferredQualityId: source.preferredQualityId }; break;
     case 'select-line':
-      if (!isSameRemoteStreamTarget(local.panes[slotIndex] ?? {}, source)) return local;
+      if (!isSameRemoteStreamTarget(localPane ?? { mode: 'pure', platform: null, url: null }, source)) return local;
       patch = { preferredLineId: source.preferredLineId }; break;
     case 'toggle-mute': patch = { muted: source.muted }; break;
     case 'set-volume':
@@ -251,7 +281,7 @@ export function mergeCastRemoteSettings(
   return {
     ...local,
     ...(cmd.type === 'toggle-mute' ? { soloSlotIndex: authority.soloSlotIndex } : {}),
-    panes: local.panes.map((pane) => pane.slotIndex === slotIndex ? { ...pane, ...patch } : pane),
+    panes: localPanes.map((pane) => pane.slotIndex === slotIndex ? { ...pane, ...patch } : pane),
   };
 }
 
@@ -357,6 +387,82 @@ function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
  * `saveState` snapshots (including window-close flushes) from clobbering newer
  * mobile-remote mutations while still accepting unrelated desktop changes.
  */
+function validateSlotMigrationEntries(
+  entries: ReadonlyArray<{ from: number; to: number }> | undefined,
+  maxSlots: number
+): Map<number, number> | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const map = new Map<number, number>();
+  const seenFrom = new Set<number>();
+  const seenTo = new Set<number>();
+  for (const entry of entries) {
+    if (
+      !entry ||
+      typeof entry.from !== 'number' ||
+      typeof entry.to !== 'number' ||
+      !Number.isInteger(entry.from) ||
+      !Number.isInteger(entry.to) ||
+      entry.from < 0 ||
+      entry.from >= maxSlots ||
+      entry.to < 0 ||
+      entry.to >= maxSlots ||
+      seenFrom.has(entry.from) ||
+      seenTo.has(entry.to)
+    ) {
+      return null;
+    }
+    seenFrom.add(entry.from);
+    seenTo.add(entry.to);
+    map.set(entry.from, entry.to);
+  }
+  return map;
+}
+
+/**
+ * Compose only the unapplied slot-migration transitions whose layoutRevision window lies strictly
+ * between `baseLayoutRev` (already applied on the receiver) and `targetLayoutRev`.
+ */
+export function composeApplicableSlotMigration(
+  steps: ReadonlyArray<SlotMigrationStep> | undefined,
+  baseLayoutRev: number,
+  targetLayoutRev: number,
+  maxSlots: number
+): Map<number, number> {
+  const result = new Map<number, number>();
+  if (!Array.isArray(steps) || steps.length === 0 || targetLayoutRev <= baseLayoutRev) {
+    return result;
+  }
+  const applicable: Array<{ fromRev: number; toRev: number; map: Map<number, number> }> = [];
+  for (const step of steps) {
+    if (!step) continue;
+    const fromRev = sanitizeLayoutRevision(step.fromLayoutRevision);
+    const toRev = sanitizeLayoutRevision(step.toLayoutRevision);
+    if (fromRev >= toRev || fromRev < baseLayoutRev || toRev > targetLayoutRev) continue;
+    const stepMap = validateSlotMigrationEntries(step.map, maxSlots);
+    if (!stepMap) continue;
+    applicable.push({ fromRev, toRev, map: stepMap });
+  }
+  if (applicable.length === 0) return result;
+  applicable.sort((a, b) => a.fromRev - b.fromRev || a.toRev - b.toRev);
+
+  let cursor = baseLayoutRev;
+  const composed = new Map<number, number>();
+  for (const step of applicable) {
+    if (step.fromRev < cursor) continue;
+    cursor = step.toRev;
+    const keys = new Set<number>([...composed.keys(), ...step.map.keys()]);
+    const next = new Map<number, number>();
+    for (const orig of keys) {
+      const mid = composed.get(orig) ?? orig;
+      const dest = step.map.get(mid) ?? mid;
+      if (dest !== orig) next.set(orig, dest);
+    }
+    composed.clear();
+    for (const [k, v] of next.entries()) composed.set(k, v);
+  }
+  return composed;
+}
+
 export class VersionedStateAuthority {
   private currentState: PersistedState;
   private revision: number;
@@ -374,6 +480,7 @@ export class VersionedStateAuthority {
     preferredLineId: number;
   }>();
   private remoteCastTargetRevision = 0;
+  private desktopCastTargetRevision = 0;
   private remoteDanmakuPrefsRevision = 0;
 
   constructor(initialState: PersistedState) {
@@ -645,6 +752,12 @@ export class VersionedStateAuthority {
     state: PersistedState;
     revision: number;
   } {
+    if (cmd.type !== 'update-danmaku-prefs' && cmd.type !== 'reload-stream') {
+      const targetSlot = resolveValidatedCommandSlot(this.currentState.settings, cmd);
+      if (targetSlot === null) {
+        return { changed: false, ok: false, error: '无效的画面槽位', state: this.currentState, revision: this.revision };
+      }
+    }
     if (cmd.type === 'select-channel' &&
         !this.currentState.channels.some((channel) => channel.id === cmd.channelId && channel.platform !== 'web')) {
       return { changed: false, ok: false, error: '频道已删除', state: this.currentState, revision: this.revision };
@@ -654,10 +767,7 @@ export class VersionedStateAuthority {
       return { changed: false, ok: true, state: this.currentState, revision: this.revision };
     }
     this.revision += 1;
-    const slotIndex =
-      typeof cmd.slotIndex === 'number' && cmd.slotIndex >= 0 && cmd.slotIndex <= 3
-        ? Math.floor(cmd.slotIndex)
-        : 0;
+    const slotIndex = resolveValidatedCommandSlot(this.currentState.settings, cmd) ?? 0;
 
     if (cmd.type === 'select-slot') {
       this.remoteCastTargetRevision = this.revision;
@@ -702,7 +812,10 @@ export class VersionedStateAuthority {
     return { changed: true, ok: true, state: this.currentState, revision: this.revision };
   }
 
-  public acceptDesktopSnapshot(incoming: PersistedState): {
+  public acceptDesktopSnapshot(
+    incoming: PersistedState,
+    options?: { explicitCastTarget?: boolean }
+  ): {
     state: PersistedState;
     revision: number;
     reconciledStale: boolean;
@@ -719,17 +832,110 @@ export class VersionedStateAuthority {
     let reconciledStale = !sameList(incomingPanes, incoming.settings.panes);
     let mergedSettings = reconciledStale ? { ...incoming.settings, panes: incomingPanes } : incoming.settings;
 
+    const authSettings = this.currentState.settings;
+    const authLayoutRev = sanitizeLayoutRevision(authSettings.layoutRevision);
+    const incomingLayoutRev = sanitizeLayoutRevision(mergedSettings.layoutRevision);
+    const staleLayoutSnapshot = incomingLayoutRev < authLayoutRev;
+    const truncatedPanes = mergedSettings.panes.length < authSettings.panes.length;
+
+    if (staleLayoutSnapshot) {
+      reconciledStale = true;
+      mergedSettings = {
+        ...mergedSettings,
+        layout: authSettings.layout,
+        layoutRevision: authSettings.layoutRevision,
+        customLayout: authSettings.customLayout,
+        dualSplitReversed: authSettings.dualSplitReversed,
+        stageDockCount: authSettings.stageDockCount,
+        stageMainSlotIndex: authSettings.stageMainSlotIndex,
+        stageDockOrder: authSettings.stageDockOrder,
+        splitRatios: authSettings.splitRatios,
+        panes: authSettings.panes,
+        soloSlotIndex: authSettings.soloSlotIndex,
+        castTargetSlotIndex: authSettings.castTargetSlotIndex,
+      };
+    } else {
+      mergedSettings = { ...mergedSettings, layoutRevision: incomingLayoutRev };
+    }
+
+    if (truncatedPanes && !staleLayoutSnapshot) {
+      reconciledStale = true;
+      const expanded = ensurePaneSlots(mergedSettings.panes, authSettings.panes.length);
+      const nextPanes = expanded.map((pane, idx) =>
+        idx >= mergedSettings.panes.length && authSettings.panes[idx] ? authSettings.panes[idx] : pane
+      );
+      mergedSettings = { ...mergedSettings, panes: nextPanes };
+    } else if (mergedSettings.panes.length < BASE_PANE_SLOTS) {
+      reconciledStale = true;
+      mergedSettings = { ...mergedSettings, panes: ensurePaneSlots(mergedSettings.panes, BASE_PANE_SLOTS) };
+    }
+
     if (incomingRev < this.revision) {
-      const authSettings = this.currentState.settings;
+      // If desktop migrated physical slots (e.g. sparse custom [5,1,3] -> 1x2 [0,1]),
+      // remap concurrent remote mutations from source slots to their migrated destination slots
+      // so mobile channel/volume/mute/cast-target changes follow the migrated room.
+      const maxSlots = Math.max(mergedSettings.panes.length, authSettings.panes.length);
+      let migrationMap = new Map<number, number>();
+      if (incomingLayoutRev > authLayoutRev) {
+        if (Array.isArray(incoming.slotMigrationSteps) && incoming.slotMigrationSteps.length > 0) {
+          migrationMap = composeApplicableSlotMigration(
+            incoming.slotMigrationSteps,
+            authLayoutRev,
+            incomingLayoutRev,
+            maxSlots
+          );
+        } else if (Array.isArray(incoming.slotMigration) && incoming.slotMigration.length > 0) {
+          migrationMap = validateSlotMigrationEntries(incoming.slotMigration, maxSlots) ?? new Map();
+        }
+      }
+      const remapSlot = (slot: number): number => migrationMap.get(slot) ?? slot;
+
+      let effectiveAuthPanes = authSettings.panes;
+      let effectiveAuthSolo = authSettings.soloSlotIndex;
+      let effectiveAuthCastTarget = authSettings.castTargetSlotIndex;
+      if (migrationMap.size > 0) {
+        const nextRemoteSlotRevisions = new Map<number, number>();
+        for (const [oldSlot, rev] of this.remoteSlotRevisions.entries()) {
+          nextRemoteSlotRevisions.set(remapSlot(oldSlot), rev);
+        }
+        this.remoteSlotRevisions = nextRemoteSlotRevisions;
+
+        const nextRemoteFieldRevisions = new Map<
+          number,
+          { volume: number; muted: number; danmakuEnabled: number; preferredQualityId: number; preferredLineId: number }
+        >();
+        for (const [oldSlot, fields] of this.remoteSlotFieldRevisions.entries()) {
+          nextRemoteFieldRevisions.set(remapSlot(oldSlot), fields);
+        }
+        this.remoteSlotFieldRevisions = nextRemoteFieldRevisions;
+
+        const remappedPanes = ensurePaneSlots(authSettings.panes, maxSlots).slice();
+        for (let oldIdx = 0; oldIdx < authSettings.panes.length; oldIdx += 1) {
+          const authPane = authSettings.panes[oldIdx];
+          if (!authPane) continue;
+          const destIdx = remapSlot(oldIdx);
+          remappedPanes[destIdx] = destIdx === oldIdx ? authPane : { ...authPane, slotIndex: destIdx };
+        }
+        effectiveAuthPanes = remappedPanes;
+        if (effectiveAuthSolo !== null) {
+          effectiveAuthSolo = remapSlot(effectiveAuthSolo);
+        }
+        if (effectiveAuthCastTarget !== undefined) {
+          effectiveAuthCastTarget = remapSlot(effectiveAuthCastTarget);
+        }
+      }
 
       // Preserve any pane slots mutated by mobile remote after incomingRev
       let panesChanged = false;
-      const nextPanes = mergedSettings.panes.map((incomingPane, idx) => {
+      const basePanes = mergedSettings.panes.length < maxSlots
+        ? ensurePaneSlots(mergedSettings.panes, maxSlots)
+        : mergedSettings.panes;
+      const nextPanes = basePanes.map((incomingPane, idx) => {
         const slotRev = this.remoteSlotRevisions.get(idx) ?? 0;
-        if (slotRev > incomingRev && authSettings.panes[idx]) {
+        const authPane = effectiveAuthPanes[idx];
+        if (slotRev > incomingRev && authPane) {
           panesChanged = true;
           reconciledStale = true;
-          const authPane = authSettings.panes[idx];
           const fields = this.remoteSlotFieldRevisions.get(idx);
           const next = {
             ...incomingPane,
@@ -744,7 +950,6 @@ export class VersionedStateAuthority {
         }
         // 仅有局部偏好（声音/静音/弹幕/同房画质线路）变更时，保留桌面刚应用的看播分组房间。
         const fields = this.remoteSlotFieldRevisions.get(idx);
-        const authPane = authSettings.panes[idx];
         if (fields && authPane) {
           const sameStreamTarget = isSameRemoteStreamTarget(incomingPane, authPane);
           const patch: Partial<PaneSlot> = {};
@@ -771,14 +976,17 @@ export class VersionedStateAuthority {
 
       if (this.remoteSoloRevision > incomingRev) {
         reconciledStale = true;
-        mergedSettings = { ...mergedSettings, soloSlotIndex: authSettings.soloSlotIndex };
+        mergedSettings = { ...mergedSettings, soloSlotIndex: effectiveAuthSolo };
       }
 
-      if (this.remoteCastTargetRevision > incomingRev) {
+      const protectCastTarget =
+        this.remoteCastTargetRevision > incomingRev ||
+        (!options?.explicitCastTarget && this.desktopCastTargetRevision > incomingRev);
+      if (protectCastTarget) {
         reconciledStale = true;
         mergedSettings = {
           ...mergedSettings,
-          castTargetSlotIndex: authSettings.castTargetSlotIndex,
+          castTargetSlotIndex: effectiveAuthCastTarget,
         };
       }
 
@@ -827,6 +1035,14 @@ export class VersionedStateAuthority {
     const panes = reconcileLibraryPanes(mergedSettings.panes, olderChannels, channels, renamedIds);
     if (!sameList(panes, mergedSettings.panes)) reconciledStale = true;
     this.revision += 1;
+    if (
+      options?.explicitCastTarget &&
+      !staleLayoutSnapshot &&
+      this.remoteCastTargetRevision <= incomingRev &&
+      mergedSettings.castTargetSlotIndex !== undefined
+    ) {
+      this.desktopCastTargetRevision = this.revision;
+    }
     this.currentState = {
       channels,
       settings: {
