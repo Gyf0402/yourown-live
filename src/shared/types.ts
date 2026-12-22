@@ -4,7 +4,38 @@ export type ChannelPlatform = PlatformId | 'web';
 
 export type WebUserAgentMode = 'desktop' | 'mobile';
 
-export type LayoutMode = '1x1' | '1x2' | '2x1' | '1+2' | '2x2' | 'stage';
+export type LayoutMode = '1x1' | '1x2' | '2x1' | '1+2' | '2x2' | 'stage' | 'custom';
+
+export type CustomSplitDirection = 'horizontal' | 'vertical';
+
+export interface CustomLayoutLeafNode {
+  type: 'leaf';
+  id: string;
+  slotIndex: number;
+}
+
+export interface CustomLayoutSplitNode {
+  type: 'split';
+  id: string;
+  /** 'horizontal' places children left | right; 'vertical' places children top / bottom. */
+  direction: CustomSplitDirection;
+  /** Normalized fraction in (0, 1) allocated to `first`. */
+  ratio: number;
+  first: CustomLayoutNode;
+  second: CustomLayoutNode;
+}
+
+export type CustomLayoutNode = CustomLayoutLeafNode | CustomLayoutSplitNode;
+
+export type CustomLayoutTemplateId =
+  | 'top-1-bottom-2'
+  | 'top-2-bottom-1'
+  | 'left-1-right-2'
+  | 'left-2-right-1'
+  | 'grid-2x2'
+  | 'cols-3'
+  | 'grid-2x3'
+  | 'grid-3x3';
 
 export type PaneViewMode = 'pure' | 'full';
 
@@ -127,6 +158,8 @@ export interface LayoutPreset {
   stageDockCount?: number;
   stageMainSlotIndex?: number;
   stageDockOrder?: number[];
+  dualSplitReversed?: boolean;
+  customLayout?: CustomLayoutNode;
   soloSlotIndex: number | null;
   slots: Array<LayoutPresetSlot | null>;
   createdAt: number;
@@ -135,12 +168,16 @@ export interface LayoutPreset {
 
 export interface AppSettings {
   layout: LayoutMode;
+  layoutRevision?: number;
   layoutPresets?: LayoutPreset[];
   layoutPresetsRevision?: number;
   stageQualityMode?: StageQualityMode;
   compactFlvBuffer?: boolean;
   stageDockCount?: number;
   stageMainSlotIndex?: number;
+  stageDockOrder?: number[];
+  dualSplitReversed?: boolean;
+  customLayout?: CustomLayoutNode;
   sidebarCollapsed: boolean;
   alwaysOnTop: boolean;
   globalMuted: boolean;
@@ -176,11 +213,21 @@ export interface AppSettings {
   panes: PaneSlot[];
 }
 
+export interface SlotMigrationStep {
+  fromLayoutRevision: number;
+  toLayoutRevision: number;
+  map: Array<{ from: number; to: number }>;
+}
+
 export interface PersistedState {
   channels: Channel[];
   settings: AppSettings;
   revision?: number;
   libraryRevision?: number;
+  /** Transient slot permutation metadata sent by desktop after sparse->fixed migration; stripped before persistence. */
+  slotMigration?: Array<{ from: number; to: number }>;
+  /** Ordered per-transition migration steps keyed by layoutRevision for multi-step reconciliation; stripped before persistence. */
+  slotMigrationSteps?: SlotMigrationStep[];
 }
 
 export interface WebviewPurifyConfig {
@@ -860,6 +907,7 @@ export interface CastRemoteControlCommand {
 }
 
 export interface CastServerStatus {
+  stateRevision?: number;
   enabled: boolean;
   listening: boolean;
   bindAddress: string;

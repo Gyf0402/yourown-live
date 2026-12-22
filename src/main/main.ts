@@ -36,7 +36,17 @@ import {
   sanitizeXiaohongshuLiveRoomUrl,
   suggestWebSiteName,
 } from '../shared/platforms';
-import { clampStageDockCount, clampStageRowRatio, resolveStageMainSlotIndex } from '../shared/stage-layout';
+import { getMaxCustomLayoutSlot, sanitizeCustomLayout } from '../shared/custom-layout';
+import {
+  BASE_PANE_SLOTS,
+  MAX_DESKTOP_PANE_SLOTS,
+  clampStageDockCount,
+  clampStageRowRatio,
+  createEmptyPane,
+  resolveStageMainSlotIndex,
+  sanitizePersistedLayoutRevision,
+  sanitizeStageDockOrder,
+} from '../shared/stage-layout';
 import { NORMAL_WINDOW_MIN_HEIGHT, NORMAL_WINDOW_MIN_WIDTH, createInitialMiniWindowState } from '../shared/mini-window';
 import type {
   ActiveWatchPanePayload,
@@ -62,7 +72,11 @@ import type {
   WindowBounds,
 } from '../shared/types';
 import { WatchStatsTracker } from '../shared/watch-stats-tracker';
-import { finishStateSaveForQuit, StatePersistence } from './state-persistence';
+import {
+  createPreExtendedLayoutBackupHook,
+  finishStateSaveForQuit,
+  StatePersistence,
+} from './state-persistence';
 import { getHotUpdateRuntimeInfo, notifyHotUpdateHealthy } from './hot-update-runtime';
 import { PreparedHotUpdateError, readHotUpdateState } from './hot-update-store';
 import { MiniWindowController } from './mini-window-controller';
@@ -145,6 +159,7 @@ const statePersistence = new StatePersistence({
   getLatestState: () => stateAuthority?.getState() ?? lastSavedState,
   getWindowBounds: () => latestWindowBounds,
   getMiniWindowBounds: () => latestMiniWindowBounds,
+  beforeOverwrite: createPreExtendedLayoutBackupHook(),
   onReadOnlyRecoveryChanged: (readOnly, error) => {
     if (readOnly) {
       recordDiagnostic('warn', 'system', `无法读取状态文件，已保护原文件：${error instanceof Error ? error.message : String(error)}`);
@@ -317,20 +332,85 @@ async function readPersistedState(): Promise<PersistedState | null> {
       throw new Error('状态文件格式无效');
     }
     const defaults = createDefaultSettings();
-    const layout = isValidLayoutMode(parsed.settings?.layout) ? parsed.settings.layout : defaults.layout;
+    let layout = isValidLayoutMode(parsed.settings?.layout) ? parsed.settings.layout : defaults.layout;
+    const rawCustomLayout = sanitizeCustomLayout(parsed.settings?.customLayout, MAX_DESKTOP_PANE_SLOTS);
+    if (layout === 'custom' && !rawCustomLayout) {
+      layout = '1x2';
+    }
+    const rawPanes = Array.isArray(parsed.settings?.panes) &&
+      parsed.settings.panes.length >= 1 &&
+      parsed.settings.panes.length <= MAX_DESKTOP_PANE_SLOTS
+      ? parsed.settings.panes
+      : defaults.panes;
+    let maxReferencedSlot = rawPanes.length - 1;
+    if (rawCustomLayout) {
+      maxReferencedSlot = Math.max(maxReferencedSlot, getMaxCustomLayoutSlot(rawCustomLayout));
+    }
+    if (
+      typeof parsed.settings?.stageMainSlotIndex === 'number' &&
+      Number.isInteger(parsed.settings.stageMainSlotIndex) &&
+      parsed.settings.stageMainSlotIndex >= 0 &&
+      parsed.settings.stageMainSlotIndex < MAX_DESKTOP_PANE_SLOTS
+    ) {
+      maxReferencedSlot = Math.max(maxReferencedSlot, parsed.settings.stageMainSlotIndex);
+    }
+    if (Array.isArray(parsed.settings?.stageDockOrder)) {
+      for (const s of parsed.settings.stageDockOrder) {
+        if (typeof s === 'number' && Number.isInteger(s) && s >= 0 && s < MAX_DESKTOP_PANE_SLOTS) {
+          maxReferencedSlot = Math.max(maxReferencedSlot, s);
+        }
+      }
+    }
+    const safeRawStageMain =
+      typeof parsed.settings?.stageMainSlotIndex === 'number' &&
+      Number.isInteger(parsed.settings.stageMainSlotIndex) &&
+      parsed.settings.stageMainSlotIndex >= 0 &&
+      parsed.settings.stageMainSlotIndex < MAX_DESKTOP_PANE_SLOTS
+        ? parsed.settings.stageMainSlotIndex
+        : 0;
+    const validExplicitStageOrder = sanitizeStageDockOrder(
+      parsed.settings?.stageDockOrder,
+      MAX_DESKTOP_PANE_SLOTS,
+      safeRawStageMain
+    );
+    if (layout === 'stage' && validExplicitStageOrder.length === 0 && parsed.settings?.stageDockCount !== undefined) {
+      const denseStageTotal = 1 + clampStageDockCount(parsed.settings.stageDockCount);
+      maxReferencedSlot = Math.max(maxReferencedSlot, denseStageTotal - 1);
+    }
+    const paddedLen = Math.min(MAX_DESKTOP_PANE_SLOTS, Math.max(BASE_PANE_SLOTS, maxReferencedSlot + 1));
+    const panes: PaneSlot[] = Array.from({ length: paddedLen }, (_, idx) => ({
+      ...(defaults.panes[idx] ?? createEmptyPane(idx, idx !== 0)),
+      ...(rawPanes[idx] ?? {}),
+      slotIndex: idx,
+    }));
+    const rawStageMain = parsed.settings?.stageMainSlotIndex;
+    const rawStageOrder = parsed.settings?.stageDockOrder;
+    const cleanDockOrder = sanitizeStageDockOrder(
+      rawStageOrder,
+      paddedLen,
+      typeof rawStageMain === 'number' && Number.isInteger(rawStageMain) && rawStageMain >= 0 && rawStageMain < paddedLen
+        ? rawStageMain
+        : 0
+    );
     const stageDockCount = layout === 'stage' || parsed.settings?.stageDockCount !== undefined
-      ? clampStageDockCount(parsed.settings?.stageDockCount)
+      ? (cleanDockOrder.length > 0 ? cleanDockOrder.length : clampStageDockCount(parsed.settings?.stageDockCount))
       : undefined;
     const stageMainSlotIndex = layout === 'stage' || parsed.settings?.stageMainSlotIndex !== undefined
-      ? resolveStageMainSlotIndex({ layout: 'stage', stageDockCount, stageMainSlotIndex: parsed.settings?.stageMainSlotIndex })
+      ? resolveStageMainSlotIndex({
+          layout: 'stage',
+          stageDockCount,
+          stageMainSlotIndex: rawStageMain,
+          stageDockOrder: cleanDockOrder.length > 0 ? cleanDockOrder : undefined,
+          panes,
+        })
       : undefined;
-    const panes = Array.isArray(parsed.settings?.panes) && parsed.settings.panes.length === 4
-      ? parsed.settings.panes.map((p, idx) => ({
-          ...defaults.panes[idx],
-          ...p,
-          slotIndex: idx,
-        }))
-      : defaults.panes;
+    const stageDockOrder = cleanDockOrder.length > 0 && stageMainSlotIndex !== undefined
+      ? cleanDockOrder.filter((s) => s !== stageMainSlotIndex)
+      : undefined;
+    const dualSplitReversed = (layout === '1x2' || layout === '2x1') && parsed.settings?.dualSplitReversed === true
+      ? true
+      : undefined;
+    const layoutRevision = sanitizePersistedLayoutRevision(parsed.settings?.layoutRevision);
     const loaded: PersistedState = {
       revision: parsed.revision,
       libraryRevision: parsed.libraryRevision,
@@ -339,10 +419,14 @@ async function readPersistedState(): Promise<PersistedState | null> {
         ...defaults,
         ...parsed.settings,
         layout,
+        layoutRevision,
         layoutPresets: sanitizeLayoutPresets(parsed.settings?.layoutPresets),
         layoutPresetsRevision: sanitizeLayoutPresetsRevision(parsed.settings?.layoutPresetsRevision),
         stageDockCount,
         stageMainSlotIndex,
+        ...(stageDockOrder && stageDockOrder.length > 0 ? { stageDockOrder } : { stageDockOrder: undefined }),
+        ...(dualSplitReversed ? { dualSplitReversed } : { dualSplitReversed: undefined }),
+        ...(layout === 'custom' && rawCustomLayout ? { customLayout: rawCustomLayout } : { customLayout: undefined }),
         stageQualityMode: parsed.settings?.stageQualityMode === 'balanced' || parsed.settings?.stageQualityMode === 'economy'
           ? parsed.settings.stageQualityMode : 'quality',
         compactFlvBuffer: parsed.settings?.compactFlvBuffer === true,
@@ -389,8 +473,8 @@ function writeAuthoritativeStateToDisk(authoritative: PersistedState, notify = t
   return statePersistence.saveLatest();
 }
 
-function acceptDesktopSnapshot(incoming: PersistedState) {
-  return statePersistence.isReadOnlyRecovery ? undefined : stateAuthority?.acceptDesktopSnapshot(incoming);
+function acceptDesktopSnapshot(incoming: PersistedState, options?: { explicitCastTarget?: boolean }) {
+  return statePersistence.isReadOnlyRecovery ? undefined : stateAuthority?.acceptDesktopSnapshot(incoming, options);
 }
 
 async function savePersistedStateFromDesktop(incoming: PersistedState): Promise<number | void> {
@@ -2255,7 +2339,7 @@ app.whenReady().then(async () => {
   ipcMain.handle(
     'livehub:watch-stats-report-slot',
     (_event, slotIndex: number, pane: ActiveWatchPanePayload | null) => {
-      if (typeof slotIndex !== 'number' || slotIndex < 0 || slotIndex > 3) return;
+      if (typeof slotIndex !== 'number' || !Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= MAX_DESKTOP_PANE_SLOTS) return;
       mainWatchStatsTracker.updateSlot(slotIndex, pane);
     }
   );
@@ -2930,14 +3014,16 @@ async function resolveShortLiveInputRestricted(
     if (!desktopState) return castServer.updateConfig(patch || {});
 
     // 先更新权威窗格，再切换运行中的投屏目标，避免从交换前的槽位解析直播。
-    const accepted = acceptDesktopSnapshot(desktopState);
+    const accepted = acceptDesktopSnapshot(desktopState, {
+      explicitCastTarget: patch?.targetSlotIndex !== undefined,
+    });
     if (!accepted) return castServer.getStatus();
-    const { state } = accepted;
+    const { state, revision } = accepted;
     await Promise.all([
       castServer.updateConfig({ ...patch, targetSlotIndex: state.settings.castTargetSlotIndex }),
       writeAuthoritativeStateToDisk(state),
     ]);
-    return castServer.getStatus();
+    return { ...castServer.getStatus(), stateRevision: revision };
   });
   ipcMain.handle('livehub:cast-refresh-pad-qr', () => {
     if (!castServer) throw new Error('Cast server not initialized');
@@ -2972,7 +3058,7 @@ async function resolveShortLiveInputRestricted(
   });
 
   const isValidDesktopSlot = (slot: unknown): slot is number =>
-    typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 && slot <= 3;
+    typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 && slot < MAX_DESKTOP_PANE_SLOTS;
 
   ipcMain.handle(
     'livehub:start-danmaku',

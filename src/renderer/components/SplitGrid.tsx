@@ -1,5 +1,22 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { Plus } from 'lucide-react';
+import {
+  type CustomContainerSize,
+  type CustomDividerGeometry,
+  type CustomLeafGeometry,
+  computeCustomLayoutGeometry,
+  formatLinearCoord,
+  sanitizeCustomLayout,
+  updateCustomSplitRatio,
+} from '../../shared/custom-layout';
+import {
+  type ActiveDragPayload,
+  type DropContext,
+  type DropPlan,
+  type DropTarget,
+  resolveDropPlan,
+} from '../../shared/layout-drop';
 import { detectPlatformFromUrl, isLivePlatform } from '../../shared/platforms';
 import {
   resolveMiniAudioState,
@@ -8,8 +25,11 @@ import {
 } from '../../shared/mini-window';
 import {
   DEFAULT_STAGE_ROW_RATIO,
+  MAX_DESKTOP_PANE_SLOTS,
+  MIN_STAGE_DOCK_SLOTS,
   clampStageRowRatio,
-  getVisibleSlotCount,
+  getRenderSlotOrder,
+  getVisualSlotOrder,
   type LivePaneUrlSnapshot,
 } from '../../shared/stage-layout';
 import type {
@@ -32,6 +52,7 @@ import type { RoomPlaybackDelayUpdate } from '../../shared/room-playback-delay';
 
 interface SplitGridProps {
   settings: AppSettings;
+  channels: ReadonlyArray<Channel>;
   stageMainSlotIndex: number;
   stageDockOrder: ReadonlyArray<number>;
   onPromoteStageMain: (slotIndex: number) => void;
@@ -39,7 +60,7 @@ interface SplitGridProps {
   windowHidden: boolean;
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
-  slotReloadTicks: number[];
+  slotReloadTicks: Readonly<Record<number, number>>;
   channelOptions: ReadonlyArray<ChannelQuickOption>;
   activeSlotIndex: number;
   maximizedSlotIndex: number | null;
@@ -65,7 +86,18 @@ interface SplitGridProps {
     slotIndex: number,
     reader: () => LivePaneUrlSnapshot | null
   ) => () => void;
+  getPaneLiveSnapshots?: (slots?: ReadonlyArray<number>) => Partial<Record<number, LivePaneUrlSnapshot>>;
   onChangeSplitRatios: (ratios: SplitRatios) => void;
+  onUpdateCustomSplitRatio?: (splitId: string, ratio: number) => void;
+  onResetCustomSplitRatio?: (splitId: string) => void;
+  onContainerSizeChange?: (size: CustomContainerSize | null) => void;
+  activeDrag?: ActiveDragPayload | null;
+  onPaneDragStart?: (slotIndex: number) => void;
+  onPaneDragEnd?: () => void;
+  onCommitDrop?: (target: DropTarget) => void;
+  onRemovePane?: (slotIndex: number) => void;
+  flashSlotIndex?: number | null;
+  stageScrollToSlot?: { slotIndex: number; seq: number } | null;
   onLoadUrlInPane: (
     slotIndex: number,
     url: string,
@@ -108,11 +140,28 @@ interface SplitGridProps {
   onChangeDanmakuShowSuperChat: (show: boolean) => void;
   castTargetSlotIndex?: number | null;
   castSuspendedSlotIndex?: number | null;
+  castActive?: boolean;
   castTvDeviceLabel?: string;
   castTvMetricsText?: string;
   onOpenCastModal?: () => void;
   onResumeLocalFromCast?: () => void;
   onStopAllCasting?: () => void;
+}
+
+interface PreviewOverlayState {
+  plan: DropPlan;
+  rect: { left: number; top: number; width: number; height: number } | null;
+}
+
+interface ActiveCustomDividerDrag {
+  splitId: string;
+  direction: 'horizontal' | 'vertical';
+  parentStartPx: number;
+  availableSpanPx: number;
+  minRatio: number;
+  maxRatio: number;
+  ratio: number;
+  originPx: number;
 }
 
 function getLayoutClassName(layout: AppSettings['layout']): string {
@@ -130,8 +179,62 @@ function getStageTrackInset(grid: HTMLDivElement): number {
   return grid.offsetHeight - grid.clientHeight + rowGap;
 }
 
+function leafToStyle(leaf: CustomLeafGeometry): CSSProperties {
+  return {
+    position: 'absolute',
+    left: formatLinearCoord(leaf.left),
+    top: formatLinearCoord(leaf.top),
+    width: formatLinearCoord(leaf.width),
+    height: formatLinearCoord(leaf.height),
+  };
+}
+
+function dividerToStyle(div: CustomDividerGeometry): CSSProperties {
+  return {
+    left: formatLinearCoord(div.left),
+    top: formatLinearCoord(div.top),
+    width: formatLinearCoord(div.width),
+    height: formatLinearCoord(div.height),
+  };
+}
+
+function computePreviewRect(
+  stageEl: HTMLElement,
+  gridEl: HTMLDivElement,
+  plan: DropPlan,
+  fallbackTargetEl: HTMLElement | null
+): { left: number; top: number; width: number; height: number } | null {
+  const stageRect = stageEl.getBoundingClientRect();
+  const slotEl =
+    plan.action === 'focus-existing' && plan.highlightSlotIndex !== undefined
+      ? gridEl.querySelector<HTMLElement>(`.pane-wrapper[data-pane-slot="${plan.highlightSlotIndex}"]`)
+      : fallbackTargetEl;
+  if (!slotEl) return null;
+  const r = slotEl.getBoundingClientRect();
+  const left = r.left - stageRect.left;
+  const top = r.top - stageRect.top;
+  const w = r.width;
+  const h = r.height;
+  if (w <= 0 || h <= 0) return null;
+
+  if (plan.action === 'focus-existing' || plan.previewEdge === 'center' || !plan.previewEdge) {
+    return { left, top, width: w, height: h };
+  }
+  switch (plan.previewEdge) {
+    case 'left':
+      return { left, top, width: Math.max(40, w * 0.5), height: h };
+    case 'right':
+      return { left: left + w * 0.5, top, width: Math.max(40, w * 0.5), height: h };
+    case 'top':
+      return { left, top, width: w, height: Math.max(40, h * 0.5) };
+    case 'bottom':
+      return { left, top: top + h * 0.5, width: w, height: Math.max(40, h * 0.5) };
+  }
+}
+
 export function SplitGrid({
   settings,
+  channels,
   stageMainSlotIndex,
   stageDockOrder,
   onPromoteStageMain,
@@ -162,7 +265,18 @@ export function SplitGrid({
   onBookmarkFromPane,
   getPaneNavigationGeneration,
   registerPaneLiveSnapshotReader,
+  getPaneLiveSnapshots,
   onChangeSplitRatios,
+  onUpdateCustomSplitRatio,
+  onResetCustomSplitRatio,
+  onContainerSizeChange,
+  activeDrag = null,
+  onPaneDragStart,
+  onPaneDragEnd,
+  onCommitDrop,
+  onRemovePane,
+  flashSlotIndex = null,
+  stageScrollToSlot = null,
   onLoadUrlInPane,
   onLoadChannelInPane,
   onSelectChannelId,
@@ -184,43 +298,97 @@ export function SplitGrid({
   onChangeDanmakuShowSuperChat,
   castTargetSlotIndex = null,
   castSuspendedSlotIndex = null,
+  castActive = false,
   castTvDeviceLabel,
   castTvMetricsText,
   onOpenCastModal,
   onResumeLocalFromCast,
   onStopAllCasting,
 }: SplitGridProps) {
+  const stageRef = useRef<HTMLElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
   const colDividerRef = useRef<HTMLDivElement | null>(null);
   const rowDividerRef = useRef<HTMLDivElement | null>(null);
   const [draggingAxis, setDraggingAxis] = useState<'col' | 'row' | null>(null);
+  const [customDividerDrag, setCustomDividerDrag] = useState<ActiveCustomDividerDrag | null>(null);
   const [stageTrackInset, setStageTrackInset] = useState(0);
+  const [containerSize, setContainerSize] = useState<CustomContainerSize | null>(null);
+  const [dropPreview, setDropPreview] = useState<PreviewOverlayState | null>(null);
+  const [appendZoneHot, setAppendZoneHot] = useState(false);
+  const autoScrollRef = useRef<{ rafId: number | null; speed: number }>({ rafId: null, speed: 0 });
+  const customDragRatioRef = useRef<number>(0.5);
+  const customDragDirtyRef = useRef(false);
+  const containerSizeRef = useRef<CustomContainerSize | null>(containerSize);
+  containerSizeRef.current = containerSize;
+  const onUpdateCustomSplitRatioRef = useRef(onUpdateCustomSplitRatio);
+  onUpdateCustomSplitRatioRef.current = onUpdateCustomSplitRatio;
 
   const isStageLayout = settings.layout === 'stage';
-  const visibleCount = getVisibleSlotCount(settings);
-  const dockCount = visibleCount - 1;
-  const visiblePanes = settings.panes.slice(0, visibleCount);
+  const isCustomLayout = settings.layout === 'custom';
+  const validCustomTree = useMemo(
+    () => (isCustomLayout ? sanitizeCustomLayout(settings.customLayout, MAX_DESKTOP_PANE_SLOTS) : null),
+    [isCustomLayout, settings.customLayout]
+  );
+  const validCustomTreeRef = useRef(validCustomTree);
+  validCustomTreeRef.current = validCustomTree;
+
+  const visualOrder = useMemo(
+    () => getVisualSlotOrder(settings, stageDockOrder),
+    [settings, stageDockOrder]
+  );
+  const renderOrder = useMemo(
+    () => getRenderSlotOrder(settings, stageDockOrder),
+    [settings, stageDockOrder]
+  );
+  const visualIndexMap = useMemo(() => {
+    const map = new Map<number, number>();
+    visualOrder.forEach((slot, idx) => map.set(slot, idx));
+    return map;
+  }, [visualOrder]);
+
+  const visibleCount = visualOrder.length;
+  const dockCount = Math.max(MIN_STAGE_DOCK_SLOTS, stageDockOrder.length);
+  const visiblePanes = useMemo(
+    () =>
+      renderOrder
+        .map((slot) => settings.panes[slot])
+        .filter((pane): pane is PaneSlot => Boolean(pane)),
+    [renderOrder, settings.panes]
+  );
+
   const isMiniActive = miniSlotIndex !== null;
-  const isFullscreenActive = fullscreenSlotIndex !== null && fullscreenSlotIndex < visibleCount;
+  const isFullscreenActive = fullscreenSlotIndex !== null && visualIndexMap.has(fullscreenSlotIndex);
   const effectiveMaxSlot =
     !isMiniActive &&
     !isFullscreenActive &&
     maximizedSlotIndex !== null &&
-    maximizedSlotIndex < visibleCount
+    visualIndexMap.has(maximizedSlotIndex)
       ? maximizedSlotIndex
       : null;
   const canMaximize = visibleCount > 1;
+  const isCustomPositioned = isCustomLayout && Boolean(validCustomTree) && effectiveMaxSlot === null && !isMiniActive && !isFullscreenActive;
+
+  const customGeometry = useMemo(
+    () => (isCustomPositioned && validCustomTree ? computeCustomLayoutGeometry(validCustomTree, containerSize) : null),
+    [isCustomPositioned, validCustomTree, containerSize]
+  );
+  const customLeafMap = useMemo(() => {
+    const map = new Map<number, CustomLeafGeometry>();
+    customGeometry?.leaves.forEach((leaf) => map.set(leaf.slotIndex, leaf));
+    return map;
+  }, [customGeometry]);
 
   const miniSwitchablePanes = useMemo<ReadonlyArray<MiniSwitchablePaneItem>>(() => {
     if (!isMiniActive) return [];
-    return visiblePanes
-      .filter((p) => Boolean(p.url) && castSuspendedSlotIndex !== p.slotIndex)
+    return visualOrder
+      .map((slot) => settings.panes[slot])
+      .filter((p): p is PaneSlot => Boolean(p?.url) && castSuspendedSlotIndex !== p.slotIndex)
       .map((p) => ({
         slotIndex: p.slotIndex,
         title: p.title,
         platform: p.platform,
       }));
-  }, [isMiniActive, visiblePanes, castSuspendedSlotIndex]);
+  }, [isMiniActive, visualOrder, settings.panes, castSuspendedSlotIndex]);
 
   const colRatio = Math.max(20, Math.min(80, settings.splitRatios?.col ?? (settings.layout === '1+2' ? 64 : 50)));
   const rowRatio = isStageLayout
@@ -232,20 +400,99 @@ export function SplitGrid({
     ratiosRef.current = { col: colRatio, row: rowRatio };
   }
 
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollRef.current.rafId !== null) {
+      window.cancelAnimationFrame(autoScrollRef.current.rafId);
+      autoScrollRef.current.rafId = null;
+    }
+    autoScrollRef.current.speed = 0;
+  }, []);
+
+  const updateAutoScroll = useCallback((clientX: number) => {
+    const grid = gridRef.current;
+    if (!grid || !isStageLayout || grid.scrollWidth <= grid.clientWidth) {
+      stopAutoScroll();
+      return;
+    }
+    const rect = grid.getBoundingClientRect();
+    const edgePx = 64;
+    let speed = 0;
+    if (clientX < rect.left + edgePx) {
+      const intensity = Math.max(0, Math.min(1, (rect.left + edgePx - clientX) / edgePx));
+      speed = -Math.round(4 + intensity * 12);
+    } else if (clientX > rect.right - edgePx) {
+      const intensity = Math.max(0, Math.min(1, (clientX - (rect.right - edgePx)) / edgePx));
+      speed = Math.round(4 + intensity * 12);
+    }
+    if (speed === 0) {
+      stopAutoScroll();
+      return;
+    }
+    autoScrollRef.current.speed = speed;
+    if (autoScrollRef.current.rafId === null) {
+      const tick = () => {
+        const cur = gridRef.current;
+        if (!cur || autoScrollRef.current.speed === 0) {
+          autoScrollRef.current.rafId = null;
+          return;
+        }
+        cur.scrollLeft += autoScrollRef.current.speed;
+        autoScrollRef.current.rafId = window.requestAnimationFrame(tick);
+      };
+      autoScrollRef.current.rafId = window.requestAnimationFrame(tick);
+    }
+  }, [isStageLayout, stopAutoScroll]);
+
+  // Clear drag preview & auto-scroll whenever active drag terminates
+  useEffect(() => {
+    if (!activeDrag) {
+      setDropPreview(null);
+      setAppendZoneHot(false);
+      stopAutoScroll();
+    }
+  }, [activeDrag, stopAutoScroll]);
+
+  useEffect(() => () => stopAutoScroll(), [stopAutoScroll]);
+
+  // Observe grid dimensions for BSP custom geometry & split feasibility checks
   useLayoutEffect(() => {
     const grid = gridRef.current;
-    if (!grid || !isStageLayout || effectiveMaxSlot !== null) return;
-
-    // 分隔线是滚动容器的兄弟节点，定位时扣除滚动条与两行之间的间距。
-    const measure = () => setStageTrackInset(getStageTrackInset(grid));
+    if (!grid) return;
+    const measure = () => {
+      const next: CustomContainerSize = {
+        width: grid.clientWidth,
+        height: grid.clientHeight,
+      };
+      setContainerSize((prev) =>
+        prev && prev.width === next.width && prev.height === next.height ? prev : next
+      );
+      onContainerSizeChange?.(next.width > 0 && next.height > 0 ? next : null);
+      if (isStageLayout && effectiveMaxSlot === null) {
+        setStageTrackInset(getStageTrackInset(grid));
+      }
+    };
     const observer = new ResizeObserver(measure);
     measure();
     observer.observe(grid);
     return () => observer.disconnect();
-  }, [isStageLayout, effectiveMaxSlot]);
+  }, [isStageLayout, effectiveMaxSlot, onContainerSizeChange]);
 
-  // Drive grid tracks & divider handles directly on DOM via rAF during drag (0 React re-renders / IPC writes),
-  // and commit final ratios to App state once on mouseup!
+  // Scroll newly added/reordered/focused stage dock pane into view
+  useEffect(() => {
+    if (!stageScrollToSlot || !isStageLayout || !gridRef.current) return;
+    const el = gridRef.current.querySelector<HTMLElement>(
+      `.pane-wrapper[data-pane-slot="${stageScrollToSlot.slotIndex}"]`
+    );
+    el?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+  }, [stageScrollToSlot, isStageLayout]);
+
+  // Cancel any in-progress divider drag cleanly when switching layouts or entering overlays
+  useEffect(() => {
+    setDraggingAxis(null);
+    setCustomDividerDrag(null);
+  }, [settings.layout, effectiveMaxSlot, isMiniActive, isFullscreenActive]);
+
+  // Drive fixed-layout grid tracks & divider handles directly via rAF during drag
   useEffect(() => {
     if (!draggingAxis) return;
     const grid = gridRef.current;
@@ -313,14 +560,134 @@ export function SplitGrid({
 
     window.addEventListener('mousemove', handleMove);
     window.addEventListener('mouseup', handleUp);
+    window.addEventListener('blur', handleUp);
     return () => {
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       window.removeEventListener('mousemove', handleMove);
       window.removeEventListener('mouseup', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
   }, [draggingAxis, isStageLayout, settings.layout, onChangeSplitRatios]);
+
+  // Drive custom BSP divider dragging directly on DOM via rAF, committing once on mouseup
+  useEffect(() => {
+    if (!customDividerDrag) return;
+    const grid = gridRef.current;
+    if (!grid) return;
+
+    const drag = customDividerDrag;
+    customDragRatioRef.current = drag.ratio;
+    let rafId: number | null = null;
+    let committed = false;
+
+    const applyTreeGeometryToDom = (tree: typeof validCustomTreeRef.current) => {
+      if (!tree) return;
+      const geom = computeCustomLayoutGeometry(tree, containerSizeRef.current);
+      for (const leaf of geom.leaves) {
+        const el = grid.querySelector<HTMLElement>(`.pane-wrapper[data-custom-leaf-id="${CSS.escape(leaf.nodeId)}"]`);
+        if (!el) continue;
+        el.style.left = formatLinearCoord(leaf.left);
+        el.style.top = formatLinearCoord(leaf.top);
+        el.style.width = formatLinearCoord(leaf.width);
+        el.style.height = formatLinearCoord(leaf.height);
+      }
+      for (const div of geom.dividers) {
+        const el = grid.querySelector<HTMLElement>(`.split-divider-custom[data-custom-split-id="${CSS.escape(div.splitId)}"]`);
+        if (!el) continue;
+        el.style.left = formatLinearCoord(div.left);
+        el.style.top = formatLinearCoord(div.top);
+        el.style.width = formatLinearCoord(div.width);
+        el.style.height = formatLinearCoord(div.height);
+      }
+    };
+
+    const applyPreview = () => {
+      rafId = null;
+      const tree = validCustomTreeRef.current;
+      if (!tree) return;
+      const tempTree = updateCustomSplitRatio(
+        tree,
+        drag.splitId,
+        customDragRatioRef.current,
+        containerSizeRef.current
+      );
+      applyTreeGeometryToDom(tempTree);
+    };
+
+    const handleMove = (e: MouseEvent) => {
+      const tree = validCustomTreeRef.current;
+      if (!tree) return;
+      const rect = grid.getBoundingClientRect();
+      const liveSize =
+        containerSizeRef.current ??
+        (rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null);
+      const liveGeom = liveSize ? computeCustomLayoutGeometry(tree, liveSize) : null;
+      const liveDiv = liveGeom?.dividers.find((d) => d.splitId === drag.splitId);
+      const availableSpanPx =
+        liveDiv && liveDiv.availableSpanPx > 0 ? liveDiv.availableSpanPx : drag.availableSpanPx;
+      if (availableSpanPx <= 0) return;
+      const parentStartPx =
+        liveDiv && liveDiv.availableSpanPx > 0 ? liveDiv.parentStartPx : drag.parentStartPx;
+      const minRatio = liveDiv ? liveDiv.minRatio : drag.minRatio;
+      const maxRatio = liveDiv ? liveDiv.maxRatio : drag.maxRatio;
+      const originPx =
+        rect.width > 0 || rect.height > 0
+          ? (drag.direction === 'horizontal' ? rect.left : rect.top)
+          : drag.originPx;
+
+      const coord = drag.direction === 'horizontal' ? e.clientX : e.clientY;
+      const raw = (coord - originPx - parentStartPx - 4) / availableSpanPx;
+      const clamped = Math.max(minRatio, Math.min(maxRatio, Math.round(raw * 10000) / 10000));
+      if (Math.abs(clamped - customDragRatioRef.current) > 0.0001) {
+        customDragRatioRef.current = clamped;
+        customDragDirtyRef.current = true;
+        if (rafId === null) rafId = window.requestAnimationFrame(applyPreview);
+      }
+    };
+
+    const handleUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        applyPreview();
+      }
+      committed = true;
+      const finalRatio = customDragRatioRef.current;
+      const wasDirty = customDragDirtyRef.current;
+      customDragDirtyRef.current = false;
+      setCustomDividerDrag(null);
+      if (wasDirty) {
+        onUpdateCustomSplitRatioRef.current?.(drag.splitId, finalRatio);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      committed = true;
+      customDragDirtyRef.current = false;
+      applyTreeGeometryToDom(validCustomTreeRef.current);
+      setCustomDividerDrag(null);
+    };
+
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    window.addEventListener('blur', handleUp);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+      window.removeEventListener('blur', handleUp);
+      window.removeEventListener('keydown', handleKeyDown);
+      if (!committed && customDragDirtyRef.current) {
+        customDragDirtyRef.current = false;
+        applyTreeGeometryToDom(validCustomTreeRef.current);
+      }
+    };
+  }, [customDividerDrag]);
 
   useEffect(() => {
     const grid = gridRef.current;
@@ -334,10 +701,123 @@ export function SplitGrid({
       }
     };
 
-    // React 的委托滚轮监听是 passive，横向滚动需要在容器上取消默认行为。
     grid.addEventListener('wheel', handleWheel, { passive: false });
     return () => grid.removeEventListener('wheel', handleWheel);
   }, [isStageLayout, effectiveMaxSlot]);
+
+  const buildDropContext = useCallback((): DropContext => ({
+    settings,
+    channels,
+    stageDockOrder,
+    slotLiveSnapshots: getPaneLiveSnapshots?.(visualOrder),
+    containerSize,
+    maximizedSlotIndex: effectiveMaxSlot,
+    fullscreenSlotIndex: isFullscreenActive ? fullscreenSlotIndex : null,
+    miniActive: isMiniActive,
+    castActive,
+    castTargetSlotIndex,
+  }), [
+    settings,
+    channels,
+    stageDockOrder,
+    getPaneLiveSnapshots,
+    visualOrder,
+    containerSize,
+    effectiveMaxSlot,
+    isFullscreenActive,
+    fullscreenSlotIndex,
+    isMiniActive,
+    castActive,
+    castTargetSlotIndex,
+  ]);
+
+  const resolveTargetFromPointer = useCallback((e: React.DragEvent): {
+    target: DropTarget;
+    paneEl: HTMLElement;
+  } | null => {
+    const targetNode = e.target;
+    if (!(targetNode instanceof Element)) return null;
+    const paneEl = targetNode.closest<HTMLElement>('.pane-wrapper[data-pane-slot]');
+    if (!paneEl) return null;
+    const slotIndex = Number(paneEl.dataset.paneSlot);
+    if (!Number.isInteger(slotIndex)) return null;
+    const r = paneEl.getBoundingClientRect();
+    const relX = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
+    const relY = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
+    return {
+      paneEl,
+      target: { kind: 'pane', slotIndex, relX, relY },
+    };
+  }, []);
+
+  const handleGridDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!activeDrag) return;
+    e.preventDefault();
+    updateAutoScroll(e.clientX);
+    const resolved = resolveTargetFromPointer(e);
+    const grid = gridRef.current;
+    const stage = stageRef.current;
+    if (!resolved || !grid || !stage) {
+      setDropPreview(null);
+      return;
+    }
+    const plan = resolveDropPlan(buildDropContext(), activeDrag, resolved.target);
+    e.dataTransfer.dropEffect =
+      plan.action === 'blocked'
+        ? 'none'
+        : activeDrag.kind === 'pane'
+          ? 'move'
+          : 'copy';
+    setAppendZoneHot(false);
+    setDropPreview({
+      plan,
+      rect: computePreviewRect(stage, grid, plan, resolved.paneEl),
+    });
+  }, [activeDrag, buildDropContext, resolveTargetFromPointer, updateAutoScroll]);
+
+  const handleGridDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!activeDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopAutoScroll();
+    setDropPreview(null);
+    setAppendZoneHot(false);
+    const resolved = resolveTargetFromPointer(e);
+    if (!resolved) {
+      onPaneDragEnd?.();
+      return;
+    }
+    onCommitDrop?.(resolved.target);
+  }, [activeDrag, onCommitDrop, onPaneDragEnd, resolveTargetFromPointer, stopAutoScroll]);
+
+  const handleGridDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!activeDrag) return;
+    const next = e.relatedTarget;
+    if (next instanceof Node && e.currentTarget.contains(next)) return;
+    setDropPreview(null);
+    stopAutoScroll();
+  }, [activeDrag, stopAutoScroll]);
+
+  const handleAppendDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!activeDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopAutoScroll();
+    const plan = resolveDropPlan(buildDropContext(), activeDrag, { kind: 'stage-append' });
+    e.dataTransfer.dropEffect = plan.action === 'blocked' ? 'none' : activeDrag.kind === 'pane' ? 'move' : 'copy';
+    setAppendZoneHot(true);
+    setDropPreview({ plan, rect: null });
+  }, [activeDrag, buildDropContext, stopAutoScroll]);
+
+  const handleAppendDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!activeDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopAutoScroll();
+    setAppendZoneHot(false);
+    setDropPreview(null);
+    onCommitDrop?.({ kind: 'stage-append' });
+  }, [activeDrag, onCommitDrop, stopAutoScroll]);
 
   const gridStyle: CSSProperties = {};
   if (effectiveMaxSlot !== null) {
@@ -360,25 +840,41 @@ export function SplitGrid({
 
   const showColHandle =
     !isMiniActive &&
+    !isCustomLayout &&
     effectiveMaxSlot === null &&
     (settings.layout === '1x2' || settings.layout === '1+2' || settings.layout === '2x2');
   const showRowHandle =
     !isMiniActive &&
+    !isCustomLayout &&
     effectiveMaxSlot === null &&
     (isStageLayout || settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2');
   const rowDividerTop = getRowDividerTop(rowRatio, isStageLayout ? stageTrackInset : null);
+  const showStageAppendZone =
+    isStageLayout &&
+    Boolean(activeDrag) &&
+    effectiveMaxSlot === null &&
+    !isMiniActive &&
+    !isFullscreenActive;
+  const anyDividerDragging = Boolean(draggingAxis || customDividerDrag);
+  const appendZonePlan = showStageAppendZone && activeDrag
+    ? resolveDropPlan(buildDropContext(), activeDrag, { kind: 'stage-append' })
+    : null;
 
   return (
-    <main className="stage">
+    <main className="stage" ref={stageRef}>
       <div
         ref={gridRef}
         className={`split-grid ${getLayoutClassName(settings.layout)} ${
           effectiveMaxSlot !== null ? 'has-maximized' : ''
-        } ${draggingAxis ? 'is-resizing' : ''}`}
+        } ${anyDividerDragging ? 'is-resizing' : ''} ${activeDrag ? 'is-drag-active' : ''}`}
         style={gridStyle}
+        onDragOver={handleGridDragOver}
+        onDragLeave={handleGridDragLeave}
+        onDrop={handleGridDrop}
       >
-        {/* 主副角色仅改变 CSS 位置，播放器始终按槽位顺序挂在同一父节点。 */}
+        {/* 播放器始终按物理槽位升序挂在同一父节点，纯视觉重排/拆分均零重载。 */}
         {visiblePanes.map((pane) => {
+          const visualIndex = visualIndexMap.get(pane.slotIndex) ?? 0;
           const isSolo = settings.soloSlotIndex === pane.slotIndex;
           const authPlatform = isLivePlatform(pane.platform)
             ? pane.platform
@@ -410,10 +906,44 @@ export function SplitGrid({
             bossHidden,
           });
 
+          let paneStyle: CSSProperties | undefined;
+          let customLeafId: string | undefined;
+          if (effectiveMaxSlot === null && !isMiniActive && !isFullscreenActive) {
+            if (isCustomPositioned) {
+              const leaf = customLeafMap.get(pane.slotIndex);
+              if (leaf) {
+                paneStyle = leafToStyle(leaf);
+                customLeafId = leaf.nodeId;
+              }
+            } else if (settings.layout === '1x2' && settings.dualSplitReversed) {
+              paneStyle = { gridColumn: pane.slotIndex === 0 ? 2 : 1, gridRow: 1 };
+            } else if (settings.layout === '2x1' && settings.dualSplitReversed) {
+              paneStyle = { gridRow: pane.slotIndex === 0 ? 2 : 1, gridColumn: 1 };
+            }
+          }
+
+          const canRemovePane =
+            (isCustomLayout && visibleCount > 1) ||
+            (isStageLayout && stageRole === 'dock' && dockCount > MIN_STAGE_DOCK_SLOTS);
+          const removePaneTitle = isStageLayout
+            ? '关闭并移除此副屏'
+            : '关闭并移除此分屏格';
+
           return (
             <LivePane
               key={pane.slotIndex}
               pane={pane}
+              paneStyle={paneStyle}
+              visualIndex={visualIndex}
+              visualFirstSlot={visualOrder[0] ?? 0}
+              customLeafId={customLeafId}
+              isCustomLayout={isCustomLayout}
+              canRemovePane={canRemovePane}
+              removePaneTitle={removePaneTitle}
+              onRemovePane={onRemovePane}
+              isFocusFlash={flashSlotIndex === pane.slotIndex}
+              onPaneDragStart={onPaneDragStart}
+              onPaneDragEnd={onPaneDragEnd}
               stageRole={stageRole}
               stageDockColumn={stageRole === 'dock' ? stageDockOrder.indexOf(pane.slotIndex) + 1 : undefined}
               onPromoteStageMain={onPromoteStageMain}
@@ -499,6 +1029,43 @@ export function SplitGrid({
             />
           );
         })}
+
+        {customGeometry?.dividers.map((div) => (
+          <div
+            key={div.splitId}
+            data-custom-split-id={div.splitId}
+            className={`split-divider split-divider-custom ${
+              div.direction === 'horizontal' ? 'split-divider-col' : 'split-divider-row'
+            } ${customDividerDrag?.splitId === div.splitId ? 'dragging' : ''}`}
+            style={dividerToStyle(div)}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              const grid = gridRef.current;
+              if (!grid || div.availableSpanPx <= 0) return;
+              const rect = grid.getBoundingClientRect();
+              customDragDirtyRef.current = false;
+              setCustomDividerDrag({
+                splitId: div.splitId,
+                direction: div.direction,
+                parentStartPx: div.parentStartPx,
+                availableSpanPx: div.availableSpanPx,
+                minRatio: div.minRatio,
+                maxRatio: div.maxRatio,
+                ratio: div.effectiveRatio,
+                originPx: div.direction === 'horizontal' ? rect.left : rect.top,
+              });
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              onResetCustomSplitRatio?.(div.splitId);
+            }}
+            title={
+              div.direction === 'horizontal'
+                ? '左右拖拽调整比例（双击还原）'
+                : '上下拖拽调整比例（双击还原）'
+            }
+          />
+        ))}
       </div>
 
       {showColHandle && (
@@ -540,9 +1107,51 @@ export function SplitGrid({
         />
       )}
 
-      {draggingAxis && (
+      {showStageAppendZone && appendZonePlan && appendZonePlan.action !== 'blocked' && (
         <div
-          className={`split-drag-shield ${draggingAxis === 'col' ? 'col-cursor' : 'row-cursor'}`}
+          className={`stage-dock-append-zone ${appendZoneHot ? 'is-hot' : ''}`}
+          style={{ top: `calc(${rowRatio}% + 8px)` }}
+          onDragOver={handleAppendDragOver}
+          onDragLeave={() => {
+            setAppendZoneHot(false);
+            setDropPreview(null);
+          }}
+          onDrop={handleAppendDrop}
+        >
+          <Plus size={18} />
+          <span>{activeDrag?.kind === 'pane' ? '移到末尾' : '加入副屏'}</span>
+        </div>
+      )}
+
+      {activeDrag && dropPreview?.rect && dropPreview.plan.label && (
+        <div className="drop-preview-overlay" aria-hidden="true">
+          <div
+            className={`drop-preview-box ${
+              dropPreview.plan.action === 'blocked'
+                ? 'is-blocked'
+                : dropPreview.plan.action === 'focus-existing'
+                  ? 'is-focus'
+                  : ''
+            }`}
+            style={{
+              left: dropPreview.rect.left,
+              top: dropPreview.rect.top,
+              width: dropPreview.rect.width,
+              height: dropPreview.rect.height,
+            }}
+          >
+            <span className="drop-preview-label">{dropPreview.plan.label}</span>
+          </div>
+        </div>
+      )}
+
+      {anyDividerDragging && (
+        <div
+          className={`split-drag-shield ${
+            (draggingAxis ?? (customDividerDrag?.direction === 'horizontal' ? 'col' : 'row')) === 'col'
+              ? 'col-cursor'
+              : 'row-cursor'
+          }`}
         />
       )}
     </main>

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
 import { applyCastRemoteCommand } from '../shared/cast-command';
+import { BASE_PANE_SLOTS, MAX_DESKTOP_PANE_SLOTS, getVisualSlotOrder } from '../shared/stage-layout';
 import {
   buildCanonicalUrl,
   isLivePlatform,
@@ -81,6 +82,8 @@ const DEV_PROXY_EXACT = new Set([...CAST_ENTRIES, '/icon.png', '/@react-refresh'
 const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/pad/',
   '/src/shared/stage-layout',
+  '/src/shared/custom-layout',
+  '/src/shared/layout-drop',
   '/src/shared/room-playback-delay',
   '/src/shared/playback-danmaku-queue',
   '/src/shared/playback-policy',
@@ -330,7 +333,14 @@ export class CastServer {
     if (typeof saved.castPort === 'number' && saved.castPort >= 1024 && saved.castPort <= 65535) {
       this.preferredPort = Math.floor(saved.castPort);
     }
-    if (typeof saved.castTargetSlotIndex === 'number' && saved.castTargetSlotIndex >= 0 && saved.castTargetSlotIndex <= 3) {
+    const rawPanes = deps.getPersistedState().settings.panes;
+    const paneCount = Array.isArray(rawPanes) ? Math.max(1, rawPanes.length) : BASE_PANE_SLOTS;
+    if (
+      typeof saved.castTargetSlotIndex === 'number' &&
+      Number.isInteger(saved.castTargetSlotIndex) &&
+      saved.castTargetSlotIndex >= 0 &&
+      saved.castTargetSlotIndex < Math.min(MAX_DESKTOP_PANE_SLOTS, paneCount)
+    ) {
       this.targetSlotIndex = saved.castTargetSlotIndex;
     }
     if (typeof saved.castLocalSuspend === 'boolean') {
@@ -499,10 +509,13 @@ export class CastServer {
       this.preferredPort = Math.floor(patch.port);
       if (this.enabled) needRestartServer = true;
     }
+    const rawPanes = this.deps.getPersistedState().settings.panes;
+    const allocatedCount = Array.isArray(rawPanes) ? Math.max(1, rawPanes.length) : BASE_PANE_SLOTS;
     if (
       typeof patch.targetSlotIndex === 'number' &&
+      Number.isInteger(patch.targetSlotIndex) &&
       patch.targetSlotIndex >= 0 &&
-      patch.targetSlotIndex <= 3 &&
+      patch.targetSlotIndex < Math.min(MAX_DESKTOP_PANE_SLOTS, allocatedCount) &&
       patch.targetSlotIndex !== this.targetSlotIndex
     ) {
       const activeTv = this.getActiveTvInternal();
@@ -1672,7 +1685,7 @@ export class CastServer {
   private buildTvSettingsSnapshot(): CastTvSettingsSnapshot {
     const state = this.deps.getPersistedState();
     const s = state.settings;
-    const pane = s.panes[this.targetSlotIndex] ?? s.panes[0];
+    const pane = s.panes.find((p) => p.slotIndex === this.targetSlotIndex) ?? s.panes[0];
     return {
       muted: Boolean(pane?.muted && s.soloSlotIndex !== this.targetSlotIndex),
       volume: typeof pane?.volume === 'number' ? pane.volume : 1,
@@ -1701,21 +1714,55 @@ export class CastServer {
     const liveChannels = state.channels.filter((c) => isLivePlatform(c.platform));
     const statuses = this.deps.getLiveStatuses?.() ?? this.liveStatuses;
     const activeTv = this.getActiveTvInternal();
+    const rawPanes = Array.isArray(state.settings?.panes) ? state.settings.panes : [];
+    const paneBySlot = new Map(rawPanes.map((p) => [p.slotIndex, p]));
+    const visualOrder = state.settings?.layout
+      ? getVisualSlotOrder(state.settings)
+      : rawPanes.map((p) => p.slotIndex);
+    const seenSlots = new Set<number>();
+    const remotePanes: Array<Record<string, unknown>> = [];
+
+    visualOrder.forEach((slotIdx, visualIndex) => {
+      const p = paneBySlot.get(slotIdx);
+      if (!p || seenSlots.has(slotIdx)) return;
+      seenSlots.add(slotIdx);
+      remotePanes.push({
+        slotIndex: p.slotIndex,
+        visualIndex,
+        isVisible: true,
+        channelId: p.channelId,
+        platform: p.platform,
+        title: p.url ? p.title : `画面 ${visualIndex + 1}`,
+        hasStream: Boolean(p.url && p.platform !== 'web'),
+        muted: p.muted,
+        volume: p.volume ?? 1,
+        danmakuEnabled: p.danmakuEnabled ?? state.settings.danmakuEnabled,
+      });
+    });
+
+    for (const p of rawPanes) {
+      if (seenSlots.has(p.slotIndex)) continue;
+      if (!p.url && p.slotIndex !== this.targetSlotIndex) continue;
+      seenSlots.add(p.slotIndex);
+      remotePanes.push({
+        slotIndex: p.slotIndex,
+        visualIndex: null,
+        isVisible: false,
+        channelId: p.channelId,
+        platform: p.platform,
+        title: p.url ? p.title : `隐藏槽 ${p.slotIndex + 1}`,
+        hasStream: Boolean(p.url && p.platform !== 'web'),
+        muted: p.muted,
+        volume: p.volume ?? 1,
+        danmakuEnabled: p.danmakuEnabled ?? state.settings.danmakuEnabled,
+      });
+    }
 
     return {
       type: 'REMOTE_STATE',
       statusSeq: this.liveStatusSeq,
       targetSlotIndex: this.targetSlotIndex,
-      panes: state.settings.panes.map((p) => ({
-        slotIndex: p.slotIndex,
-        channelId: p.channelId,
-        platform: p.platform,
-        title: p.title,
-        hasStream: Boolean(p.url && p.platform !== 'web'),
-        muted: p.muted,
-        volume: p.volume ?? 1,
-        danmakuEnabled: p.danmakuEnabled ?? state.settings.danmakuEnabled,
-      })),
+      panes: remotePanes,
       channels: liveChannels.map((ch) => ({
         id: ch.id,
         platform: ch.platform,
@@ -2000,10 +2047,21 @@ export class CastServer {
     };
 
     const action = msg.action;
-    if (action === 'select-slot' && typeof msg.slotIndex === 'number' && Number.isFinite(msg.slotIndex)) {
-      const idx = Math.max(0, Math.min(3, Math.floor(msg.slotIndex)));
-      dispatchRemoteMutation({ type: 'select-slot', slotIndex: idx });
-      if (outcome.ok) void this.updateConfig({ targetSlotIndex: idx });
+    if (action === 'select-slot') {
+      const rawPanes = this.deps.getPersistedState().settings.panes;
+      const paneCount = Array.isArray(rawPanes) ? Math.max(1, rawPanes.length) : BASE_PANE_SLOTS;
+      if (
+        typeof msg.slotIndex === 'number' &&
+        Number.isInteger(msg.slotIndex) &&
+        msg.slotIndex >= 0 &&
+        msg.slotIndex < Math.min(MAX_DESKTOP_PANE_SLOTS, paneCount)
+      ) {
+        const idx = msg.slotIndex;
+        dispatchRemoteMutation({ type: 'select-slot', slotIndex: idx });
+        if (outcome.ok) void this.updateConfig({ targetSlotIndex: idx });
+      } else {
+        outcome = { ok: false, error: '无效的画面槽位' };
+      }
     } else if (action === 'select-channel' && typeof msg.channelId === 'string') {
       dispatchRemoteMutation({
         type: 'select-channel',
@@ -2085,11 +2143,23 @@ export class CastServer {
     }
   }
 
-  public notifyDesktopStateChanged(_state: PersistedState): void {
+  public notifyDesktopStateChanged(state: PersistedState): void {
     if (!this.enabled || !this.httpServer) return;
+    const nextTarget = state?.settings?.castTargetSlotIndex;
+    const paneCount = Array.isArray(state?.settings?.panes) ? state.settings.panes.length : BASE_PANE_SLOTS;
+    const targetChanged =
+      typeof nextTarget === 'number' &&
+      Number.isInteger(nextTarget) &&
+      nextTarget >= 0 &&
+      nextTarget < Math.min(MAX_DESKTOP_PANE_SLOTS, Math.max(BASE_PANE_SLOTS, paneCount)) &&
+      nextTarget !== this.targetSlotIndex;
+    if (targetChanged) {
+      this.targetSlotIndex = nextTarget;
+      this.emitStatusChanged();
+    }
     this.broadcastTvSettings();
     const nextSig = this.computeTargetRoomResolveSignature();
-    if (nextSig !== this.lastResolvedRoomSig) {
+    if (targetChanged || nextSig !== this.lastResolvedRoomSig) {
       this.forcedLineId = undefined;
       this.triedLineIds.clear();
       this.recentFailTimestamps = [];

@@ -1648,8 +1648,9 @@ async function extractDouyu(
   const title = roomInfo?.room_name;
   const anchorName = roomInfo?.nickname;
   const category = (roomInfo?.second_lvl_name || roomInfo?.cate_name || '').trim() || undefined;
+  const roomStatus = roomInfo ? douyuStatus(roomInfo) : 'unknown';
 
-  if (roomInfo && douyuStatus(roomInfo) === 'offline') {
+  if (roomStatus === 'offline') {
     return {
       ok: false,
       platform: 'douyu',
@@ -1766,18 +1767,19 @@ async function extractDouyu(
 
   if (!playRes || playRes.error !== 0 || !playRes.data?.rtmp_url || !playRes.data?.rtmp_live) {
     const isOffline = playRes?.error === -5;
+    const isReplay = isOffline && roomStatus === 'replay';
     return {
       ok: false,
       platform: 'douyu',
       roomId: req.roomId,
-      status: isOffline ? 'offline' : 'error',
+      status: isReplay ? 'replay' : isOffline ? 'offline' : 'error',
       title,
       anchorName,
       category,
       referer,
       qualities: [],
       lines: [],
-      error: playRes?.msg || '获取斗鱼直播流失败',
+      error: isReplay ? '主播当前正在轮播，可切换网页模式观看' : playRes?.msg || '获取斗鱼直播流失败',
     };
   }
 
@@ -1864,7 +1866,7 @@ async function extractDouyu(
     platform: 'douyu',
     roomId: req.roomId,
     canonicalRoomId: String(rid),
-    status: 'live',
+    status: roomStatus === 'replay' ? 'replay' : 'live',
     title,
     anchorName,
     category,
@@ -3198,7 +3200,7 @@ async function extractXiaohongshu(req: DirectStreamRequest): Promise<DirectStrea
     platform: 'xiaohongshu',
     roomId: cleanId,
     hostId: meta.hostId,
-    status: 'live',
+    status: meta.kind === 'replay' ? 'replay' : 'live',
     title: meta.title,
     anchorName: meta.anchorName,
     avatarUrl: meta.avatarUrl,

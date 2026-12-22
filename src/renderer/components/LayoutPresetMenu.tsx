@@ -5,7 +5,7 @@ import {
   summarizeLayoutPreset, validateLayoutPresetName,
 } from '../../shared/layout-presets';
 import { LAYOUT_CONFIGS } from '../../shared/platforms';
-import { getVisibleSlotCount, resolveStageMainSlotIndex, syncStageDockOrder } from '../../shared/stage-layout';
+import { getVisibleSlotCount, getVisualSlotOrder } from '../../shared/stage-layout';
 import type { AppSettings, Channel, LayoutPreset, LiveRoomStatus } from '../../shared/types';
 import { ConfirmDialog } from './ConfirmDialog';
 import { LayoutGlyph } from './LayoutGlyph';
@@ -68,10 +68,7 @@ function PresetPanel({
   const [error, setError] = useState('');
   const presets = settings.layoutPresets ?? [];
   const saving = view.type === 'save';
-  const count = getVisibleSlotCount(settings);
-  const main = resolveStageMainSlotIndex(settings);
-  const order = settings.layout === 'stage' ? [main, ...syncStageDockOrder(stageDockOrder, count, main)]
-    : Array.from({ length: count }, (_, i) => i);
+  const order = getVisualSlotOrder(settings, stageDockOrder);
   const rooms = order.map((i) => settings.panes[i]).filter((p) => p?.url).map((p) => p.title);
   const layoutName = LAYOUT_CONFIGS[settings.layout].label;
   const emptyHint = !rooms.length ? '请先打开至少一个直播间或网页' : '';
@@ -243,7 +240,9 @@ function PresetPanel({
               const summary = summarizeLayoutPreset(preset, channels, liveStatuses);
               const preview = summary.stageMainTitle
                 ? `主屏 ${summary.stageMainTitle} · ${getVisibleSlotCount(preset) - 1} 副屏`
-                : summary.titles.join(' · ');
+                : preset.layout === 'custom'
+                  ? `自定义 · ${summary.roomCount} 个画面${summary.titles.length > 0 ? `（${summary.titles.slice(0, 3).join(' · ')}${summary.titles.length > 3 ? '…' : ''}）` : ''}`
+                  : summary.titles.join(' · ');
               return (
                 <div className={`preset-card ${current ? 'is-current' : ''}`} key={id}>
                   {view.type === 'rename' && view.id === id ? editor : (

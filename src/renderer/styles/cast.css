@@ -376,6 +376,8 @@
 .cast-pill-group {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 3px;
   padding: 2px;
   border-radius: var(--r-sm);
