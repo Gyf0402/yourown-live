@@ -84,8 +84,8 @@ interface SplitGridProps {
   getPaneNavigationGeneration: (slotIndex: number) => number;
   registerPaneLiveSnapshotReader?: (
     slotIndex: number,
-    reader: (() => LivePaneUrlSnapshot | null) | null
-  ) => void;
+    reader: () => LivePaneUrlSnapshot | null
+  ) => () => void;
   getPaneLiveSnapshots?: (slots?: ReadonlyArray<number>) => Partial<Record<number, LivePaneUrlSnapshot>>;
   onChangeSplitRatios: (ratios: SplitRatios) => void;
   onUpdateCustomSplitRatio?: (splitId: string, ratio: number) => void;

@@ -496,6 +496,127 @@ test('切回单屏时保留页内导航后的地址，跨房不误绑原收藏�
   // 4) 异常/非 HTTP(S) URL 校验失败时回退原 pane
   const invalidRes = applyLiveSnapshotToPane(liveDual.panes[1], { url: 'chrome-error://chromewebdata/' }, channels);
   assert.equal(invalidRes, liveDual.panes[1]);
+
+  // 5) 小红书同房迁移：仅接受唯一非空 xsec_token 升级，拒绝缺参/空值/空白/畸形重复覆盖原有效 token
+  const xhsSigned = {
+    slotIndex: 1,
+    channelId: 'ch-xhs',
+    url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=keepme',
+    platform: 'xiaohongshu',
+    title: '小红书主播',
+    muted: false,
+    mode: 'full',
+  };
+  for (const unsafeUrl of [
+    'https://www.xiaohongshu.com/livestream/5705123456789012',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=%20',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=+',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123&xsec_token=',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=&xsec_token=fresh123',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=tokA&xsec_token=tokB',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?XSEC_TOKEN=fresh123',
+    'https://www.xiaohongshu.com/livestream/5705123456789012#?xsec_token=fresh123',
+  ]) {
+    assert.equal(
+      applyLiveSnapshotToPane(xhsSigned, { url: unsafeUrl }, channels),
+      xhsSigned,
+      `旧链接带有效 xsec_token 时不应被 ${unsafeUrl} 覆盖`
+    );
+  }
+  const xhsRefreshed = applyLiveSnapshotToPane(
+    xhsSigned,
+    { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123' },
+    channels
+  );
+  assert.equal(xhsRefreshed.url, 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123');
+  assert.equal(xhsRefreshed.channelId, 'ch-xhs');
+
+  // 旧链接含混合重复参数（仍含有效 token）时，同样不被缺参或空值降级，但允许升级为干净新 token
+  for (const mixedOldUrl of [
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=keepme&xsec_token=',
+    'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=&xsec_token=keepme',
+  ]) {
+    const xhsMixed = { ...xhsSigned, url: mixedOldUrl };
+    assert.equal(
+      applyLiveSnapshotToPane(xhsMixed, { url: 'https://www.xiaohongshu.com/livestream/5705123456789012' }, channels),
+      xhsMixed
+    );
+    assert.equal(
+      applyLiveSnapshotToPane(xhsMixed, { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=' }, channels),
+      xhsMixed
+    );
+    const upgradedMixed = applyLiveSnapshotToPane(
+      xhsMixed,
+      { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=clean456' },
+      channels
+    );
+    assert.equal(upgradedMixed.url, 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=clean456');
+  }
+
+  // 旧链接省略协议但含非空 token 时，同样受空值保护
+  const xhsSchemelessSigned = { ...xhsSigned, url: 'www.xiaohongshu.com/livestream/5705123456789012?xsec_token=keepme' };
+  assert.equal(
+    applyLiveSnapshotToPane(xhsSchemelessSigned, { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=' }, channels),
+    xhsSchemelessSigned
+  );
+
+  // 同房 URL 末尾标点与自定义端口原样保留，不因分享文本清洗截断 token 或改写协议
+  const xhsTrailingDot = { ...xhsSigned, url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=abc.' };
+  assert.equal(
+    applyLiveSnapshotToPane(xhsTrailingDot, { url: xhsTrailingDot.url }, channels),
+    xhsTrailingDot
+  );
+  const xhsUpgradedDot = applyLiveSnapshotToPane(
+    xhsTrailingDot,
+    { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh.' },
+    channels
+  );
+  assert.equal(xhsUpgradedDot.url, 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh.');
+  const xhsCustomPort = { ...xhsSigned, url: 'http://www.xiaohongshu.com:8080/livestream/5705123456789012?xsec_token=old' };
+  assert.equal(
+    applyLiveSnapshotToPane(xhsCustomPort, { url: xhsCustomPort.url }, channels),
+    xhsCustomPort
+  );
+  const xhsCustomPortRefreshed = applyLiveSnapshotToPane(
+    xhsCustomPort,
+    { url: 'http://www.xiaohongshu.com:8080/livestream/5705123456789012?xsec_token=fresh' },
+    channels
+  );
+  assert.equal(xhsCustomPortRefreshed.url, 'http://www.xiaohongshu.com:8080/livestream/5705123456789012?xsec_token=fresh');
+
+  // 旧链接无 token 或为空 token：不被显式空 token 污染；无参落地页可更新；非空 token 可正常升级
+  const xhsUnsigned = { ...xhsSigned, url: 'https://www.xiaohongshu.com/livestream/5705123456789012' };
+  assert.equal(
+    applyLiveSnapshotToPane(xhsUnsigned, { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=' }, channels),
+    xhsUnsigned
+  );
+  const xhsUnsignedAlias = applyLiveSnapshotToPane(
+    xhsUnsigned,
+    { url: 'https://www.xiaohongshu.com/livestream/alias1/5705123456789012?xsec_source=pc_live' },
+    channels
+  );
+  assert.equal(xhsUnsignedAlias.url, 'https://www.xiaohongshu.com/livestream/alias1/5705123456789012?xsec_source=pc_live');
+  const xhsUpgraded = applyLiveSnapshotToPane(
+    xhsUnsigned,
+    { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123' },
+    channels
+  );
+  assert.equal(xhsUpgraded.url, 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123');
+  assert.equal(xhsUpgraded.channelId, 'ch-xhs');
+  const xhsEmptyOld = { ...xhsSigned, url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=' };
+  const xhsEmptyUpgraded = applyLiveSnapshotToPane(
+    xhsEmptyOld,
+    { url: 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123' },
+    channels
+  );
+  assert.equal(xhsEmptyUpgraded.url, 'https://www.xiaohongshu.com/livestream/5705123456789012?xsec_token=fresh123');
+  assert.equal(xhsEmptyUpgraded.channelId, 'ch-xhs');
+
+  // 原 settings 对象保持不可变
+  assert.equal(liveDual.panes[0].url, 'https://live.bilibili.com/3001');
+  assert.equal(liveDual.panes[1].url, 'https://live.bilibili.com/3002');
+  assert.equal(liveDual.panes[1].channelId, 'ch-3002');
 });
 
 function loadLivePaneModule(hooks, fakeWindow) {
@@ -784,31 +905,46 @@ function makeLivePaneTestProps(overrides) {
 test('回归：直播网页模式与自由网页模式在右侧窗格页内跳转后切单屏保留新地址，且切回双屏保留原首槽', () => {
   const scenarios = [
     {
-      label: '直播网页模式（真实直播域名）',
+      label: '直播网页模式（真实直播域名 · did-navigate）',
       platform: 'bilibili',
       mode: 'full',
+      navEvent: 'did-navigate',
       leftUrl: 'https://live.bilibili.com/3001',
       rightEntryUrl: 'https://live.bilibili.com/3002',
       rightNavigatedUrl: 'https://live.bilibili.com/3999',
       rightNavigatedTitle: '直播间 3999',
     },
     {
-      label: '直播网页模式（本地模拟页面）',
+      label: '直播网页模式（本地模拟页面 · did-navigate-in-page + getURL 不可用回退）',
       platform: 'bilibili',
       mode: 'full',
+      navEvent: 'did-navigate-in-page',
+      fallbackOnly: true,
       leftUrl: 'http://127.0.0.1:41234/3001',
       rightEntryUrl: 'http://127.0.0.1:41234/3002',
       rightNavigatedUrl: 'http://127.0.0.1:41234/3999',
       rightNavigatedTitle: '本地直播页 3999',
     },
     {
-      label: '自由网页模式（本地模拟页面）',
+      label: '自由网页模式（本地模拟页面 · did-navigate）',
       platform: 'web',
       mode: 'pure',
+      navEvent: 'did-navigate',
       leftUrl: 'http://127.0.0.1:41234/3001',
       rightEntryUrl: 'http://127.0.0.1:41234/3002',
       rightNavigatedUrl: 'http://127.0.0.1:41234/3999',
       rightNavigatedTitle: '自由网页 3999',
+    },
+    {
+      label: '自由网页模式（本地模拟页面 · did-navigate-in-page + getURL 不可用回退）',
+      platform: 'web',
+      mode: 'pure',
+      navEvent: 'did-navigate-in-page',
+      fallbackOnly: true,
+      leftUrl: 'http://127.0.0.1:41234/3001',
+      rightEntryUrl: 'http://127.0.0.1:41234/3002',
+      rightNavigatedUrl: 'http://127.0.0.1:41234/3999',
+      rightNavigatedTitle: '自由网页 SPA 3999',
     },
   ];
 
@@ -896,9 +1032,14 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
     const navGens = [1, 1, 1, 1];
     let activeSlotIndex = 0;
     const readers = new Map();
+    const disposeCalls = new Map();
     const registerReader = (slotIndex, reader) => {
-      if (reader) readers.set(slotIndex, reader);
-      else readers.delete(slotIndex);
+      readers.set(slotIndex, reader);
+      disposeCalls.set(reader, 0);
+      return () => {
+        disposeCalls.set(reader, (disposeCalls.get(reader) ?? 0) + 1);
+        if (readers.get(slotIndex) === reader) readers.delete(slotIndex);
+      };
     };
 
     const slot0 = createSlotHarness(fakeWindow);
@@ -932,12 +1073,21 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
     // 2) 点击右侧窗格 WebView 并通过页内链接跳转到 /3999
     slot1.getWebview().emit('focus');
     assert.equal(activeSlotIndex, 1, `${sc.label}: focus 应选中右侧窗格`);
-    slot1.getWebview().setUrl(sc.rightNavigatedUrl, sc.rightNavigatedTitle);
-    slot1.getWebview().emit('did-navigate', { url: sc.rightNavigatedUrl, isMainFrame: true });
-    renderSlot(slot1, 1);
-    assert.equal(slot1.getWebview().getURL(), sc.rightNavigatedUrl, sc.label);
+    if (sc.fallbackOnly) {
+      // 模拟 guest.getURL() 暂不可用（返回 about:blank），强制验证 LivePane 真实导航监听器写入的 liveGuestUrlRef / webCurrentUrl
+      slot1.getWebview().setUrl('about:blank', sc.rightNavigatedTitle);
+      slot1.getWebview().emit(sc.navEvent, { url: sc.rightNavigatedUrl, isMainFrame: true });
+      renderSlot(slot1, 1);
+      assert.equal(slot1.getWebview().getURL(), 'about:blank', sc.label);
+    } else {
+      slot1.getWebview().setUrl(sc.rightNavigatedUrl, sc.rightNavigatedTitle);
+      slot1.getWebview().emit(sc.navEvent, { url: sc.rightNavigatedUrl, isMainFrame: true });
+      renderSlot(slot1, 1);
+      assert.equal(slot1.getWebview().getURL(), sc.rightNavigatedUrl, sc.label);
+    }
 
     // 3) 点击顶栏「单屏」：读取当前主框架快照并执行布局切换
+    const prevSettingsRef = settings;
     const targetSlot = resolveSingleLayoutTargetSlot(settings, { activeSlotIndex });
     assert.equal(targetSlot, 1, sc.label);
     const slotLiveSnapshots = {
@@ -953,10 +1103,18 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
     activeSlotIndex = toSingle.nextActiveSlot;
     navGens[1] += 1;
     navGens[0] += 1;
+    assert.equal(prevSettingsRef.panes[1].url, sc.rightEntryUrl, `${sc.label}: 原 settings 保持不可变`);
 
-    // 槽 1 卸载，槽 0 按迁移后的 pane 重建 WebView
+    // 槽 1 卸载，槽 0 按迁移后的 pane 重建 WebView；同时验证旧 cleanup 确实执行且不会误删新注册的 reader
+    const staleReader = readers.get(1);
+    const replacementReader = () => ({ url: sc.rightNavigatedUrl });
+    const disposeReplacement = registerReader(1, replacementReader);
     slot1.unmount();
-    assert.equal(readers.has(1), false, `${sc.label}: 卸载槽 1 应注销快照读取器`);
+    assert.notEqual(staleReader, replacementReader);
+    assert.equal(disposeCalls.get(staleReader), 1, `${sc.label}: 卸载槽 1 应实际执行旧 reader disposer`);
+    assert.equal(readers.get(1), replacementReader, `${sc.label}: 旧 reader cleanup 不应误删新注册 reader`);
+    disposeReplacement();
+    assert.equal(readers.has(1), false, `${sc.label}: 注销新 reader 后槽 1 应清空`);
     const singleRender = renderSlot(slot0, 0);
     const singleWebviewEls = collectElements(singleRender.tree, (el) => el.type === 'webview');
     assert.equal(singleWebviewEls.length, 1, sc.label);
@@ -995,6 +1153,153 @@ test('回归：直播网页模式与自由网页模式在右侧窗格页内跳�
 
     slot0.unmount();
     slot1.unmount();
+    assert.equal(readers.size, 0, `${sc.label}: 卸载未替换槽位后应清空全部快照读取器`);
+  }
+});
+
+test('回归：自由网页忽略子框架导航与 about:blank 回写，直播网页 SPA 跳转清空滞后旧标题', () => {
+  const makeEnv = () => {
+    const timers = new Map();
+    let nextTimerId = 1;
+    const fakeWindow = {
+      setTimeout: (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      livehub: {
+        wakeWebview: () => Promise.resolve(),
+        registerFreeWebContents: () => Promise.resolve(),
+      },
+    };
+    const flushTimers = () => {
+      for (const [id, fn] of [...timers.entries()]) {
+        timers.delete(id);
+        fn();
+      }
+    };
+    const readers = new Map();
+    const registerReader = (slotIndex, reader) => {
+      readers.set(slotIndex, reader);
+      return () => {
+        if (readers.get(slotIndex) === reader) readers.delete(slotIndex);
+      };
+    };
+    return { fakeWindow, flushTimers, readers, registerReader };
+  };
+
+  // 1) 自由网页：主框架 did-navigate-in-page 后收到子框架导航（isMainFrame=false）不得污染快照
+  {
+    const { fakeWindow, flushTimers, readers, registerReader } = makeEnv();
+    const pane = {
+      slotIndex: 1,
+      channelId: 'fav-web',
+      url: 'http://127.0.0.1:41234/3002',
+      platform: 'web',
+      title: '自由网页 3002',
+      muted: true,
+      mode: 'pure',
+      volume: 1,
+      webUserAgentMode: 'desktop',
+    };
+    const slot = createSlotHarness(fakeWindow);
+    const render = () => slot.render(makeLivePaneTestProps({ pane, registerPaneLiveSnapshotReader: registerReader }));
+    render();
+    flushTimers();
+    render();
+    slot.getWebview().emit('dom-ready');
+    render();
+
+    slot.getWebview().setUrl('about:blank', '自由网页 3999');
+    slot.getWebview().emit('did-navigate-in-page', { url: 'http://127.0.0.1:41234/3999', isMainFrame: true });
+    render();
+    slot.getWebview().emit('did-navigate-in-page', { url: 'https://ads.example.com/iframe', isMainFrame: false });
+    render();
+    assert.equal(readers.get(1)?.()?.url, 'http://127.0.0.1:41234/3999');
+    slot.unmount();
+    assert.equal(readers.size, 0);
+  }
+
+  // 2) 自由网页：did-navigate 后同步 syncFreeWebNav 与 did-stop-loading 时 getURL 为 about:blank 不得覆盖已记录新地址
+  {
+    const { fakeWindow, flushTimers, readers, registerReader } = makeEnv();
+    const pane = {
+      slotIndex: 1,
+      channelId: 'fav-web',
+      url: 'http://127.0.0.1:41234/3002',
+      platform: 'web',
+      title: '自由网页 3002',
+      muted: true,
+      mode: 'pure',
+      volume: 1,
+      webUserAgentMode: 'desktop',
+    };
+    const slot = createSlotHarness(fakeWindow);
+    const render = () => slot.render(makeLivePaneTestProps({ pane, registerPaneLiveSnapshotReader: registerReader }));
+    render();
+    flushTimers();
+    render();
+    slot.getWebview().emit('dom-ready');
+    render();
+
+    slot.getWebview().setUrl('about:blank', '自由网页 3999');
+    slot.getWebview().emit('did-navigate', { url: 'http://127.0.0.1:41234/3999', isMainFrame: true });
+    render();
+    slot.getWebview().emit('did-stop-loading');
+    render();
+    assert.equal(readers.get(1)?.()?.url, 'http://127.0.0.1:41234/3999');
+    slot.unmount();
+    assert.equal(readers.size, 0);
+  }
+
+  // 3) 直播网页模式：非直播间 SPA 跳转清空 liveGuestTitleRef，且在新标题更新前不回填滞后的旧 getTitle
+  {
+    const { fakeWindow, flushTimers, readers, registerReader } = makeEnv();
+    const pane = {
+      slotIndex: 1,
+      channelId: 'fav-live',
+      url: 'http://127.0.0.1:41234/3002',
+      platform: 'bilibili',
+      title: '旧直播页收藏 3002',
+      muted: true,
+      mode: 'full',
+      volume: 1,
+      webUserAgentMode: 'desktop',
+    };
+    const slot = createSlotHarness(fakeWindow);
+    const render = () => slot.render(makeLivePaneTestProps({ pane, registerPaneLiveSnapshotReader: registerReader }));
+    render();
+    flushTimers();
+    render();
+    slot.getWebview().emit('dom-ready');
+    render();
+
+    slot.getWebview().emit('ipc-message', {
+      channel: 'livehub:meta',
+      args: [{ url: 'http://127.0.0.1:41234/3002', title: '旧页面标题 3002' }],
+    });
+    // SPA 跳至非直播间 /3999，此时 getURL 暂为 about:blank 且 getTitle 仍滞留旧标题
+    slot.getWebview().setUrl('about:blank', '旧页面标题 3002');
+    slot.getWebview().emit('did-navigate-in-page', { url: 'http://127.0.0.1:41234/3999', isMainFrame: true });
+    render();
+    const staleSnap = readers.get(1)?.();
+    assert.equal(staleSnap?.url, 'http://127.0.0.1:41234/3999');
+    assert.equal(staleSnap?.title, null);
+    const migrated = applyLiveSnapshotToPane(pane, staleSnap, []);
+    assert.equal(migrated.url, 'http://127.0.0.1:41234/3999');
+    assert.notEqual(migrated.title, '旧页面标题 3002');
+
+    // 新页面随后更新 document.title 后应正常读取新标题
+    slot.getWebview().setUrl('http://127.0.0.1:41234/3999', '新页面标题 3999');
+    const freshSnap = readers.get(1)?.();
+    assert.equal(freshSnap?.title, '新页面标题 3999');
+    slot.unmount();
+    assert.equal(readers.size, 0);
   }
 });
 
