@@ -2736,6 +2736,12 @@ export function mergeWatchStatsStores(
   return merged;
 }
 
+export function escapeCsvCell(value: string): string {
+  // 主播名来自平台，CSV 双引号本身无法阻止表格软件将名称识别为公式。
+  const text = /^\s*[=+@-]/.test(value) ? `'${value}` : value;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
 export function formatWatchDuration(
   rawSeconds: number,
   style: 'full' | 'compact' | 'badge' = 'full'

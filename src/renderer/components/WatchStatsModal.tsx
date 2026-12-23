@@ -1,18 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+/**
+ * WatchStatsModal — 看播数据统计看板
+ *
+ * Layout and interaction structure adapted from "弧线 · 电台数据台" (site-arc)
+ * by 天鹅 UI / Swan UI (MIT License), re-themed for YourOwn Live's graphite-indigo
+ * design system with full light/dark support and live-streaming analytics.
+ */
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Award,
-  BarChart3,
   BookmarkPlus,
-  Clock,
   Download,
-  Flame,
-  Headphones,
-  Layers,
   Play,
   Search,
-  ShieldCheck,
-  Sparkles,
   Trash2,
   TrendingDown,
   TrendingUp,
@@ -21,7 +20,6 @@ import {
 } from 'lucide-react';
 import {
   PLATFORMS,
-  PLATFORM_LIST,
   createUniqueChannelId,
   getChannelPlatformMeta,
   getFallbackGroup,
@@ -40,6 +38,7 @@ import {
   WATCH_STATS_BACKUP_SCHEMA,
   buildWatchStatsReport,
   createWatchReportCache,
+  escapeCsvCell,
   formatRelativeWatchTime,
   formatWatchDuration,
   validateWatchStatsBackup,
@@ -72,18 +71,27 @@ interface PendingImportState {
   existingTotalSec: number;
 }
 
-const PERIOD_OPTIONS: Array<{ id: WatchStatsPeriod; label: string }> = [
-  { id: 'today', label: '今日' },
-  { id: '7d', label: '近 7 天' },
-  { id: '30d', label: '近 30 天' },
-  { id: 'all', label: '全部累计' },
+type TrendMetric = 'stream' | 'wallClock';
+type StreamerStatusFilter = 'all' | 'live' | 'bookmarked';
+
+const PERIOD_OPTIONS: Array<{ id: WatchStatsPeriod; label: string; shortLabel: string }> = [
+  { id: 'today', label: '今日', shortLabel: '今日' },
+  { id: '7d', label: '近 7 天', shortLabel: '7 天' },
+  { id: '30d', label: '近 30 天', shortLabel: '30 天' },
+  { id: 'all', label: '全部累计', shortLabel: '全部' },
 ];
 
 const SORT_OPTIONS: Array<{ id: WatchLeaderboardSort; label: string }> = [
   { id: 'duration', label: '按总时长' },
-  { id: 'unmuted', label: '按有声主听' },
-  { id: 'recent', label: '按最近观看' },
-  { id: 'sessions', label: '按观看场次' },
+  { id: 'unmuted', label: '按主听' },
+  { id: 'recent', label: '按最近' },
+  { id: 'sessions', label: '按场次' },
+];
+
+const STATUS_FILTER_OPTIONS: Array<{ id: StreamerStatusFilter; label: string }> = [
+  { id: 'all', label: '全部状态' },
+  { id: 'live', label: '直播中' },
+  { id: 'bookmarked', label: '已收藏' },
 ];
 
 const FOCUSABLE_SELECTOR =
@@ -102,14 +110,18 @@ export function WatchStatsModal({
   const [period, setPeriod] = useState<WatchStatsPeriod>('all');
   const [sortBy, setSortBy] = useState<WatchLeaderboardSort>('duration');
   const [platformFilter, setPlatformFilter] = useState<PlatformId | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<StreamerStatusFilter>('all');
+  const [trendMetric, setTrendMetric] = useState<TrendMetric>('stream');
   const [searchQuery, setSearchQuery] = useState('');
   const [tickVersion, setTickVersion] = useState(0);
-  const [hoveredBar, setHoveredBar] = useState<WatchTrendBar | null>(null);
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [exportedReportNote, setExportedReportNote] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [pendingDeleteItem, setPendingDeleteItem] = useState<StreamerLeaderboardItem | null>(null);
   const [pendingImport, setPendingImport] = useState<PendingImportState | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
+  const chartGradientId = useId();
   const modalRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -177,8 +189,8 @@ export function WatchStatsModal({
   }, []);
 
   useEffect(() => {
-    setHoveredBar(null);
-  }, [period]);
+    setHoveredIndex(null);
+  }, [period, platformFilter, trendMetric]);
 
   const showToast = useCallback((text: string, isError = false) => {
     if (toastTimerRef.current !== null) {
@@ -237,17 +249,106 @@ export function WatchStatsModal({
     tickVersion,
   ]);
 
-  const maxBarSeconds = useMemo(() => {
-    return report.trendBars.reduce((m, b) => (b.seconds > m ? b.seconds : m), 0);
-  }, [report.trendBars]);
+  const filteredLeaderboard = useMemo(() => {
+    if (statusFilter === 'all') return report.leaderboard;
+    if (statusFilter === 'live') {
+      return report.leaderboard.filter(
+        (item) => item.liveState === 'live' || item.isCurrentlyWatching
+      );
+    }
+    return report.leaderboard.filter((item) => item.isBookmarked);
+  }, [report.leaderboard, statusFilter]);
 
-  const avgBarSeconds = useMemo(() => {
-    if (report.trendBars.length === 0) return 0;
-    const nonZero = report.trendBars.filter((b) => b.seconds > 0);
-    if (nonZero.length === 0) return 0;
-    const sum = report.trendBars.reduce((acc, b) => acc + b.seconds, 0);
-    return sum / report.trendBars.length;
-  }, [report.trendBars]);
+  const isPlatformFilteredDaily =
+    platformFilter !== 'all' && report.trendGranularity === 'daily';
+
+  const chartSeries = useMemo(() => {
+    return report.trendBars.map((bar: WatchTrendBar) => {
+      let value: number;
+      if (isPlatformFilteredDaily) {
+        value = Math.round(bar.byPlatform[platformFilter] ?? 0);
+      } else if (trendMetric === 'wallClock') {
+        value = Math.round(bar.wallClockSeconds);
+      } else {
+        value = Math.round(bar.seconds);
+      }
+      return {
+        bar,
+        value,
+      };
+    });
+  }, [report.trendBars, isPlatformFilteredDaily, platformFilter, trendMetric]);
+
+  const chartMetrics = useMemo(() => {
+    const values = chartSeries.map((pt) => pt.value);
+    const maxVal = values.reduce((m, v) => (v > m ? v : m), 0);
+    const sumVal = values.reduce((a, v) => a + v, 0);
+    const avgVal = values.length > 0 ? sumVal / values.length : 0;
+    const w = 640;
+    const h = 214;
+    const padX = 16;
+    const padTop = 20;
+    const padBottom = 30;
+    const plotW = w - padX * 2;
+    const plotH = h - padTop - padBottom;
+    const scaleMax = maxVal > 0 ? maxVal * 1.12 : 1;
+
+    const coords = chartSeries.map((pt, idx) => {
+      const ratioX = chartSeries.length > 1 ? idx / (chartSeries.length - 1) : 0.5;
+      const x = padX + ratioX * plotW;
+      const y = maxVal > 0 ? padTop + (1 - pt.value / scaleMax) * plotH : padTop + plotH;
+      return { x, y, value: pt.value, bar: pt.bar };
+    });
+
+    const linePath =
+      coords.length > 0
+        ? coords
+            .map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+            .join(' ')
+        : '';
+
+    const baseY = padTop + plotH;
+    const areaPath =
+      coords.length > 1
+        ? `${linePath} L${coords[coords.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L${coords[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`
+        : '';
+
+    const avgY =
+      maxVal > 0 && avgVal > 0 ? padTop + (1 - avgVal / scaleMax) * plotH : null;
+
+    const gridLines = [0, 1, 2, 3].map((i) => padTop + (i / 3) * plotH);
+    const labelStep =
+      coords.length <= 8 ? 1 : coords.length <= 16 ? 2 : coords.length <= 24 ? 4 : 5;
+
+    return {
+      w,
+      h,
+      padX,
+      padTop,
+      padBottom,
+      baseY,
+      maxVal,
+      avgVal,
+      avgY,
+      coords,
+      linePath,
+      areaPath,
+      gridLines,
+      labelStep,
+    };
+  }, [chartSeries]);
+
+  const hoveredPoint =
+    hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < chartMetrics.coords.length
+      ? chartMetrics.coords[hoveredIndex]
+      : null;
+
+  const activeStrokeColor = useMemo(() => {
+    if (isPlatformFilteredDaily) {
+      return PLATFORMS[platformFilter].color;
+    }
+    return trendMetric === 'wallClock' ? 'var(--ws-mint)' : 'var(--ws-accent)';
+  }, [isPlatformFilteredDaily, platformFilter, trendMetric]);
 
   const maxHourlySeconds = useMemo(() => {
     return report.hourlySeconds.reduce((m, s) => (s > m ? s : m), 0);
@@ -336,6 +437,61 @@ export function WatchStatsModal({
     showToast(`已将「${item.displayName}」加入收藏（${matchedGroup}）`);
   };
 
+  const handleExportCsvReport = () => {
+    watchStatsTracker.flushNow();
+    if (filteredLeaderboard.length === 0) {
+      showToast('当前筛选范围内暂无可导出的主播记录', true);
+      return;
+    }
+    const header = [
+      '排名',
+      '主播',
+      '平台',
+      '房间号',
+      '观看时长',
+      '观看秒数',
+      '占比(%)',
+      '主听占比(%)',
+      '观看场次',
+      '活跃天数',
+      '收藏状态',
+    ].join(',');
+    const rows = filteredLeaderboard.map((item, idx) =>
+      [
+        idx + 1,
+        escapeCsvCell(item.displayName),
+        escapeCsvCell(getChannelPlatformMeta(item.platform).shortName),
+        escapeCsvCell(item.roomId),
+        escapeCsvCell(formatWatchDuration(item.periodSeconds, 'full')),
+        Math.round(item.periodSeconds),
+        item.sharePct,
+        item.audioFocusPct,
+        item.sessionCount,
+        item.activeDaysInPeriod,
+        escapeCsvCell(item.isBookmarked ? '已收藏' : '临时观看'),
+      ].join(',')
+    );
+    const blob = new Blob([`\ufeff${[header, ...rows].join('\n')}`], {
+      type: 'text/csv;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const dateTag = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `yourown-live-report-${period}-${dateTag}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+
+    const periodLabel = PERIOD_OPTIONS.find((p) => p.id === period)?.label ?? period;
+    const scopeLabel =
+      platformFilter === 'all' ? '全部平台' : PLATFORMS[platformFilter].shortName;
+    const summary = `已汇总「${periodLabel} · ${scopeLabel}」共 ${filteredLeaderboard.length} 位主播的看播报表 (CSV)。`;
+    setExportedReportNote(summary);
+    showToast(`已生成并下载 CSV 报表（${filteredLeaderboard.length} 条记录）`);
+  };
+
   const handleExportStats = () => {
     watchStatsTracker.flushNow();
     const store = watchStatsTracker.getStore();
@@ -350,9 +506,13 @@ export function WatchStatsModal({
     const dateTag = new Date().toISOString().slice(0, 10);
     a.href = url;
     a.download = `yourown-live-watch-stats-${dateTag}.json`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
-    showToast(`已导出 ${Object.keys(store.streamers).length} 位主播的观看统计记录`);
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+    const count = Object.keys(store.streamers).length;
+    setExportedReportNote(`已生成完整 JSON 本地备份，包含 ${count} 位主播的全部历史数据。`);
+    showToast(`已导出 ${count} 位主播的完整 JSON 备份`);
   };
 
   const handleImportStats = async (file: File) => {
@@ -395,711 +555,863 @@ export function WatchStatsModal({
 
   const periodCompareLabel =
     period === 'today' ? '较昨日' : period === '7d' ? '较前 7 天' : period === '30d' ? '较前 30 天' : '';
+  const currentPeriodOption = PERIOD_OPTIONS.find((p) => p.id === period) ?? PERIOD_OPTIONS[3];
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) || platformFilter !== 'all' || statusFilter !== 'all';
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop ws-backdrop" onClick={onClose}>
       <div
         ref={modalRef}
         className="modal-card watch-stats-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="观看时长统计"
+        aria-label="数据统计"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="ws-header">
-          <div className="ws-title-group">
-            <span className="ws-title-icon" aria-hidden="true">
-              <BarChart3 size={17} />
-            </span>
-            <div>
-              <div className="ws-title-row">
-                <h2 className="modal-title">观看统计 · 主播陪伴报告</h2>
-                <span
-                  className="ws-privacy-chip"
-                  title="所有观看统计 100% 存储在本地电脑，绝不上传任何服务器"
-                >
-                  <ShieldCheck size={11} />
-                  <span>本地存储</span>
-                </span>
-              </div>
-              <div className="ws-subtitle">
-                精准记录真实在播时长 · 自动排除未开播、暂停与老板键隐藏时段
-              </div>
-            </div>
-          </div>
-
-          <div className="ws-header-right">
-            <div className="ws-period-tabs" role="tablist" aria-label="统计周期">
-              {PERIOD_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={period === opt.id}
-                  className={`ws-period-btn ${period === opt.id ? 'active' : ''}`}
-                  onClick={() => setPeriod(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <button
-              ref={closeBtnRef}
-              type="button"
-              className="mini-btn ws-close-btn"
-              onClick={onClose}
-              title="关闭 (Esc)"
-              aria-label="关闭观看统计弹窗"
-            >
-              <X size={16} />
-            </button>
-          </div>
-        </div>
-
-        {readError && (
-          <div className="ws-error-banner" role="alert">
-            <AlertTriangle size={14} />
-            <span>
-              历史统计文件读取异常（{readError}）。为保护原有历史数据，自动覆盖已暂停；待文件解除占用后将自动合并恢复。
-            </span>
-          </div>
-        )}
-
-        {activeLiveItems.length > 0 && (
-          <div className="ws-live-banner">
-            <span className="live-dot live" />
-            <span className="ws-live-banner-label">
-              正在观看 {activeLiveItems.length} 路直播：
-            </span>
-            <div className="ws-live-chips">
-              {activeLiveItems.map((a) => {
-                const meta = PLATFORMS[a.platform];
-                return (
+        <div className="ws-app">
+          {/* Main Dashboard Area */}
+          <main className="ws-main">
+            <header className="ws-topbar">
+              <div className="ws-topbar-copy">
+                <div className="ws-title-row">
+                  <svg className="ws-arc-mark" viewBox="0 0 28 28" aria-hidden="true">
+                    <path
+                      d="M4 21c2-11 7-16 10-16s8 5 10 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.1"
+                      strokeLinecap="round"
+                    />
+                    <path
+                      d="M8.5 21c1.7-6 3.6-9 5.5-9s3.8 3 5.5 9"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.35"
+                      opacity="0.58"
+                      strokeLinecap="round"
+                    />
+                    <circle cx="14" cy="21" r="2.2" fill="currentColor" />
+                  </svg>
+                  <h2 className="ws-hero-title">数据统计</h2>
                   <span
-                    key={a.key}
-                    className="ws-live-chip"
-                    style={{ color: meta.color, background: meta.bgTint }}
+                    className="ws-privacy-badge"
+                    title="所有观看统计 100% 存储在本地电脑，绝不上传任何服务器"
                   >
-                    <strong>{meta.shortName}</strong>
-                    <span>{a.name}</span>
-                    {a.sessionSec > 0 && (
-                      <em className="ws-live-chip-time">
-                        {formatWatchDuration(a.sessionSec, 'compact')}
-                      </em>
-                    )}
+                    <i aria-hidden="true" />
+                    <span>本地存储</span>
                   </span>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        <div className="ws-kpi-grid">
-          <div className="ws-kpi-card">
-            <div className="ws-kpi-top">
-              <span className="ws-kpi-label">各路观看总时长</span>
-              <Clock size={14} className="ws-kpi-icon accent" />
-            </div>
-            <div className="ws-kpi-value">
-              {formatWatchDuration(report.streamSeconds, 'full')}
-            </div>
-            <div className="ws-kpi-sub">
-              {report.periodDeltaPct !== null ? (
-                <span
-                  className={`ws-delta-pill ${
-                    report.periodDeltaPct > 0
-                      ? 'up'
-                      : report.periodDeltaPct < 0
-                        ? 'down'
-                        : 'flat'
-                  }`}
-                >
-                  {report.periodDeltaPct >= 0 ? (
-                    <TrendingUp size={11} />
-                  ) : (
-                    <TrendingDown size={11} />
-                  )}
-                  <span>
-                    {periodCompareLabel}{' '}
-                    {report.periodDeltaPct > 0
-                      ? `+${report.periodDeltaPct}%`
-                      : `${report.periodDeltaPct}%`}
-                  </span>
-                </span>
-              ) : (
-                <span>
-                  {period === 'today'
-                    ? report.streamSeconds > 0
-                      ? '今日实时累计中'
-                      : '今日暂未开看'
-                    : `日均 ${formatWatchDuration(report.dailyAverageSeconds, 'compact')}`}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <div className="ws-kpi-card">
-            <div className="ws-kpi-top">
-              <span className="ws-kpi-label">真实陪伴 & 分屏效率</span>
-              <Layers size={14} className="ws-kpi-icon indigo" />
-            </div>
-            <div className="ws-kpi-value">
-              {formatWatchDuration(report.wallClockSeconds, 'full')}
-            </div>
-            <div className="ws-kpi-sub">
-              {report.multiScreenBonusSeconds >= 60 ? (
-                <span className="ws-bonus-tag">
-                  多屏多看 +{formatWatchDuration(report.multiScreenBonusSeconds, 'compact')} (
-                  {report.concurrencyMultiplier.toFixed(2).replace(/\.?0+$/, '')}×)
-                </span>
-              ) : (
-                <span>
-                  有声主听 {formatWatchDuration(report.unmutedSeconds, 'compact')}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <div className="ws-kpi-card">
-            <div className="ws-kpi-top">
-              <span className="ws-kpi-label">看过主播 & 连续打卡</span>
-              <Flame size={14} className="ws-kpi-icon flame" />
-            </div>
-            <div className="ws-kpi-value">
-              {report.watchedStreamerCount} <small>位主播</small>
-            </div>
-            <div className="ws-kpi-sub">
-              <span>
-                连续 <strong>{report.currentStreakDays}</strong> 天 · 最长{' '}
-                {report.longestStreakDays} 天 · 活跃 {report.activeDaysInPeriod} 天
-              </span>
-            </div>
-          </div>
-
-          <div className="ws-kpi-card">
-            <div className="ws-kpi-top">
-              <span className="ws-kpi-label">偏好平台 & 看播生物钟</span>
-              <Sparkles size={14} className="ws-kpi-icon gold" />
-            </div>
-            <div className="ws-kpi-value">
-              {topPlatform ? (
-                <span style={{ color: topPlatform.color }}>
-                  {topPlatform.shortName}{' '}
-                  <small style={{ color: 'var(--text-2)' }}>{topPlatform.sharePct}%</small>
-                </span>
-              ) : (
-                <span className="is-muted">待解锁</span>
-              )}
-            </div>
-            <div className="ws-kpi-sub">
-              <span>
-                {report.persona.label} · {report.persona.windowLabel}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div className="ws-charts-grid">
-          <div className="ws-panel-card">
-            <div className="ws-panel-head">
-              <div className="ws-panel-title">
-                {report.trendGranularity === 'hourly'
-                  ? '今日 24 小时看播分布'
-                  : period === '7d'
-                    ? '近 7 天每日观看趋势'
-                    : period === '30d'
-                      ? '近 30 天每日观看趋势'
-                      : '最近 14 天观看趋势'}
+                </div>
+                <p className="ws-intro">
+                  从每日走势、平台分布到主播主听占比，完整记录真实在播陪伴时长，自动排除未开播、暂停与老板键隐藏时段。
+                </p>
               </div>
-              <div className="ws-panel-readout">
-                {hoveredBar ? (
-                  <>
-                    <strong>{hoveredBar.fullLabel}</strong>
-                    <span> · {formatWatchDuration(hoveredBar.seconds, 'compact')}</span>
-                    {hoveredBar.seconds > hoveredBar.wallClockSeconds &&
-                      hoveredBar.wallClockSeconds > 0 && (
-                        <span className="ws-readout-sub">
-                          （陪伴 {formatWatchDuration(hoveredBar.wallClockSeconds, 'compact')}）
-                        </span>
-                      )}
-                  </>
-                ) : avgBarSeconds >= 60 ? (
-                  <span className="ws-readout-sub">
-                    {report.trendGranularity === 'hourly' ? '小时均值' : '日均'}{' '}
-                    {formatWatchDuration(avgBarSeconds, 'compact')}
-                  </span>
-                ) : (
-                  <span className="ws-readout-sub">悬停柱体查看单日详情</span>
-                )}
-              </div>
-            </div>
 
-            <div className="ws-trend-chart" onMouseLeave={() => setHoveredBar(null)}>
-              {maxBarSeconds > 0 && avgBarSeconds > 0 && (
-                <div
-                  className="ws-trend-avg-line"
-                  style={{
-                    bottom: `${Math.min(94, Math.max(8, (avgBarSeconds / maxBarSeconds) * 100))}%`,
-                  }}
-                  aria-hidden="true"
-                />
-              )}
-
-              <div className="ws-trend-bars">
-                {report.trendBars.map((bar) => {
-                  const heightPct =
-                    maxBarSeconds > 0 && bar.seconds > 0
-                      ? Math.max(6, Math.round((bar.seconds / maxBarSeconds) * 100))
-                      : 0;
-                  const platTotal = PLATFORM_LIST.reduce(
-                    (acc, p) => acc + (bar.byPlatform[p.id] ?? 0),
-                    0
-                  );
-                  const hasStacks = platTotal > 0 && report.trendGranularity === 'daily';
-
-                  return (
-                    <div
-                      key={bar.key}
-                      className={`ws-trend-col ${hoveredBar?.key === bar.key ? 'is-hovered' : ''} ${
-                        bar.isToday ? 'is-current' : ''
-                      }`}
-                      onMouseEnter={() => setHoveredBar(bar)}
+              <div className="ws-top-actions">
+                <div className="ws-range-tabs" role="group" aria-label="统计时间范围">
+                  {PERIOD_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={period === opt.id}
+                      onClick={() => setPeriod(opt.id)}
                     >
-                      <div className="ws-trend-track">
-                        {heightPct > 0 && (
-                          <div className="ws-trend-fill" style={{ height: `${heightPct}%` }}>
-                            {hasStacks
-                              ? PLATFORM_LIST.map((p) => {
-                                  const seg = bar.byPlatform[p.id] ?? 0;
-                                  if (seg <= 0) return null;
-                                  const segPct = (seg / platTotal) * 100;
-                                  return (
-                                    <span
-                                      key={p.id}
-                                      className="ws-trend-seg"
-                                      style={{
-                                        height: `${segPct}%`,
-                                        background: p.color,
-                                      }}
-                                    />
-                                  );
-                                })
-                              : null}
-                          </div>
-                        )}
-                      </div>
-                      <span className="ws-trend-label">{bar.label}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
+                      {opt.shortLabel}
+                    </button>
+                  ))}
+                </div>
 
-          <div className="ws-panel-card ws-side-panel">
-            <div className="ws-side-block">
-              <div className="ws-panel-head">
-                <div className="ws-panel-title">各平台时长占比</div>
-                <span className="ws-readout-sub">
-                  {report.streamSeconds > 0
-                    ? `共 ${report.watchedStreamerCount} 位主播`
-                    : '暂无记录'}
-                </span>
-              </div>
-
-              <div className="ws-platform-ratio-bar" aria-label="平台观看时长比例">
-                {report.streamSeconds > 0 ? (
-                  report.platformBreakdown.map((p) =>
-                    p.seconds > 0 ? (
-                      <span
-                        key={p.platform}
-                        className="ws-platform-ratio-seg"
-                        style={{
-                          width: `${p.sharePct}%`,
-                          minWidth: '3px',
-                          background: p.color,
-                        }}
-                        title={`${p.name}：${formatWatchDuration(p.seconds, 'full')} (${p.sharePct}%)`}
-                      />
-                    ) : null
-                  )
-                ) : (
-                  <span className="ws-platform-ratio-empty" />
-                )}
-              </div>
-
-              <div className="ws-platform-legend">
-                {report.platformBreakdown.map((p) => (
-                  <button
-                    key={p.platform}
-                    type="button"
-                    className={`ws-platform-legend-item ${
-                      platformFilter === p.platform ? 'active' : ''
-                    }`}
-                    onClick={() =>
-                      setPlatformFilter((cur) => (cur === p.platform ? 'all' : p.platform))
-                    }
-                    title={`点击按「${p.shortName}」筛选下方主播排行榜`}
-                  >
-                    <span className="ws-platform-dot" style={{ background: p.color }} />
-                    <span className="ws-platform-name">{p.shortName}</span>
-                    <span className="ws-platform-dur">
-                      {p.seconds > 0 ? formatWatchDuration(p.seconds, 'compact') : '0s'}
-                    </span>
-                    <span className="ws-platform-pct">{p.sharePct}%</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="ws-side-divider" />
-
-            <div className="ws-side-block">
-              <div className="ws-panel-head">
-                <div className="ws-panel-title">24h 活跃生物钟</div>
-                <span className="ws-persona-badge">{report.persona.label}</span>
-              </div>
-
-              <div className="ws-clock-strip" aria-label="24小时观看时段热力">
-                {report.hourlySeconds.map((sec, h) => {
-                  const ratio = maxHourlySeconds > 0 ? sec / maxHourlySeconds : 0;
-                  const barH = sec > 0 ? Math.max(18, Math.round(ratio * 100)) : 8;
-                  const isPeak = report.persona.peakHour === h && sec > 0;
-                  return (
-                    <div
-                      key={h}
-                      className={`ws-clock-col ${isPeak ? 'is-peak' : ''} ${
-                        sec > 0 ? 'has-val' : ''
-                      }`}
-                      title={`${String(h).padStart(2, '0')}:00 – ${String(h).padStart(2, '0')}:59 · 累计陪伴 ${formatWatchDuration(sec, 'full')}`}
-                    >
-                      <span
-                        className="ws-clock-bar"
-                        style={{
-                          height: `${barH}%`,
-                          opacity: sec > 0 ? Math.max(0.32, ratio) : undefined,
-                        }}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="ws-clock-axis">
-                <span>00:00</span>
-                <span>06:00</span>
-                <span>12:00</span>
-                <span>18:00</span>
-                <span>23:00</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="ws-leaderboard-section">
-          <div className="ws-leaderboard-toolbar">
-            <div className="ws-lb-title-wrap">
-              <Award size={15} className="ws-lb-icon" />
-              <span className="ws-lb-title">主播观看时长排行榜</span>
-              <span className="ws-lb-count">{report.leaderboard.length}</span>
-            </div>
-
-            <div className="ws-lb-controls">
-              <div className="ws-pf-pills">
                 <button
                   type="button"
-                  className={`ws-pf-pill ${platformFilter === 'all' ? 'active' : ''}`}
-                  onClick={() => setPlatformFilter('all')}
+                  className="ws-export-btn"
+                  onClick={handleExportCsvReport}
+                  title="导出当前筛选范围的看播报表 (CSV)"
                 >
-                  全部
+                  <span>导出报表</span>
+                  <span aria-hidden="true">↓</span>
                 </button>
-                {PLATFORM_LIST.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`ws-pf-pill ${platformFilter === p.id ? 'active' : ''}`}
-                    style={
-                      platformFilter === p.id
-                        ? ({ '--pf-c': p.color, '--pf-bg': p.bgTint } as React.CSSProperties)
-                        : undefined
-                    }
-                    onClick={() =>
-                      setPlatformFilter((cur) => (cur === p.id ? 'all' : p.id))
-                    }
+
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  className="ws-close-btn"
+                  onClick={onClose}
+                  title="关闭 (Esc)"
+                  aria-label="关闭数据统计弹窗"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </header>
+
+            {readError && (
+              <div className="ws-error-banner" role="alert">
+                <AlertTriangle size={14} />
+                <span>
+                  历史统计文件读取异常（{readError}）。为保护原有历史数据，自动覆盖已暂停；待文件解除占用后将自动合并恢复。
+                </span>
+              </div>
+            )}
+
+            {activeLiveItems.length > 0 && (
+              <div className="ws-live-banner">
+                <span className="live-dot live" />
+                <span className="ws-live-banner-label">
+                  正在观看 {activeLiveItems.length} 路：
+                </span>
+                <div className="ws-live-chips">
+                  {activeLiveItems.map((a) => {
+                    const meta = PLATFORMS[a.platform];
+                    return (
+                      <span
+                        key={a.key}
+                        className="ws-live-chip"
+                        style={{ color: meta.color, background: meta.bgTint }}
+                      >
+                        <strong>{meta.shortName}</strong>
+                        <span>{a.name}</span>
+                        {a.sessionSec > 0 && (
+                          <em className="ws-live-chip-time">
+                            {formatWatchDuration(a.sessionSec, 'compact')}
+                          </em>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 4-Column KPI Grid */}
+            <section className="ws-kpis" aria-label="核心看播指标">
+              <article className="ws-kpi">
+                <small>各路观看总时长</small>
+                <strong>{formatWatchDuration(report.streamSeconds, 'full')}</strong>
+                {report.periodDeltaPct !== null ? (
+                  <em className={report.periodDeltaPct < 0 ? 'down' : ''}>
+                    {report.periodDeltaPct >= 0 ? (
+                      <TrendingUp size={11} />
+                    ) : (
+                      <TrendingDown size={11} />
+                    )}
+                    <span>
+                      {periodCompareLabel}{' '}
+                      {report.periodDeltaPct > 0
+                        ? `+${report.periodDeltaPct}%`
+                        : `${report.periodDeltaPct}%`}
+                    </span>
+                  </em>
+                ) : (
+                  <em className="neutral">
+                    {period === 'today'
+                      ? report.streamSeconds > 0
+                        ? '今日实时累计中'
+                        : '今日暂未开看'
+                      : `日均 ${formatWatchDuration(report.dailyAverageSeconds, 'compact')}`}
+                  </em>
+                )}
+              </article>
+
+              <article className="ws-kpi">
+                <small>真实陪伴时长</small>
+                <strong>{formatWatchDuration(report.wallClockSeconds, 'full')}</strong>
+                {report.multiScreenBonusSeconds >= 60 ? (
+                  <em>
+                    多屏多看 +{formatWatchDuration(report.multiScreenBonusSeconds, 'compact')} (
+                    {report.concurrencyMultiplier.toFixed(2).replace(/\.?0+$/, '')}×)
+                  </em>
+                ) : (
+                  <em className="neutral">
+                    有声主听 {formatWatchDuration(report.unmutedSeconds, 'compact')}
+                  </em>
+                )}
+              </article>
+
+              <article className="ws-kpi">
+                <small>看过主播与打卡</small>
+                <strong>
+                  {report.watchedStreamerCount}
+                  <span className="ws-kpi-unit">位</span>
+                </strong>
+                <em className={report.currentStreakDays > 0 ? '' : 'neutral'}>
+                  连续 {report.currentStreakDays} 天 · 最长 {report.longestStreakDays} 天 · 活跃{' '}
+                  {report.activeDaysInPeriod} 天
+                </em>
+              </article>
+
+              <article className="ws-kpi">
+                <small>偏好平台与生物钟</small>
+                <strong>
+                  {topPlatform ? (
+                    <span className="ws-kpi-plat" style={{ color: topPlatform.color }}>
+                      {topPlatform.shortName}
+                      <span className="ws-kpi-unit">{topPlatform.sharePct}%</span>
+                    </span>
+                  ) : (
+                    <span className="ws-kpi-empty">待解锁</span>
+                  )}
+                </strong>
+                <em className="neutral">
+                  {report.persona.label} · {report.persona.windowLabel}
+                </em>
+              </article>
+            </section>
+
+            {/* Two-Column Workspace: SVG Area Trend Chart + Platform Comparison & 24h Clock */}
+            <div className="ws-workspace">
+              <section
+                className="ws-panel"
+                data-ws-section="trend"
+                aria-labelledby="ws-trend-title"
+              >
+                <div className="ws-panel-head">
+                  <div>
+                    <h3 id="ws-trend-title">
+                      {report.trendGranularity === 'hourly'
+                        ? '今日 24 小时看播走势'
+                        : period === '7d'
+                          ? '近 7 天观看趋势'
+                          : period === '30d'
+                            ? '近 30 天观看趋势'
+                            : '最近 14 天观看趋势'}
+                    </h3>
+                    <p className="ws-trend-readout">
+                      {hoveredPoint ? (
+                        <>
+                          <strong>{hoveredPoint.bar.fullLabel}</strong>
+                          <span> · {formatWatchDuration(hoveredPoint.value, 'compact')}</span>
+                          {!isPlatformFilteredDaily &&
+                            hoveredPoint.bar.seconds > hoveredPoint.bar.wallClockSeconds &&
+                            hoveredPoint.bar.wallClockSeconds > 0 && (
+                              <span>
+                                （陪伴 {formatWatchDuration(hoveredPoint.bar.wallClockSeconds, 'compact')}）
+                              </span>
+                            )}
+                        </>
+                      ) : isPlatformFilteredDaily ? (
+                        `当前按「${PLATFORMS[platformFilter].shortName}」筛选按天走势，悬停查看单日时长。`
+                      ) : chartMetrics.avgVal >= 60 ? (
+                        `${report.trendGranularity === 'hourly' ? '小时均值' : '区间日均'} ${formatWatchDuration(chartMetrics.avgVal, 'compact')} · 悬停曲线查看明细`
+                      ) : (
+                        '切换右侧平台或上方指标，查看按时段聚合的观看走势。'
+                      )}
+                    </p>
+                  </div>
+
+                  {!isPlatformFilteredDaily && report.trendGranularity === 'daily' && (
+                    <div className="ws-metric-tabs" role="group" aria-label="趋势指标">
+                      <button
+                        type="button"
+                        aria-pressed={trendMetric === 'stream'}
+                        onClick={() => setTrendMetric('stream')}
+                      >
+                        总时长
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={trendMetric === 'wallClock'}
+                        onClick={() => setTrendMetric('wallClock')}
+                      >
+                        陪伴时长
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className="ws-chart-shell"
+                  onMouseLeave={() => setHoveredIndex(null)}
+                >
+                  <svg
+                    className="ws-arc-chart"
+                    viewBox={`0 0 ${chartMetrics.w} ${chartMetrics.h}`}
+                    role="img"
+                    aria-label="观看时长趋势折线图"
                   >
-                    {p.shortName}
+                    <defs>
+                      <linearGradient id={chartGradientId} x1="0" x2="0" y1="0" y2="1">
+                        <stop offset="0%" stopColor={activeStrokeColor} stopOpacity="0.28" />
+                        <stop offset="100%" stopColor={activeStrokeColor} stopOpacity="0" />
+                      </linearGradient>
+                    </defs>
+
+                    {/* Horizontal grid lines */}
+                    {chartMetrics.gridLines.map((gy, idx) => (
+                      <line
+                        key={idx}
+                        x1={chartMetrics.padX}
+                        y1={gy}
+                        x2={chartMetrics.w - chartMetrics.padX}
+                        y2={gy}
+                        className="ws-chart-grid"
+                      />
+                    ))}
+
+                    {/* Average reference line */}
+                    {chartMetrics.avgY !== null && (
+                      <line
+                        x1={chartMetrics.padX}
+                        y1={chartMetrics.avgY}
+                        x2={chartMetrics.w - chartMetrics.padX}
+                        y2={chartMetrics.avgY}
+                        className="ws-chart-avg"
+                      />
+                    )}
+
+                    {/* Area fill & stroke line */}
+                    {chartMetrics.maxVal > 0 && chartMetrics.areaPath && (
+                      <path d={chartMetrics.areaPath} fill={`url(#${chartGradientId})`} />
+                    )}
+                    {chartMetrics.linePath && (
+                      <path
+                        d={chartMetrics.linePath}
+                        fill="none"
+                        stroke={
+                          chartMetrics.maxVal > 0 ? activeStrokeColor : 'var(--ws-line-strong)'
+                        }
+                        strokeWidth={chartMetrics.maxVal > 0 ? '2.2' : '1.4'}
+                        strokeDasharray={chartMetrics.maxVal > 0 ? undefined : '4 4'}
+                        strokeLinejoin="round"
+                        strokeLinecap="round"
+                      />
+                    )}
+
+                    {/* Hover hairline */}
+                    {hoveredPoint && (
+                      <line
+                        x1={hoveredPoint.x}
+                        y1={chartMetrics.padTop}
+                        x2={hoveredPoint.x}
+                        y2={chartMetrics.baseY}
+                        className="ws-chart-guide"
+                      />
+                    )}
+
+                    {/* Sparse anchor dots + active hovered dot */}
+                    {chartMetrics.maxVal > 0 &&
+                      chartMetrics.coords.map((pt, idx) => {
+                        const isHovered = hoveredIndex === idx;
+                        const isAnchor =
+                          pt.value > 0 &&
+                          (idx === chartMetrics.coords.length - 1 ||
+                            idx % chartMetrics.labelStep === 0);
+                        if (!isHovered && !isAnchor) return null;
+                        return (
+                          <circle
+                            key={pt.bar.key}
+                            cx={pt.x}
+                            cy={pt.y}
+                            r={isHovered ? 4.4 : 2.5}
+                            fill={activeStrokeColor}
+                            className={isHovered ? 'ws-chart-dot-active' : 'ws-chart-dot'}
+                          />
+                        );
+                      })}
+
+                    {/* X-axis tick labels (already thinned by buildWatchStatsReport) */}
+                    {chartMetrics.coords.map((pt, idx) => {
+                      if (!pt.bar.label) return null;
+                      return (
+                        <text
+                          key={`lbl-${pt.bar.key}`}
+                          x={pt.x}
+                          y={chartMetrics.h - 8}
+                          textAnchor={
+                            idx === 0
+                              ? 'start'
+                              : idx === chartMetrics.coords.length - 1
+                                ? 'end'
+                                : 'middle'
+                          }
+                          className={`ws-chart-axis-text ${pt.bar.isToday ? 'is-today' : ''}`}
+                        >
+                          {pt.bar.label}
+                        </text>
+                      );
+                    })}
+
+                    {/* Wide invisible hit columns for smooth pointer interaction */}
+                    {chartMetrics.coords.map((pt, idx) => {
+                      const prevX =
+                        idx > 0 ? (chartMetrics.coords[idx - 1].x + pt.x) / 2 : 0;
+                      const nextX =
+                        idx < chartMetrics.coords.length - 1
+                          ? (pt.x + chartMetrics.coords[idx + 1].x) / 2
+                          : chartMetrics.w;
+                      return (
+                        <rect
+                          key={`hit-${pt.bar.key}`}
+                          x={prevX}
+                          y={0}
+                          width={Math.max(4, nextX - prevX)}
+                          height={chartMetrics.h}
+                          fill="transparent"
+                          className="ws-chart-hit"
+                          onMouseEnter={() => setHoveredIndex(idx)}
+                        />
+                      );
+                    })}
+                  </svg>
+
+                  {chartMetrics.maxVal === 0 && (
+                    <div className="ws-chart-empty-hint">当前周期暂无观看走势数据</div>
+                  )}
+                </div>
+
+                <div className="ws-chart-legend">
+                  <span>
+                    <i style={{ background: activeStrokeColor }} />
+                    <span>
+                      {isPlatformFilteredDaily
+                        ? `${PLATFORMS[platformFilter].shortName} · 各路时长`
+                        : trendMetric === 'wallClock'
+                          ? '真实陪伴时长'
+                          : '各路观看总时长'}
+                    </span>
+                  </span>
+                  <span>
+                    <i style={{ background: 'var(--ws-mint)' }} />
+                    <span>{currentPeriodOption.label}</span>
+                  </span>
+                  {chartMetrics.maxVal > 0 && (
+                    <span className="ws-chart-legend-peak">
+                      峰值 {formatWatchDuration(chartMetrics.maxVal, 'compact')}
+                    </span>
+                  )}
+                </div>
+              </section>
+
+              {/* Right Panel: Platform Comparison (Arc "shows") + 24h Biological Clock */}
+              <section
+                className="ws-panel ws-shows"
+                data-ws-section="platforms"
+                aria-labelledby="ws-platforms-title"
+              >
+                <div className="ws-panel-head ws-shows-head">
+                  <div>
+                    <h3 id="ws-platforms-title">平台对比</h3>
+                    <p>点击平台可联动筛选走势与榜单</p>
+                  </div>
+                </div>
+
+                <div className="ws-show-list" role="group" aria-label="平台对比筛选">
+                  <button
+                    type="button"
+                    className="ws-show-row"
+                    aria-pressed={platformFilter === 'all'}
+                    onClick={() => setPlatformFilter('all')}
+                  >
+                    <span className="ws-show-dot is-all" />
+                    <span className="ws-show-body">
+                      <b>全部平台</b>
+                      <small>共 {report.watchedStreamerCount} 位主播</small>
+                    </span>
+                    <span className="ws-show-meta">
+                      {report.streamSeconds > 0
+                        ? formatWatchDuration(report.streamSeconds, 'compact')
+                        : '0s'}
+                    </span>
                   </button>
-                ))}
+
+                  {report.platformBreakdown.map((p) => (
+                    <button
+                      key={p.platform}
+                      type="button"
+                      className={`ws-show-row ${p.seconds === 0 ? 'is-zero' : ''}`}
+                      aria-pressed={platformFilter === p.platform}
+                      onClick={() =>
+                        setPlatformFilter((cur) => (cur === p.platform ? 'all' : p.platform))
+                      }
+                    >
+                      <span className="ws-show-dot" style={{ background: p.color }} />
+                      <span className="ws-show-body">
+                        <b>{p.shortName}</b>
+                        <small>{p.streamerCount} 位主播</small>
+                      </span>
+                      <span className="ws-show-meta">
+                        <span>{p.seconds > 0 ? formatWatchDuration(p.seconds, 'compact') : '0s'}</span>
+                        <em>{p.sharePct}%</em>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Compact 24h Active Clock preserved cleanly */}
+                <div className="ws-clock-card">
+                  <div className="ws-clock-head">
+                    <span>24h 活跃生物钟</span>
+                    <span className="ws-persona-pill">{report.persona.label}</span>
+                  </div>
+                  <div className="ws-clock-strip" aria-label="24小时观看时段分布">
+                    {report.hourlySeconds.map((sec, h) => {
+                      const ratio = maxHourlySeconds > 0 ? sec / maxHourlySeconds : 0;
+                      const barH = sec > 0 ? Math.max(18, Math.round(ratio * 100)) : 8;
+                      const isPeak = report.persona.peakHour === h && sec > 0;
+                      return (
+                        <div
+                          key={h}
+                          className={`ws-clock-col ${isPeak ? 'is-peak' : ''} ${
+                            sec > 0 ? 'has-val' : ''
+                          }`}
+                          title={`${String(h).padStart(2, '0')}:00 – ${String(h).padStart(2, '0')}:59 · 累计陪伴 ${formatWatchDuration(sec, 'full')}`}
+                        >
+                          <span
+                            className="ws-clock-bar"
+                            style={{
+                              height: `${barH}%`,
+                              opacity: sec > 0 ? Math.max(0.32, ratio) : undefined,
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="ws-clock-axis">
+                    <span>00:00</span>
+                    <span>06:00</span>
+                    <span>12:00</span>
+                    <span>18:00</span>
+                    <span>23:00</span>
+                  </div>
+                </div>
+
+                {exportedReportNote && (
+                  <div className="ws-report-box" role="status">
+                    <b>报表已准备好</b>
+                    <p>{exportedReportNote}</p>
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* Bottom Panel: Streamer Performance Table (Arc "episodes") */}
+            <section
+              className="ws-panel ws-episodes"
+              data-ws-section="streamers"
+              aria-labelledby="ws-streamers-title"
+            >
+              <div className="ws-panel-head ws-episodes-head">
+                <div className="ws-episodes-title-row">
+                  <h3 id="ws-streamers-title">主播观看排行</h3>
+                  <span className="ws-count-pill">{filteredLeaderboard.length}</span>
+                </div>
+
+                <div className="ws-episode-tools">
+                  <div className="ws-search-wrap">
+                    <Search size={12} className="ws-search-icon" />
+                    <input
+                      type="search"
+                      className="ws-search-input"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="搜索主播 / 房间号 / 分区"
+                      aria-label="搜索主播、房间号或分区"
+                      autoComplete="off"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        className="ws-search-clear"
+                        onClick={() => setSearchQuery('')}
+                        aria-label="清空搜索词"
+                      >
+                        <X size={10} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="ws-chip-group" role="group" aria-label="主播状态筛选">
+                    {STATUS_FILTER_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="ws-chip"
+                        aria-pressed={statusFilter === opt.id}
+                        onClick={() => setStatusFilter(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="ws-chip-group" role="group" aria-label="榜单排序方式">
+                    {SORT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="ws-chip"
+                        aria-pressed={sortBy === opt.id}
+                        onClick={() => setSortBy(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
-              <div className="ws-search-box">
-                <Search size={12} className="ws-search-icon" />
-                <input
-                  className="ws-search-input"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜索主播 / 房间号 / 分区"
-                  aria-label="搜索主播、房间号或分区"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="ws-search-clear"
-                    onClick={() => setSearchQuery('')}
-                    aria-label="清空搜索词"
-                  >
-                    <X size={10} />
-                  </button>
+              <div className="ws-table-wrap">
+                <table className="ws-table">
+                  <thead>
+                    <tr>
+                      <th>主播</th>
+                      <th>平台</th>
+                      <th>观看时长</th>
+                      <th>主听占比</th>
+                      <th>状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredLeaderboard.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="ws-empty-row">
+                          <div className="ws-empty-inner">
+                            <p className="ws-empty-title">
+                              {hasActiveFilters
+                                ? '没有符合当前筛选条件的主播记录'
+                                : period === 'today'
+                                  ? '今天还没有观看记录'
+                                  : '还没有主播观看时长记录'}
+                            </p>
+                            <p className="ws-empty-sub">
+                              {hasActiveFilters
+                                ? '可尝试切换平台、状态标签或清空搜索关键词。'
+                                : '打开任意直播间开始观看后，这里会自动统计每位主播的陪伴时长与主听占比。'}
+                            </p>
+                            {hasActiveFilters && (
+                              <button
+                                type="button"
+                                className="ws-reset-filter-btn"
+                                onClick={() => {
+                                  setPlatformFilter('all');
+                                  setStatusFilter('all');
+                                  setSearchQuery('');
+                                }}
+                              >
+                                重置全部筛选
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredLeaderboard.map((item, idx) => {
+                        const rank = idx + 1;
+                        const meta = getChannelPlatformMeta(item.platform);
+                        const statusKey = item.isCurrentlyWatching
+                          ? 'watching'
+                          : item.liveState === 'live'
+                            ? 'live'
+                            : item.liveState === 'replay'
+                              ? 'replay'
+                              : 'offline';
+                        const statusText = item.isCurrentlyWatching
+                          ? item.currentSessionSeconds > 0
+                            ? `观看中 · ${formatWatchDuration(item.currentSessionSeconds, 'compact')}`
+                            : '正在观看'
+                          : item.liveState === 'live'
+                            ? '直播中'
+                            : item.liveState === 'replay'
+                              ? '轮播中'
+                              : `最近 ${formatRelativeWatchTime(item.lastWatchedAt)}`;
+
+                        return (
+                          <tr
+                            key={item.key}
+                            className={item.isCurrentlyWatching ? 'is-watching' : undefined}
+                          >
+                            <td>
+                              <div className="ws-ep-title">
+                                <button
+                                  type="button"
+                                  className="ws-ep-play"
+                                  onClick={() => handleWatchItem(item)}
+                                  title={`立即打开「${item.displayName}」直播间`}
+                                  aria-label={`观看 ${item.displayName}`}
+                                >
+                                  <Play size={10} fill="currentColor" />
+                                </button>
+                                <span
+                                  className={`ws-rank-num ${
+                                    rank === 1
+                                      ? 'top-1'
+                                      : rank === 2
+                                        ? 'top-2'
+                                        : rank === 3
+                                          ? 'top-3'
+                                          : ''
+                                  }`}
+                                >
+                                  {rank}
+                                </span>
+                                <div className="ws-ep-name-col">
+                                  <div className="ws-ep-name-line">
+                                    <b title={item.displayName}>{item.displayName}</b>
+                                    {item.category && (
+                                      <span className="ws-tag-pill">{item.category}</span>
+                                    )}
+                                    {!item.isBookmarked && (
+                                      <span className="ws-tag-pill is-temp">临时</span>
+                                    )}
+                                  </div>
+                                  <small className="ws-ep-sub">
+                                    <span
+                                      className="ws-inline-plat-dot"
+                                      style={{ background: meta.color }}
+                                    />
+                                    <span className="ws-inline-plat-name">{meta.shortName}</span>
+                                    <span>#{item.roomId}</span>
+                                    <span>·</span>
+                                    <span>
+                                      {item.sessionCount} 场（最长{' '}
+                                      {formatWatchDuration(item.longestSessionSeconds, 'compact')}）
+                                    </span>
+                                    {period !== 'all' &&
+                                      item.allTimeSeconds > item.periodSeconds && (
+                                        <>
+                                          <span>·</span>
+                                          <span>
+                                            累计 {formatWatchDuration(item.allTimeSeconds, 'compact')}
+                                          </span>
+                                        </>
+                                      )}
+                                  </small>
+                                </div>
+                              </div>
+                            </td>
+
+                            <td>
+                              <span
+                                className="ws-plat-badge"
+                                style={{ color: meta.color, background: meta.bgTint }}
+                              >
+                                <i style={{ background: meta.color }} />
+                                {meta.shortName}
+                              </span>
+                            </td>
+
+                            <td>
+                              <div className="ws-dur-cell">
+                                <strong>{formatWatchDuration(item.periodSeconds, 'full')}</strong>
+                                <small>
+                                  占 {item.sharePct}% · 活跃 {item.activeDaysInPeriod} 天
+                                </small>
+                              </div>
+                            </td>
+
+                            <td>
+                              <div
+                                className="ws-completion"
+                                title={`有声主听 ${formatWatchDuration(item.periodUnmutedSeconds, 'full')} (${item.audioFocusPct}%)`}
+                              >
+                                <span className="ws-bar">
+                                  <i style={{ width: `${Math.min(100, item.audioFocusPct)}%` }} />
+                                </span>
+                                <span className="ws-completion-pct">{item.audioFocusPct}%</span>
+                              </div>
+                            </td>
+
+                            <td>
+                              <span className="ws-status-dot" data-status={statusKey}>
+                                {statusText}
+                              </span>
+                            </td>
+
+                            <td>
+                              <div className="ws-row-actions">
+                                {!item.isBookmarked && (
+                                  <button
+                                    type="button"
+                                    className="ws-row-btn"
+                                    onClick={() => handleQuickBookmark(item)}
+                                    title="一键添加到左侧收藏主播栏"
+                                    aria-label={`收藏 ${item.displayName}`}
+                                  >
+                                    <BookmarkPlus size={13} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="ws-row-btn danger"
+                                  onClick={() => setPendingDeleteItem(item)}
+                                  title={`移除「${item.displayName}」的观看统计记录`}
+                                  aria-label={`移除 ${item.displayName} 的统计`}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* Footer with Summary, Live Toast, and JSON Backup/Restore/Clear */}
+            <footer className="ws-foot">
+              <div className="ws-foot-left" role="status" aria-live="polite">
+                {toastMsg ? (
+                  <span className={`ws-toast-msg ${toastMsg.isError ? 'is-error' : ''}`}>
+                    {toastMsg.text}
+                  </span>
+                ) : (
+                  <span>
+                    累计已记录 <strong>{report.allTimeStreamerCount}</strong> 位主播 ·{' '}
+                    <strong>{report.allTimeActiveDays}</strong> 个看播日
+                  </span>
                 )}
               </div>
 
-              <select
-                className="select-input ws-sort-select"
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as WatchLeaderboardSort)}
-                aria-label="排序方式"
-              >
-                {SORT_OPTIONS.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="ws-leaderboard-list">
-            {report.leaderboard.length === 0 ? (
-              <div className="ws-empty-state">
-                <div className="ws-empty-icon">
-                  <Clock size={22} />
-                </div>
-                <div className="ws-empty-title">
-                  {searchQuery || platformFilter !== 'all'
-                    ? '没有符合筛选条件的主播记录'
-                    : period === 'today'
-                      ? '今天还没有观看记录'
-                      : '还没有主播观看时长记录'}
-                </div>
-                <div className="ws-empty-sub">
-                  {searchQuery || platformFilter !== 'all'
-                    ? '可尝试切换上方平台标签或清空搜索关键词'
-                    : '打开任意直播间开始观看后，这里会自动统计每位主播的陪伴时长、主听占比与活跃时段'}
-                </div>
+              <div className="ws-foot-actions">
+                <button
+                  type="button"
+                  className="ws-foot-btn"
+                  onClick={handleExportStats}
+                  title="将所有观看时长统计数据导出为本地 JSON 备份"
+                >
+                  <Download size={12} />
+                  <span>JSON 备份</span>
+                </button>
+                <button
+                  type="button"
+                  className="ws-foot-btn"
+                  onClick={() => importInputRef.current?.click()}
+                  title="从导出的观看统计 JSON 文件恢复数据"
+                >
+                  <Upload size={12} />
+                  <span>导入恢复</span>
+                </button>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleImportStats(file);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  className="ws-foot-btn danger"
+                  disabled={
+                    report.allTimeStreamerCount === 0 &&
+                    watchStatsTracker.getStore().totals.streamSeconds === 0
+                  }
+                  onClick={() => setConfirmClearAll(true)}
+                  title="清空全部历史观看统计数据"
+                >
+                  <Trash2 size={12} />
+                  <span>清空记录</span>
+                </button>
               </div>
-            ) : (
-              report.leaderboard.map((item, idx) => {
-                const rank = idx + 1;
-                const meta = getChannelPlatformMeta(item.platform);
-                return (
-                  <div
-                    key={item.key}
-                    className={`ws-lb-row ${item.isCurrentlyWatching ? 'is-watching' : ''}`}
-                  >
-                    <div
-                      className={`ws-rank-badge ${
-                        rank === 1
-                          ? 'top-1'
-                          : rank === 2
-                            ? 'top-2'
-                            : rank === 3
-                              ? 'top-3'
-                              : ''
-                      }`}
-                    >
-                      {rank}
-                    </div>
-
-                    <span
-                      className={`channel-avatar ws-avatar ${
-                        item.liveState === 'live' ? 'is-live' : ''
-                      } ${meta.shortName.length >= 3 ? 'is-compact' : ''}`}
-                      style={{ color: meta.color, background: meta.bgTint }}
-                    >
-                      {meta.shortName}
-                    </span>
-
-                    <div className="ws-lb-main">
-                      <div className="ws-lb-top-line">
-                        <div className="ws-lb-name-wrap">
-                          <span className="ws-lb-name">{item.displayName}</span>
-                          {item.liveState === 'live' && (
-                            <span className="live-status-pill live">LIVE</span>
-                          )}
-                          {item.liveState === 'replay' && (
-                            <span className="live-status-pill replay">轮播</span>
-                          )}
-                          {item.isCurrentlyWatching && (
-                            <span className="playing-eq-tag ws-watching-tag">
-                              <span className="eq-bars" aria-hidden="true">
-                                <i />
-                                <i />
-                                <i />
-                              </span>
-                              <span>
-                                观看中
-                                {item.currentSessionSeconds > 0
-                                  ? ` · 本场 ${formatWatchDuration(item.currentSessionSeconds, 'compact')}`
-                                  : ''}
-                              </span>
-                            </span>
-                          )}
-                          {item.category && (
-                            <span className="ws-category-pill">{item.category}</span>
-                          )}
-                          {!item.isBookmarked && (
-                            <span className="ws-unbookmarked-pill">临时观看</span>
-                          )}
-                        </div>
-
-                        <div className="ws-lb-duration-wrap">
-                          <span className="ws-lb-duration">
-                            {formatWatchDuration(item.periodSeconds, 'full')}
-                          </span>
-                          <span className="ws-lb-share">{item.sharePct}%</span>
-                        </div>
-                      </div>
-
-                      <div className="ws-lb-bar-track">
-                        <div
-                          className="ws-lb-bar-fill"
-                          style={{
-                            width: `${Math.round(item.barRatio * 1000) / 10}%`,
-                            background: meta.color,
-                          }}
-                        />
-                      </div>
-
-                      <div className="ws-lb-meta-line">
-                        <span className="ws-meta-item" title="未静音有声收听的时长与占比">
-                          <Headphones size={11} />
-                          <span>
-                            主听 {formatWatchDuration(item.periodUnmutedSeconds, 'compact')} (
-                            {item.audioFocusPct}%)
-                          </span>
-                        </span>
-                        <span>·</span>
-                        <span>#{item.roomId}</span>
-                        <span>·</span>
-                        <span>
-                          {item.sessionCount} 场（单场最长{' '}
-                          {formatWatchDuration(item.longestSessionSeconds, 'compact')}）
-                        </span>
-                        <span>·</span>
-                        <span>活跃 {item.activeDaysInPeriod} 天</span>
-                        {period !== 'all' && item.allTimeSeconds > item.periodSeconds && (
-                          <>
-                            <span>·</span>
-                            <span>
-                              总计 {formatWatchDuration(item.allTimeSeconds, 'compact')}
-                            </span>
-                          </>
-                        )}
-                        <span className="ws-meta-last">
-                          {item.isCurrentlyWatching
-                            ? '当前在看'
-                            : `最近 ${formatRelativeWatchTime(item.lastWatchedAt)}`}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="ws-lb-actions">
-                      <button
-                        type="button"
-                        className="ws-action-btn primary"
-                        onClick={() => handleWatchItem(item)}
-                        title={`立即打开「${item.displayName}」直播间`}
-                      >
-                        <Play size={12} />
-                        <span>观看</span>
-                      </button>
-                      {!item.isBookmarked && (
-                        <button
-                          type="button"
-                          className="ws-action-btn"
-                          onClick={() => handleQuickBookmark(item)}
-                          title="一键添加到左侧收藏主播栏"
-                        >
-                          <BookmarkPlus size={13} />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="ws-action-btn danger"
-                        onClick={() => setPendingDeleteItem(item)}
-                        title={`移除「${item.displayName}」的观看统计记录`}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        <div className="ws-footer">
-          <div className="ws-footer-left">
-            {toastMsg ? (
-              <span
-                className="ws-toast-msg"
-                style={toastMsg.isError ? { color: 'var(--danger)' } : undefined}
-              >
-                {toastMsg.text}
-              </span>
-            ) : (
-              <span>
-                累计已记录 <strong>{report.allTimeStreamerCount}</strong> 位主播 ·{' '}
-                <strong>{report.allTimeActiveDays}</strong> 个看播日
-              </span>
-            )}
-          </div>
-
-          <div className="ws-footer-actions">
-            <button
-              type="button"
-              className="icon-btn ws-footer-btn"
-              onClick={handleExportStats}
-              title="将所有观看时长统计数据导出为本地 JSON 备份"
-            >
-              <Download size={12} />
-              <span>导出统计</span>
-            </button>
-            <button
-              type="button"
-              className="icon-btn ws-footer-btn"
-              onClick={() => importInputRef.current?.click()}
-              title="从导出的观看统计 JSON 文件恢复数据"
-            >
-              <Upload size={12} />
-              <span>导入恢复</span>
-            </button>
-            <input
-              ref={importInputRef}
-              type="file"
-              accept=".json,application/json"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void handleImportStats(file);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              className="icon-btn danger ws-footer-btn"
-              disabled={
-                report.allTimeStreamerCount === 0 &&
-                watchStatsTracker.getStore().totals.streamSeconds === 0
-              }
-              onClick={() => setConfirmClearAll(true)}
-              title="清空全部历史观看统计数据"
-            >
-              <Trash2 size={12} />
-              <span>清空记录</span>
-            </button>
-          </div>
+            </footer>
+          </main>
         </div>
 
         {pendingDeleteItem && (
@@ -1137,6 +1449,7 @@ export function WatchStatsModal({
             onConfirm={() => {
               setConfirmClearAll(false);
               void watchStatsTracker.clearAllAsync().then(() => {
+                setExportedReportNote(null);
                 showToast('已清空所有观看统计记录');
               });
             }}

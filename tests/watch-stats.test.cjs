@@ -9,6 +9,7 @@ const {
   buildWatchStatsReport,
   createEmptyWatchStatsStore,
   createWatchReportCache,
+  escapeCsvCell,
   formatLocalDateKey,
   formatWatchDuration,
   getStreamerWatchKey,
@@ -21,6 +22,14 @@ const {
 } = require('../dist-electron/shared/watch-stats.js');
 const { WatchStatsTracker } = require('../dist-electron/shared/watch-stats-tracker.js');
 const { WatchStatsDiskPersistence } = require('../dist-electron/main/watch-stats-persistence.js');
+
+test('观看报表 CSV 保留普通名称并将公式前缀按文本导出', () => {
+  assert.equal(escapeCsvCell('主播, "A"'), '"主播, ""A"""');
+  assert.equal(escapeCsvCell('12345'), '"12345"');
+  for (const name of ['=1+1', ' +1', '-1', '@主播', '\t=1', '\r\n=1']) {
+    assert.equal(escapeCsvCell(name), `"'${name}"`);
+  }
+});
 
 test('multi-pane watch tracking deduplicates duplicate rooms and tracks wall-clock vs stream concurrency', () => {
   const store = createEmptyWatchStatsStore();
