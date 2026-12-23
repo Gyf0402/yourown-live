@@ -421,7 +421,7 @@ test('Overlay 零延迟过滤早到撤回、清理晚到撤回和重同步前的
   assert.deepEqual(project(['sc-0', 'sc-500']), ['sc-0']);
 });
 
-function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
+function mountScrollingOverlay({ browser = true, delayQueue, isPriorityPane } = {}) {
   const file = path.join(__dirname, '../src/renderer/components/DanmakuOverlay.tsx');
   const { outputText } = ts.transpileModule(readFileSync(file, 'utf8'), {
     fileName: file,
@@ -538,17 +538,17 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
     cursor = 0;
     effects = [];
     const tree = exports.DanmakuOverlay({
-      slotIndex: 0, platform: 'bilibili', enabled: true, playerRef, touchLocked, delayQueue,
+      slotIndex: 0, platform: 'bilibili', enabled: true, playerRef, touchLocked, delayQueue, isPriorityPane,
       onSendDanmaku: async () => ({ ok: true }),
       ...(browser ? { subscribeBatch, subscribeSuperChat: subscribeSc } : {}),
     });
     effects.forEach(effect => effect());
     return tree.props.children[1];
   };
-  const frame = () => {
+  const frame = (elapsedMs = 40) => {
     const callbacks = [...raf.values()];
     raf.clear();
-    now += 40;
+    now += elapsedMs;
     callbacks.forEach(callback => callback(now));
   };
   return {
@@ -561,6 +561,46 @@ function mountScrollingOverlay({ browser = true, delayQueue } = {}) {
     },
   };
 }
+
+test('Canvas 滚屏弹幕在 60Hz 下保留水平亚像素位移，纵向对齐整像素', () => {
+  const overlay = mountScrollingOverlay({ browser: false });
+  overlay.render();
+  overlay.post('匀速滚动');
+  const positions = [];
+  for (let i = 0; i < 10; i++) {
+    overlay.frame(1000 / 60);
+    const [{ x, y }] = overlay.painted;
+    assert.ok(Number.isInteger(y));
+    positions.push(x);
+  }
+  const step = positions[0] - positions[1];
+  assert.ok(step > 0 && !Number.isInteger(step));
+  positions.forEach((x, i) => assert.ok(Math.abs(positions[0] - x - i * step) < 1e-8));
+});
+
+test('Canvas 优先窗格跟随每次高刷回调', () => {
+  const overlay = mountScrollingOverlay({ browser: false, isPriorityPane: true });
+  overlay.render();
+  overlay.post('高刷滚动');
+  overlay.frame();
+  for (const hz of [120, 144, 165, 240]) {
+    const previous = overlay.painted[0].x;
+    overlay.frame(1000 / hz);
+    assert.ok(overlay.painted[0].x < previous, `${hz}Hz`);
+  }
+});
+
+test('Canvas 副窗格保留 22ms 节流', () => {
+  const overlay = mountScrollingOverlay({ browser: false, isPriorityPane: false });
+  overlay.render();
+  overlay.post('副窗格');
+  overlay.frame();
+  const start = overlay.painted[0].x;
+  overlay.frame(21);
+  assert.equal(overlay.painted[0].x, start);
+  overlay.frame(1);
+  assert.ok(overlay.painted[0].x < start);
+});
 
 test('Canvas 撤回最后一条 SC 后清屏，隐藏时收到重同步也会在恢复可见时清屏', () => {
   const overlay = mountScrollingOverlay();

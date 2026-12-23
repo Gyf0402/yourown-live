@@ -609,7 +609,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
     };
   }, [enabled, mode]);
 
-  // Start / drive requestAnimationFrame rendering loop for Canvas mode (VSync-divisible FPS cap + LRU sprites)
+  // Start / drive requestAnimationFrame rendering loop for Canvas mode
   const ensureLoop = useRef<() => void>(() => {});
   ensureLoop.current = () => {
     if (rafRef.current !== null) return;
@@ -640,14 +640,12 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         return;
       }
 
-      // Smart VSync-aligned FPS cap for 120Hz/144Hz/165Hz/240Hz monitors:
-      // - Priority pane (13ms): 60Hz->60fps, 120Hz->60fps, 144Hz->72fps, 240Hz->60fps
-      // - Secondary sub-pane (22ms): 60Hz->30fps, 120Hz->40fps, 144Hz->36fps, 240Hz->40fps
-      const minIntervalMs = cfg.isPriorityPane ? 13 : 22;
+      // 优先窗格跟随屏幕刷新，仅对副窗格的常规动画帧节流。
       if (
+        !cfg.isPriorityPane &&
         !needsRedrawRef.current &&
         lastFrameRef.current > 0 &&
-        now - lastFrameRef.current < minIntervalMs
+        now - lastFrameRef.current < 22
       ) {
         if (!cfg.paused) {
           rafRef.current = window.requestAnimationFrame(tick);
@@ -733,7 +731,7 @@ export const DanmakuOverlay = memo(function DanmakuOverlay({
         const b = alive[i];
         const y = 8 + b.lane * lineHeight;
         if (b.sprite) {
-          const drawX = Math.round(b.x - padOffset);
+          const drawX = b.x - padOffset;
           const drawY = Math.round(y - padOffset);
           const textX = drawX + padOffset;
           const textY = drawY + padOffset;
