@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent,
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent } from 'react';
 import { LockKeyholeOpen, Minimize, Tablet } from 'lucide-react';
 import { canScriptControlVolume } from '../renderer/codec-probe';
+import {
+  getPadVisiblePlayableSlotIndices,
+  prunePausedSlotsForSlots,
+  resolveGlobalPlaybackStateForSlots,
+  setSlotPaused,
+  toggleGlobalPausedSlotsForSlots,
+} from '../shared/global-playback';
 import { clampStageRowRatio, syncStageDockOrder } from '../shared/stage-layout';
 import type { PadChannelItem, PadLayoutMode, PadSnapshot } from '../shared/types';
 import { PadPairing } from './PadPairing';
@@ -41,6 +48,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
   const [documentHidden, setDocumentHidden] = useState(document.hidden);
   const [notices, setNotices] = useState<Partial<Record<number, string>>>({});
   const [opening, setOpening] = useState<ReadonlySet<number>>(new Set());
+  const [pausedSlots, setPausedSlots] = useState<Set<number>>(() => new Set());
   const openRequests = useRef(new Map<number, object>());
   const [canControlVolume] = useState(canScriptControlVolume);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -190,6 +198,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
     setActiveSlot(slotIndex);
     closeDrawer();
     setNotice(slotIndex);
+    setPausedSlots((previous) => setSlotPaused(previous, slotIndex, false));
     setOpening((previous) => new Set(previous).add(slotIndex));
     const prefs = workspaceRef.current.slots[slotIndex];
     const sameChannel = prefs.playRef?.kind === 'channel' && prefs.playRef.channelId === channel.id;
@@ -201,6 +210,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
     });
     if (openRequests.current.get(slotIndex) !== request) return;
     openRequests.current.delete(slotIndex);
+    setPausedSlots((previous) => setSlotPaused(previous, slotIndex, false));
     setOpening((previous) => {
       const next = new Set(previous);
       next.delete(slotIndex);
@@ -212,6 +222,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
   async function closeSlot(slotIndex: number) {
     if (!allowed) return;
     openRequests.current.delete(slotIndex);
+    setPausedSlots((previous) => setSlotPaused(previous, slotIndex, false));
     setOpening((previous) => {
       const next = new Set(previous);
       next.delete(slotIndex);
@@ -249,6 +260,29 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
     }
   }
 
+  const padPlayableSlots = useMemo(
+    () => getPadVisiblePlayableSlotIndices(visibleCount, connection.slots),
+    [visibleCount, connection.slots],
+  );
+  const padGlobalPlayback = useMemo(
+    () => resolveGlobalPlaybackStateForSlots(padPlayableSlots, pausedSlots),
+    [padPlayableSlots, pausedSlots],
+  );
+  useEffect(() => {
+    if (phase === 'taken-over') {
+      setPausedSlots((previous) => (previous.size === 0 ? previous : new Set()));
+      return;
+    }
+    setPausedSlots((previous) => prunePausedSlotsForSlots(padPlayableSlots, previous));
+  }, [phase, padPlayableSlots]);
+  const toggleGlobalPause = useCallback(() => {
+    if (!allowed) return;
+    setPausedSlots((previous) => toggleGlobalPausedSlotsForSlots(padPlayableSlots, previous));
+  }, [allowed, padPlayableSlots]);
+  const handleSlotPausedChange = useCallback((slotIndex: number, paused: boolean) => {
+    setPausedSlots((previous) => setSlotPaused(previous, slotIndex, paused));
+  }, []);
+
   const liveChannels = connection.library.channels.filter((channel) =>
     (connection.statuses[channel.id]?.status ?? channel.liveStatus) === 'live',
   );
@@ -268,7 +302,10 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
       {!immersive && !touchLocked && (
         <div className="pad-topbar-area" inert={nowInert} aria-hidden={nowInert}>
           <PadTopBar workspace={workspace} liveCount={liveChannels.length} phase={phase}
+            globalPaused={padGlobalPlayback.allVisiblePaused}
+            canTogglePause={padGlobalPlayback.canToggleGlobalPause && phase === 'connected'}
             onLibrary={() => openDrawer(activeSlot)} onLayout={changeLayout}
+            onTogglePause={toggleGlobalPause}
             onMute={() => setWorkspace((previous) => ({ ...previous, globalMuted: !previous.globalMuted }))}
             onLock={lock} onImmersive={() => enterImmersive(null)} />
         </div>
@@ -288,6 +325,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
               priority={slotIndex === (zoomedSlotIndex ?? (isStage ? stageMain : activeSlot))}
               dock={dock} prefs={workspace.slots[slotIndex]} danmaku={workspace}
               muted={!visible || computePadEffectiveMuted(workspace, slotIndex)}
+              paused={pausedSlots.has(slotIndex)}
               solo={workspace.soloSlotIndex === slotIndex} zoomed={zoomedSlotIndex === slotIndex}
               touchLocked={touchLocked} canControlVolume={canControlVolume} liveChannels={liveQuick}
               opening={opening.has(slotIndex)} notice={notices[slotIndex]}
@@ -295,6 +333,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
               onClose={() => void closeSlot(slotIndex)} onPromote={() => promote(slotIndex)}
               onSolo={() => setWorkspace((previous) => ({ ...previous, soloSlotIndex: previous.soloSlotIndex === slotIndex ? null : slotIndex }))}
               onZoom={() => enterImmersive(slotIndex)}
+              onPausedChange={(nextPaused) => handleSlotPausedChange(slotIndex, nextPaused)}
               onMute={() => setWorkspace((previous) => {
                 const isMuted = computePadEffectiveMuted(previous, slotIndex);
                 return {

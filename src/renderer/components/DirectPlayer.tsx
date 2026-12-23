@@ -479,6 +479,8 @@ export function DirectPlayer({
   const volumeRef = useRef(volume);
   const dmPanelOpenRef = useRef(dmPanelOpen);
   const composerOpenRef = useRef(composerOpen);
+  const externalPausedRef = useRef(externalPaused);
+  externalPausedRef.current = externalPaused;
   const userPausedRef = useRef(false);
   if (externalPaused !== undefined) userPausedRef.current = externalPaused;
   const onPlayingRef = useRef(onPlaying);
@@ -937,11 +939,10 @@ export function DirectPlayer({
     const resetRequested = lastFallbackResetRef.current !== fallbackResetToken;
     lastStreamKeyRef.current = streamKey;
     lastFallbackResetRef.current = fallbackResetToken;
-    if (!padMode) {
+    if (externalPausedRef.current === undefined) {
       userPausedRef.current = false;
       onUserPausedChange?.(false);
     }
-    pausedAtRef.current = null;
     if (pauseSuspendTimerRef.current !== null) {
       window.clearTimeout(pauseSuspendTimerRef.current);
       pauseSuspendTimerRef.current = null;
@@ -949,7 +950,18 @@ export function DirectPlayer({
     setPauseSuspended(false);
     setUseHlsFallback(false);
     setDisableFlvWorker(false);
-    if (!padMode) setIsPaused(false);
+    if (externalPausedRef.current === undefined) setIsPaused(false);
+    if (externalPausedRef.current === true && !padMode) {
+      pausedAtRef.current = Date.now();
+      pauseSuspendTimerRef.current = window.setTimeout(() => {
+        pauseSuspendTimerRef.current = null;
+        if (!userPausedRef.current) return;
+        captureFreezePoster();
+        setPauseSuspended(true);
+      }, 10_000);
+    } else {
+      pausedAtRef.current = null;
+    }
     if (!isSameStream && padMode) updateAutoplayBlock(false);
     blankFrameStreakRef.current = 0;
     lastSampledVideoTimeRef.current = -1;
@@ -1168,9 +1180,130 @@ export function DirectPlayer({
     return () => danmakuDelayQueue?.reset();
   }, [danmakuDelayQueue]);
 
+  const applyPadPause = useCallback(
+    (video: HTMLVideoElement) => {
+      captureFreezePoster();
+      video.pause();
+    },
+    [captureFreezePoster]
+  );
+
+  const applyPadResume = useCallback(
+    (video: HTMLVideoElement) => {
+      if (suspended) return;
+      video.muted = mutedRef.current || autoplayBlockedRef.current;
+      const instance = mediaInstanceRef.current;
+      void video.play().catch((error: unknown) => {
+        if (instance !== mediaInstanceRef.current || mediaEpoch !== latestEpochRef.current) return;
+        if (error instanceof Error && error.name === 'NotAllowedError' && !mutedRef.current && !userPausedRef.current) {
+          updateAutoplayBlock(true);
+          video.muted = true;
+          void video.play().catch(() => {});
+        }
+      });
+    },
+    [mediaEpoch, suspended, updateAutoplayBlock]
+  );
+
+  const applyDesktopPause = useCallback(() => {
+    userPausedRef.current = true;
+    pausedAtRef.current = Date.now();
+    const video = videoRef.current;
+    if (video) {
+      video.playbackRate = 1;
+      video.pause();
+    }
+    setIsPaused(true);
+    // After 10s paused, capture current frame as poster and unload live stream so it stops
+    // downloading full bitrate in background while keeping the exact paused frame visible
+    if (pauseSuspendTimerRef.current !== null) {
+      window.clearTimeout(pauseSuspendTimerRef.current);
+    }
+    pauseSuspendTimerRef.current = window.setTimeout(() => {
+      pauseSuspendTimerRef.current = null;
+      if (!userPausedRef.current) return;
+      captureFreezePoster();
+      setPauseSuspended(true);
+    }, 10_000);
+  }, [captureFreezePoster]);
+
+  const applyDesktopResume = useCallback((): boolean => {
+    if (pauseSuspendTimerRef.current !== null) {
+      window.clearTimeout(pauseSuspendTimerRef.current);
+      pauseSuspendTimerRef.current = null;
+    }
+    const wasSuspended = pauseSuspendedRef.current;
+    if (wasSuspended && pausedAtRef.current === null) return false;
+    const pausedMs = pausedAtRef.current ? Date.now() - pausedAtRef.current : 0;
+    userPausedRef.current = false;
+    pausedAtRef.current = null;
+    setIsPaused(false);
+    if (wasSuspended) {
+      if (pausedMs > 60_000 && onAutoReconnectRef.current) {
+        // Keep the old address detached until the refreshed stream resets pauseSuspended.
+        onAutoReconnectRef.current('resume-from-pause', mediaEpoch);
+      } else {
+        setPauseSuspended(false);
+      }
+      return true;
+    }
+    if (resumeDelayedPlaybackRef.current) {
+      resumeDelayedPlaybackRef.current();
+      return true;
+    }
+    const video = videoRef.current;
+    if (!video) return true;
+    // Jump to live edge on resume so latency does not accumulate while paused
+    if (video.buffered && video.buffered.length > 0) {
+      try {
+        const lastIdx = video.buffered.length - 1;
+        const lastStart = video.buffered.start(lastIdx);
+        const lastEnd = video.buffered.end(lastIdx);
+        const span = lastEnd - lastStart;
+        if (Number.isFinite(lastEnd) && span >= 0.8 && lastEnd - video.currentTime > 2.5) {
+          const desired = lastEnd - Math.min(1.2, span * 0.45);
+          const target = Math.max(lastStart + 0.15, Math.min(lastEnd - 0.25, desired));
+          if (target > video.currentTime + 0.5) {
+            video.currentTime = target;
+          }
+        }
+      } catch {
+        // Ignore seek errors
+      }
+    }
+    video.playbackRate = 1;
+    video.muted = mutedRef.current;
+    if (canControlVolume) video.volume = volumeRef.current;
+    void video.play().catch(() => {});
+    return true;
+  }, [canControlVolume, mediaEpoch]);
+
+  const appliedExternalPausedRef = useRef<boolean | undefined>(externalPaused);
   useEffect(() => {
-    if (externalPaused) videoRef.current?.pause();
-  }, [externalPaused]);
+    if (externalPaused === undefined) {
+      appliedExternalPausedRef.current = undefined;
+      return;
+    }
+    const prev = appliedExternalPausedRef.current;
+    appliedExternalPausedRef.current = externalPaused;
+    if (padMode) {
+      const video = videoRef.current;
+      if (!video) return;
+      if (externalPaused) {
+        if (prev !== true || !video.paused) applyPadPause(video);
+      } else if (prev === true) {
+        applyPadResume(video);
+      }
+      return;
+    }
+    if (externalPaused) {
+      if (prev !== true || pausedAtRef.current === null) {
+        applyDesktopPause();
+      }
+    } else if (prev === true) {
+      applyDesktopResume();
+    }
+  }, [externalPaused, padMode, applyPadPause, applyPadResume, applyDesktopPause, applyDesktopResume]);
 
   const togglePlayPause = useCallback(() => {
     const video = videoRef.current;
@@ -1178,92 +1311,26 @@ export function DirectPlayer({
     if (padMode) {
       const paused = !userPausedRef.current && (!video.paused || suspended);
       userPausedRef.current = paused;
+      if (externalPaused !== undefined) appliedExternalPausedRef.current = paused;
       onUserPausedChange?.(paused);
       if (externalPaused === undefined) setIsPaused(paused);
       if (paused) {
-        captureFreezePoster();
-        video.pause();
-      } else if (!suspended) {
-        video.muted = mutedRef.current || autoplayBlockedRef.current;
-        const instance = mediaInstanceRef.current;
-        void video.play().catch((error: unknown) => {
-          if (instance !== mediaInstanceRef.current || mediaEpoch !== latestEpochRef.current) return;
-          if (error instanceof Error && error.name === 'NotAllowedError' && !mutedRef.current && !userPausedRef.current) {
-            updateAutoplayBlock(true);
-            video.muted = true;
-            void video.play().catch(() => {});
-          }
-        });
+        applyPadPause(video);
+      } else {
+        applyPadResume(video);
       }
       return;
     }
     if (userPausedRef.current || (video.paused && !resumeDelayedPlaybackRef.current)) {
-      if (pauseSuspendTimerRef.current !== null) {
-        window.clearTimeout(pauseSuspendTimerRef.current);
-        pauseSuspendTimerRef.current = null;
-      }
-      const wasSuspended = pauseSuspendedRef.current;
-      if (wasSuspended && pausedAtRef.current === null) return;
-      const pausedMs = pausedAtRef.current ? Date.now() - pausedAtRef.current : 0;
-      userPausedRef.current = false;
+      if (!applyDesktopResume()) return;
+      if (externalPaused !== undefined) appliedExternalPausedRef.current = false;
       onUserPausedChange?.(false);
-      pausedAtRef.current = null;
-      setIsPaused(false);
-      if (wasSuspended) {
-        if (pausedMs > 60_000 && onAutoReconnectRef.current) {
-          // Keep the old address detached until the refreshed stream resets pauseSuspended.
-          onAutoReconnectRef.current('resume-from-pause', mediaEpoch);
-        } else {
-          setPauseSuspended(false);
-        }
-        return;
-      }
-      if (resumeDelayedPlaybackRef.current) {
-        resumeDelayedPlaybackRef.current();
-        return;
-      }
-      // Jump to live edge on resume so latency does not accumulate while paused
-      if (video.buffered && video.buffered.length > 0) {
-        try {
-          const lastIdx = video.buffered.length - 1;
-          const lastStart = video.buffered.start(lastIdx);
-          const lastEnd = video.buffered.end(lastIdx);
-          const span = lastEnd - lastStart;
-          if (Number.isFinite(lastEnd) && span >= 0.8 && lastEnd - video.currentTime > 2.5) {
-            const desired = lastEnd - Math.min(1.2, span * 0.45);
-            const target = Math.max(lastStart + 0.15, Math.min(lastEnd - 0.25, desired));
-            if (target > video.currentTime + 0.5) {
-              video.currentTime = target;
-            }
-          }
-        } catch {
-          // Ignore seek errors
-        }
-      }
-      video.playbackRate = 1;
-      video.muted = mutedRef.current;
-      if (canControlVolume) video.volume = volumeRef.current;
-      void video.play().catch(() => {});
     } else {
-      userPausedRef.current = true;
+      applyDesktopPause();
+      if (externalPaused !== undefined) appliedExternalPausedRef.current = true;
       onUserPausedChange?.(true);
-      pausedAtRef.current = Date.now();
-      video.playbackRate = 1;
-      video.pause();
-      setIsPaused(true);
-      // After 10s paused, capture current frame as poster and unload live stream so it stops
-      // downloading full bitrate in background while keeping the exact paused frame visible
-      if (pauseSuspendTimerRef.current !== null) {
-        window.clearTimeout(pauseSuspendTimerRef.current);
-      }
-      pauseSuspendTimerRef.current = window.setTimeout(() => {
-        pauseSuspendTimerRef.current = null;
-        if (!userPausedRef.current) return;
-        captureFreezePoster();
-        setPauseSuspended(true);
-      }, 10_000);
     }
-  }, [captureFreezePoster, canControlVolume, externalPaused, mediaEpoch, onUserPausedChange, padMode, suspended, touchLocked, updateAutoplayBlock]);
+  }, [applyDesktopPause, applyDesktopResume, applyPadPause, applyPadResume, externalPaused, onUserPausedChange, padMode, suspended, touchLocked]);
 
   const toggleFullscreen = useCallback(() => {
     if (touchLocked) return;

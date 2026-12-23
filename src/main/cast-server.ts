@@ -82,6 +82,7 @@ const DEV_PROXY_EXACT = new Set([...CAST_ENTRIES, '/icon.png', '/@react-refresh'
 const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/pad/',
   '/src/shared/stage-layout',
+  '/src/shared/global-playback',
   '/src/shared/custom-layout',
   '/src/shared/layout-drop',
   '/src/shared/room-playback-delay',

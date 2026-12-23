@@ -1,4 +1,4 @@
-import { Library, LockKeyhole, Maximize, Volume2, VolumeX } from 'lucide-react';
+import { Library, LockKeyhole, Maximize, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import type { PadLayoutMode } from '../shared/types';
 import type { PadWorkspace } from './pad-storage';
 import type { PadConnection } from './usePadConnection';
@@ -11,12 +11,18 @@ const LAYOUTS: { value: PadLayoutMode; dock?: 1 | 2; label: string }[] = [
   { value: 'stage', dock: 2, label: '导播 1+2' },
 ];
 
-export function PadTopBar({ workspace, liveCount, phase, onLibrary, onLayout, onMute, onLock, onImmersive }: {
+export function PadTopBar({
+  workspace, liveCount, phase, globalPaused, canTogglePause,
+  onLibrary, onLayout, onTogglePause, onMute, onLock, onImmersive,
+}: {
   workspace: PadWorkspace;
   liveCount: number;
   phase: PadConnection['phase'];
+  globalPaused: boolean;
+  canTogglePause: boolean;
   onLibrary: () => void;
   onLayout: (layout: PadLayoutMode, dock?: 1 | 2) => void;
+  onTogglePause: () => void;
   onMute: () => void;
   onLock: () => void;
   onImmersive: () => void;
@@ -32,6 +38,11 @@ export function PadTopBar({ workspace, liveCount, phase, onLibrary, onLayout, on
           <span className="pad-connection" data-online={phase === 'connected'} role="status">
             <i />{phase === 'connected' ? '已连接' : phase === 'reconnecting' ? '重新连接中' : '连接中'}
           </span>
+          <button type="button" className="pad-icon-btn" onClick={onTogglePause}
+            disabled={!canTogglePause} aria-pressed={globalPaused}
+            aria-label={globalPaused ? '全局恢复播放' : '全局暂停播放'}>
+            {globalPaused ? <Play size={18} style={{ marginLeft: 1 }} /> : <Pause size={18} />}
+          </button>
           <button type="button" className="pad-icon-btn" onClick={onMute} aria-pressed={workspace.globalMuted}
             aria-label={workspace.globalMuted ? '取消全局静音' : '全局静音'}>
             {workspace.globalMuted ? <VolumeX size={19} /> : <Volume2 size={19} />}

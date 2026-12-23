@@ -111,6 +111,8 @@ interface SplitGridProps {
   onToggleMute: (slotIndex: number) => void;
   onToggleSolo: (slotIndex: number) => void;
   onToggleMode: (slotIndex: number, mode: PaneViewMode) => void;
+  pausedSlots?: ReadonlySet<number>;
+  onSlotPausedChange?: (slotIndex: number, paused: boolean) => void;
   onUpdateTitle: (slotIndex: number, title: string) => void;
   onChangeRoomPlaybackDelay: (update: RoomPlaybackDelayUpdate) => void;
   onUpdatePanePrefs: (
@@ -283,6 +285,8 @@ export function SplitGrid({
   onToggleMute,
   onToggleSolo,
   onToggleMode,
+  pausedSlots,
+  onSlotPausedChange,
   onUpdateTitle,
   onUpdatePanePrefs,
   onChangeRoomPlaybackDelay,
@@ -1011,6 +1015,8 @@ export function SplitGrid({
               onToggleMute={onToggleMute}
               onToggleSolo={onToggleSolo}
               onToggleMode={onToggleMode}
+              isPaused={pausedSlots?.has(pane.slotIndex) ?? false}
+              onPausedChange={onSlotPausedChange}
               onUpdateTitle={onUpdateTitle}
               onClearPane={onClearPane}
               onSwapPanes={onSwapPanes}
