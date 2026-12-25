@@ -85,6 +85,7 @@ export interface PadSessionOptions {
   sendMinIntervalMs?: number;
   disconnectGraceMs?: number;
   pingIntervalMs?: number;
+  serverInstanceId?: string;
 }
 
 function emptySlot(slotIndex: number, mediaEpoch = 0): PadSlotRuntime {
@@ -138,7 +139,7 @@ function send(ws: WebSocket | null, payload: unknown, droppable = false) {
   try { ws.send(JSON.stringify(payload)); } catch { /* 由心跳和关闭事件清理 */ }
 }
 
-function displace(ws: WebSocket, reason: 'session-replaced' | 'replaced-by-new-tab') {
+function displace(ws: WebSocket, reason: 'session-replaced' | 'replaced-by-new-tab' | 'session-already-restored') {
   send(ws, { type: 'PAD_TAKEN_OVER', reason });
   ws.close(4002, reason);
 }
@@ -151,8 +152,15 @@ export class PadSessionController {
   private statusSeq = 0;
   private authSeq = 0;
   private roomRefPruneTimer?: NodeJS.Timeout;
+  private readonly serverInstanceId: string;
 
-  constructor(private readonly options: PadSessionOptions) {}
+  constructor(private readonly options: PadSessionOptions) {
+    this.serverInstanceId = options.serverInstanceId ?? token();
+  }
+
+  public getServerInstanceId(): string {
+    return this.serverInstanceId;
+  }
 
   public activeSlotCount(deviceId: string): number {
     return this.devices.get(deviceId)?.slots.filter(s => s.snapshot.status !== 'idle').length ?? 0;
@@ -211,7 +219,24 @@ export class PadSessionController {
         dev = undefined;
       }
       if (mode === 'resume' && (!dev || dev.activeWs || dev.controllerToken !== msg.controllerToken)) {
+        // After a gateway restart, an authenticated Pad device presenting a previous instance's
+        // serverInstanceId with no active controller gets a clean cold-reset instead of 4002 takeover.
+        if (
+          !dev &&
+          typeof msg.serverInstanceId === 'string' &&
+          msg.serverInstanceId.length > 0 &&
+          msg.serverInstanceId !== this.serverInstanceId
+        ) {
+          send(ws, { type: 'PAD_SESSION_RESET', serverInstanceId: this.serverInstanceId });
+          ws.close(4003, 'server-restarted');
+          return;
+        }
         displace(ws, 'session-replaced');
+        return;
+      }
+      if (mode === 'connect' && msg.coldRestoreOnly === true && dev?.activeWs) {
+        // Two stale tabs both received 4003 after restart; only the first acquires control (A-33).
+        displace(ws, 'session-already-restored');
         return;
       }
       const restore = this.activeSlotCount(deviceId) === 0 ? restoreSlots ?? [] : [];
@@ -272,7 +297,8 @@ export class PadSessionController {
         libraryRevision: state.libraryRevision ?? 0, revision: state.revision ?? 0,
       });
       send(ws, {
-        type: 'PAD_WELCOME', deviceId, controllerToken: dev.controllerToken, ...library,
+        type: 'PAD_WELCOME', deviceId, serverInstanceId: this.serverInstanceId,
+        controllerToken: dev.controllerToken, ...library,
         statusSeq: this.statusSeq, liveStatuses: this.projectStatuses(), authSummary,
         slots: dev.slots.map(s => s.snapshot),
       });

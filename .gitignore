@@ -13,6 +13,15 @@ src/native/livehub-core.darwin-*.node
 .env
 .env.*
 
+# Headless gateway runtime data & credential transfer files
+data/
+yourown-live-data/
+import-auth-cookies.json
+paired-devices.json
+*auth-cookies*.json
+livehub-state.json
+livehub-watch-stats.json
+
 # Logs & OS files
 *.log
 npm-debug.log*

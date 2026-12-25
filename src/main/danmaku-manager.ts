@@ -428,6 +428,7 @@ interface DanmakuManagerOptions extends CastDanmakuCallbacks {
   emitSuperChat?: (ev: SuperChatEvent) => void;
   emitStatus?: (ev: DanmakuStatusEvent) => void;
   getSession?: () => Session;
+  getScopedCookies?: (url: string) => Promise<Electron.Cookie[]>;
   sendMinIntervalMs?: number;
 }
 
@@ -568,6 +569,9 @@ export class DanmakuManager {
   private roomSuperChats = new Map<string, RoomSuperChatStore>();
   private biliRealRidCache = new Map<string, number>();
   private sendBudgets = new Map<PlatformId, { tail: Promise<void>; nextSendAt: number }>();
+  private sendIdentityEpochByPlatform = new Map<PlatformId, number>();
+  private activeSendControllersByPlatform = new Map<PlatformId, Set<AbortController>>();
+  private identitySwitchDepthByPlatform = new Map<PlatformId, number>();
   private readonly sendMinIntervalMs: number;
   private seq = 0;
   private msgSeq = 0;
@@ -587,6 +591,7 @@ export class DanmakuManager {
   private emitStatus?: (ev: DanmakuStatusEvent) => void;
   private castCallbacks: CastDanmakuCallbacks;
   private getSession?: () => Session;
+  private getScopedCookies?: (url: string) => Promise<Electron.Cookie[]>;
 
   constructor(
     emitBatchOrOpts: ((batch: DanmakuMessage[]) => void) |
@@ -599,6 +604,7 @@ export class DanmakuManager {
     this.emitStatus = opts.emitStatus;
     this.castCallbacks = opts;
     this.getSession = opts.getSession;
+    this.getScopedCookies = opts.getScopedCookies;
     this.sendMinIntervalMs = opts.sendMinIntervalMs ?? 1000;
   }
 
@@ -2301,6 +2307,52 @@ export class DanmakuManager {
   }
 
   // ==================== Direct Danmaku Sending ====================
+  /**
+   * Cancel all queued and in-flight danmaku sends for a platform and bump its
+   * identity generation so account switches never send old queued text under a new identity.
+   */
+  public cancelPlatformSends(platform: PlatformId): number {
+    const nextEpoch = (this.sendIdentityEpochByPlatform.get(platform) ?? 0) + 1;
+    this.sendIdentityEpochByPlatform.set(platform, nextEpoch);
+    const active = this.activeSendControllersByPlatform.get(platform);
+    if (active) {
+      for (const controller of Array.from(active)) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort listener errors
+        }
+      }
+      active.clear();
+    }
+    return nextEpoch;
+  }
+
+  public getPlatformSendEpoch(platform: PlatformId): number {
+    return this.sendIdentityEpochByPlatform.get(platform) ?? 0;
+  }
+
+  /**
+   * Enter a ref-counted identity switch window for `platform` (A-09).
+   * Cancels all queued/in-flight sends and rejects any new sends until the matching
+   * `endPlatformIdentitySwitch` runs after cookie replacement or rollback completes.
+   */
+  public beginPlatformIdentitySwitch(platform: PlatformId): number {
+    const nextDepth = (this.identitySwitchDepthByPlatform.get(platform) ?? 0) + 1;
+    this.identitySwitchDepthByPlatform.set(platform, nextDepth);
+    return this.cancelPlatformSends(platform);
+  }
+
+  public endPlatformIdentitySwitch(platform: PlatformId): void {
+    const cur = this.identitySwitchDepthByPlatform.get(platform) ?? 0;
+    if (cur <= 1) this.identitySwitchDepthByPlatform.delete(platform);
+    else this.identitySwitchDepthByPlatform.set(platform, cur - 1);
+  }
+
+  public isPlatformIdentitySwitching(platform: PlatformId): boolean {
+    return (this.identitySwitchDepthByPlatform.get(platform) ?? 0) > 0;
+  }
+
   public async sendDanmaku(
     platform: PlatformId,
     roomId: string,
@@ -2327,6 +2379,36 @@ export class DanmakuManager {
     if (!liveSession) {
       return { ok: false, error: '会话未就绪，请重试' };
     }
+    if (this.isPlatformIdentitySwitching(platform)) {
+      return { ok: false, error: '该平台正在切换登录态，请稍后重试' };
+    }
+
+    const startEpoch = this.getPlatformSendEpoch(platform);
+    const platformAbort = new AbortController();
+    let activeSet = this.activeSendControllersByPlatform.get(platform);
+    if (!activeSet) {
+      activeSet = new Set();
+      this.activeSendControllersByPlatform.set(platform, activeSet);
+    }
+    activeSet.add(platformAbort);
+    const combinedSignal = options?.signal
+      ? (typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([options.signal, platformAbort.signal])
+          : platformAbort.signal)
+      : platformAbort.signal;
+    const onParentAbort = () => platformAbort.abort();
+    if (options?.signal && typeof AbortSignal.any !== 'function') {
+      if (options.signal.aborted) platformAbort.abort();
+      else options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const scopedOptions: DanmakuSendOptions = {
+      signal: combinedSignal,
+      isStillValid: () =>
+        !this.isPlatformIdentitySwitching(platform) &&
+        this.getPlatformSendEpoch(platform) === startEpoch &&
+        !platformAbort.signal.aborted &&
+        options?.isStillValid?.() !== false,
+    };
 
     // 当前会话分区为每个平台保存一份登录态，桌面与所有 Pad 共用它。
     let budget = this.sendBudgets.get(platform);
@@ -2339,21 +2421,25 @@ export class DanmakuManager {
     budget.tail = new Promise<void>(resolve => { release = resolve; });
     try {
       await previous;
-      if (!isDanmakuSendValid(options)) return DANMAKU_SEND_CANCELLED;
+      if (!isDanmakuSendValid(scopedOptions)) return DANMAKU_SEND_CANCELLED;
       const waitMs = Math.ceil(budget.nextSendAt - performance.now());
-      if (waitMs > 0) await delay(waitMs, undefined, { signal: options?.signal });
-      if (!isDanmakuSendValid(options)) return DANMAKU_SEND_CANCELLED;
+      if (waitMs > 0) await delay(waitMs, undefined, { signal: scopedOptions.signal });
+      if (!isDanmakuSendValid(scopedOptions)) return DANMAKU_SEND_CANCELLED;
       try {
         return platform === 'douyu'
-          ? await this.douyuSender.send(liveSession, roomId, text, options)
-          : await this.sendBilibiliDanmaku(liveSession, roomId, text, options);
+          ? await this.douyuSender.send(liveSession, roomId, text, scopedOptions)
+          : await this.sendBilibiliDanmaku(liveSession, roomId, text, scopedOptions);
       } finally {
         budget.nextSendAt = performance.now() + this.sendMinIntervalMs;
       }
     } catch (error) {
-      if (!isDanmakuSendValid(options)) return DANMAKU_SEND_CANCELLED;
+      if (!isDanmakuSendValid(scopedOptions)) return DANMAKU_SEND_CANCELLED;
       throw error;
     } finally {
+      if (options?.signal && typeof AbortSignal.any !== 'function') {
+        options.signal.removeEventListener('abort', onParentAbort);
+      }
+      activeSet.delete(platformAbort);
       release();
     }
   }
@@ -2362,19 +2448,31 @@ export class DanmakuManager {
     liveSession: Session, roomId: string, text: string, options?: DanmakuSendOptions
   ): Promise<SendDanmakuResult> {
     try {
-      const cookies = await withRequestDeadline(
-        4500, () => liveSession.cookies.get({ domain: 'bilibili.com' }), options?.signal
+      const baseSendUrl = 'https://api.live.bilibili.com/msg/send';
+      // Fetch strictly by target URL (preferring CDP metadata adapter when supplied so CHIPS
+      // partitioned cookies are excluded from CSRF lookup and fallback headers; A-01 / F-14).
+      const rawCookies = await withRequestDeadline(
+        4500,
+        () => this.getScopedCookies
+          ? this.getScopedCookies(baseSendUrl)
+          : liveSession.cookies.get({ url: baseSendUrl }),
+        options?.signal
       );
       if (!isDanmakuSendValid(options)) return DANMAKU_SEND_CANCELLED;
-      const dedup = new Map<string, string>();
-      for (const c of cookies) {
-        if (!c.name || !c.value) continue;
-        if (!dedup.has(c.name) || (c.domain || '').startsWith('.')) {
-          dedup.set(c.name, c.value);
-        }
+      const sortedCookies = [...rawCookies].filter((c) => Boolean(c.name && c.value)).sort((a, b) => {
+        const pathDiff = (b.path?.length ?? 1) - (a.path?.length ?? 1);
+        if (pathDiff !== 0) return pathDiff;
+        const aHostOnly = !(a.domain || '').startsWith('.');
+        const bHostOnly = !(b.domain || '').startsWith('.');
+        if (aHostOnly !== bHostOnly) return aHostOnly ? -1 : 1;
+        return 0;
+      });
+      const firstByName = new Map<string, string>();
+      for (const c of sortedCookies) {
+        if (!firstByName.has(c.name)) firstByName.set(c.name, c.value);
       }
-      const sessdata = dedup.get('SESSDATA') || '';
-      const biliJct = dedup.get('bili_jct') || '';
+      const sessdata = firstByName.get('SESSDATA') || '';
+      const biliJct = firstByName.get('bili_jct') || '';
       if (!sessdata || !biliJct) {
         return {
           ok: false,
@@ -2468,8 +2566,8 @@ export class DanmakuManager {
           await delay(this.sendMinIntervalMs, undefined, { signal: options?.signal });
         }
         if (!isDanmakuSendValid(options)) return DANMAKU_SEND_CANCELLED;
-        const cookieHeader = Array.from(dedup.entries())
-          .map(([k, v]) => `${k}=${v}`)
+        const cookieHeader = sortedCookies
+          .map((c) => `${c.name}=${c.value}`)
           .join('; ');
         try {
           respJson = await fetchJsonWithTimeout<BiliSendReply>(

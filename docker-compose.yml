@@ -1,0 +1,41 @@
+services:
+  yourown-live-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: yourown-live-gateway:latest
+    container_name: yourown-live-gateway
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 20s
+    user: "10001:10001"
+    shm_size: "512m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - seccomp=./docker/seccomp-chromium.json
+    environment:
+      TZ: Asia/Shanghai
+      YOUROWN_LIVE_HEADLESS: "1"
+      YOUROWN_LIVE_USER_DATA: /data
+      YOUROWN_LIVE_DISPLAY: ${YOUROWN_LIVE_DISPLAY:-:99}
+      YOUROWN_LIVE_CAST_BIND: ${YOUROWN_LIVE_CAST_BIND:-192.168.1.100}
+      YOUROWN_LIVE_CAST_PORT: ${YOUROWN_LIVE_CAST_PORT:-19527}
+      YOUROWN_LIVE_ADMIN_BIND: ${YOUROWN_LIVE_ADMIN_BIND:-192.168.1.100}
+      YOUROWN_LIVE_ADMIN_PORT: ${YOUROWN_LIVE_ADMIN_PORT:-19528}
+      YOUROWN_LIVE_ADMIN_TOKEN: ${YOUROWN_LIVE_ADMIN_TOKEN:-}
+      YOUROWN_LIVE_ELECTRON_ARGS: ${YOUROWN_LIVE_ELECTRON_ARGS:-}
+    volumes:
+      - ${YOUROWN_LIVE_DATA_DIR:-/srv/yourown-live-data}:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/bash",
+          "-c",
+          "DISP=\"$${YOUROWN_LIVE_DISPLAY:-:99}\"; test -S \"/tmp/.X11-unix/X$${DISP#:}\" && test -f /tmp/electron.pid && kill -0 \"$$(cat /tmp/electron.pid)\" 2>/dev/null && exec 3<>/dev/tcp/\"$${YOUROWN_LIVE_CAST_BIND}\"/\"$${YOUROWN_LIVE_CAST_PORT}\""
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s

@@ -297,6 +297,19 @@ export interface PlatformAuthInfo {
 
 export type AuthStatusMap = Record<PlatformId, PlatformAuthInfo>;
 
+export interface CookieTransferResult {
+  ok: boolean;
+  cancelled?: boolean;
+  platforms: PlatformId[];
+  exportedCount?: number;
+  importedCount?: number;
+  removedCount?: number;
+  sessionCookieCount: number;
+  skippedCount: number;
+  warnings: string[];
+  error?: string;
+}
+
 export interface ResolvedLiveInput {
   ok: boolean;
   platform?: ChannelPlatform;
@@ -973,6 +986,8 @@ export interface LiveHubAPI {
   openPlatformLogin: (platform: PlatformId) => Promise<void>;
   getAuthStatus: () => Promise<AuthStatusMap>;
   clearPlatformCookies: (platform?: PlatformId) => Promise<AuthStatusMap>;
+  exportAuthCookies: (platforms?: PlatformId[]) => Promise<CookieTransferResult>;
+  importAuthCookies: (platforms?: PlatformId[]) => Promise<CookieTransferResult>;
   getWebviewPreloadPath: () => Promise<string>;
   wakeWebview: (webContentsId: number, width?: number, height?: number) => Promise<void>;
   registerFreeWebContents: (webContentsId: number) => Promise<void>;

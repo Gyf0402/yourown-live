@@ -86,6 +86,10 @@ const api: LiveHubAPI = {
   getAuthStatus: () => ipcRenderer.invoke('livehub:get-auth-status'),
   clearPlatformCookies: (platform?: PlatformId) =>
     ipcRenderer.invoke('livehub:clear-cookies', platform),
+  exportAuthCookies: (platforms?: PlatformId[]) =>
+    ipcRenderer.invoke('livehub:export-auth-cookies', platforms),
+  importAuthCookies: (platforms?: PlatformId[]) =>
+    ipcRenderer.invoke('livehub:import-auth-cookies', platforms),
   getWebviewPreloadPath: () => ipcRenderer.invoke('livehub:get-webview-preload'),
   wakeWebview: (webContentsId: number, width?: number, height?: number) =>
     ipcRenderer.invoke('livehub:wake-webview', webContentsId, width, height),
