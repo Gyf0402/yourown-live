@@ -7,9 +7,15 @@ import { cancelIncompleteBootAttempt, confirmHealthyBoot, recordBootFailureAndRo
 const BUILTIN_RECOVERY_ARG = '--yourown-live-builtin-recovery';
 
 function bootstrap(): void {
+  const isHeadless = process.env.YOUROWN_LIVE_HEADLESS === '1';
+  const userDataOverride = process.env.YOUROWN_LIVE_USER_DATA?.trim();
+  if (userDataOverride) {
+    // Set userData before single-instance lock so both lock socket and sessionData follow the volume (F-20).
+    app.setPath('userData', path.resolve(userDataOverride));
+  }
   // 启动选择会修改待验证次数。副实例必须在读取状态之前退出。
   if (!app.requestSingleInstanceLock()) {
-    app.exit(0);
+    app.exit(isHeadless ? 1 : 0);
     return;
   }
   const builtinAppPath = app.getAppPath();
@@ -23,7 +29,7 @@ function bootstrap(): void {
   globalThis.__YOUROWN_LIVE_RUNTIME__ = runtime;
   const recovery = process.argv.includes(BUILTIN_RECOVERY_ARG);
   if (recovery) process.argv.splice(process.argv.indexOf(BUILTIN_RECOVERY_ARG), 1);
-  if (recovery || (!app.isPackaged && process.env.YOUROWN_LIVE_FORCE_HOT_UPDATE !== '1')) {
+  if (isHeadless || recovery || (!app.isPackaged && process.env.YOUROWN_LIVE_FORCE_HOT_UPDATE !== '1')) {
     require('./main');
     return;
   }

@@ -107,6 +107,43 @@ export const CHANNEL_PLATFORM_LIST: ChannelPlatformMeta[] = [
   WEB_PLATFORM_META,
 ];
 
+/**
+ * Canonical mapping between the 5 live platforms and the 6 cookie domains used
+ * for login migration and platform-scoped cookie clearing (never touches free-web
+ * or third-party OAuth cookies).
+ */
+export const PLATFORM_COOKIE_DOMAINS: Record<PlatformId, readonly string[]> = {
+  huya: ['huya.com', 'yy.com'],
+  douyu: ['douyu.com'],
+  bilibili: ['bilibili.com'],
+  douyin: ['douyin.com'],
+  xiaohongshu: ['xiaohongshu.com'],
+};
+
+export function cookieDomainMatches(cookieDomain: string | undefined, domainKeyword: string): boolean {
+  const clean = (cookieDomain || '').toLowerCase().replace(/^\.+/, '');
+  const keyword = domainKeyword.toLowerCase().replace(/^\.+/, '');
+  if (!clean || !keyword) return false;
+  return clean === keyword || clean.endsWith(`.${keyword}`);
+}
+
+export function getPlatformForCookieDomain(cookieDomain: string | undefined): PlatformId | undefined {
+  for (const { id } of PLATFORM_LIST) {
+    if (PLATFORM_COOKIE_DOMAINS[id].some((domain) => cookieDomainMatches(cookieDomain, domain))) {
+      return id;
+    }
+  }
+  return undefined;
+}
+
+export const PLATFORM_COOKIE_SCOPE_NOTES: Record<PlatformId, string> = {
+  bilibili: '高画质 + 直连发弹幕',
+  douyu: '高画质 + 直连发弹幕',
+  huya: '部分房间高画质（无头直连不支持发弹幕）',
+  douyin: '仅桌面网页模式生效（直连模式始终走匿名流）',
+  xiaohongshu: '仅桌面网页模式生效（直连模式始终走匿名请求）',
+};
+
 export function isLivePlatform(
   platform: ChannelPlatform | null | undefined
 ): platform is PlatformId {

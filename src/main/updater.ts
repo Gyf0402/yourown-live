@@ -147,6 +147,25 @@ interface ReleaseAssets {
   checksumsUrl?: string;
 }
 
+export function filterAssetsForPlatform(
+  assets: ReleaseAssets,
+  platform: NodeJS.Platform = process.platform
+): ReleaseAssets {
+  if (platform === 'win32') {
+    return { ...assets, macDmgAsset: undefined };
+  }
+  if (platform === 'darwin') {
+    return { ...assets, installerAsset: undefined, portableAsset: undefined };
+  }
+  // Linux and other platforms do not have desktop full installer assets; keep hot-update & checksums.
+  return {
+    ...assets,
+    installerAsset: undefined,
+    portableAsset: undefined,
+    macDmgAsset: undefined,
+  };
+}
+
 export function pickAssets(assets: GithubAssetPayload[] = [], tag: string): ReleaseAssets {
   const picked: ReleaseAssets = {};
   for (const a of assets) {
@@ -503,7 +522,8 @@ export async function checkForAppUpdates(overrideCurrentVersion?: string): Promi
   const portable = isPortableInstall();
   const headers = { 'User-Agent': `YourOwn-Live/${currentVersion}` };
 
-  async function result(tag: string, data: GithubReleasePayload, assets: ReleaseAssets): Promise<AppUpdateCheckResult> {
+  async function result(tag: string, data: GithubReleasePayload, rawAssets: ReleaseAssets): Promise<AppUpdateCheckResult> {
+    const assets = filterAssetsForPlatform(rawAssets, process.platform);
     const latestVersion = normalizeVersion(tag);
     const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
     const { installerAsset, portableAsset, macDmgAsset, checksumsUrl } = assets;
@@ -1511,10 +1531,19 @@ export async function installDownloadedUpdate(
     if (path.dirname(resolvedTarget) + path.sep !== allowedDir) {
       return { ok: false, error: '无效的安装文件路径' };
     }
+    const lower = resolvedTarget.toLowerCase();
+    if (
+      (lower.endsWith('.exe') || lower.endsWith('.zip')) &&
+      process.platform !== 'win32'
+    ) {
+      return { ok: false, error: '当前系统不支持安装 Windows 更新包' };
+    }
+    if (lower.endsWith('.dmg') && process.platform !== 'darwin') {
+      return { ok: false, error: '当前系统不支持打开 macOS DMG 安装包' };
+    }
     if (!verifiedDownloadedFiles.has(resolvedTarget)) {
       return { ok: false, notReady: true, error: '安装包尚未完成官方校验，请重新下载' };
     }
-    const lower = resolvedTarget.toLowerCase();
     if (lower.endsWith('.exe')) {
       acquireExitAction();
       acquired = true;

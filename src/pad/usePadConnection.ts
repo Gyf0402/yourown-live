@@ -32,6 +32,7 @@ type Stat = Pick<LiveRoomStatus, 'status' | 'title' | 'checkedAt' | 'stale'>;
 type Statuses = Record<string, Stat>;
 type Welcome = Library & {
   type: 'PAD_WELCOME';
+  serverInstanceId?: string;
   controllerToken: string;
   slots: PadSnapshot[];
   liveStatuses: Statuses;
@@ -44,6 +45,7 @@ type ServerFrame = Welcome | PadDanmakuEventFrame
   | { type: 'PAD_LIVE_STATUSES'; statusSeq: number; statuses: Statuses }
   | { type: 'PAD_AUTH_SYNC'; authSummary: PadPlatformAuthSummary }
   | ({ type: 'PAD_ACK'; cmdId?: string } & SendDanmakuResult)
+  | { type: 'PAD_SESSION_RESET'; serverInstanceId?: string }
   | { type: 'PAD_TAKEN_OVER' | 'REVOKED' };
 
 type SlotCallback<T> = (value: T) => void;
@@ -91,6 +93,8 @@ export function usePadConnection(options: Options) {
   const wsRef = useRef<WebSocket | null>(null);
   const readyRef = useRef(false);
   const controllerTokenRef = useRef<string | undefined>(undefined);
+  const serverInstanceIdRef = useRef<string | undefined>(undefined);
+  const coldRestoreOnlyRef = useRef(false);
   const connGenRef = useRef(0);
   const pending = useRef(new Map<string, (result: SendDanmakuResult) => void>());
   const danmakuListeners = useRef(new Map<number, Set<SlotCallback<DanmakuMessage[]>>>());
@@ -168,8 +172,22 @@ export function usePadConnection(options: Options) {
       clearTimers();
       disconnect(next === 'taken-over' ? '平板已在其他窗口接管' : '平板配对已撤销');
       controllerTokenRef.current = undefined;
+      serverInstanceIdRef.current = undefined;
+      coldRestoreOnlyRef.current = false;
       setPhase(next);
       if (next === 'revoked') optionsRef.current.onRevoked();
+    }
+
+    function coldResetAndReconnect() {
+      if (disposed || blocked) return;
+      clearTimers();
+      controllerTokenRef.current = undefined;
+      serverInstanceIdRef.current = undefined;
+      coldRestoreOnlyRef.current = true;
+      disconnect('服务已重启，正在恢复画面');
+      attempt = 0;
+      setPhase('reconnecting');
+      void connect('connect', false);
     }
 
     function retry(initialMode: Mode, withTicket: boolean) {
@@ -192,6 +210,8 @@ export function usePadConnection(options: Options) {
     function acceptFrame(frame: ServerFrame, mode: Mode) {
       if (frame.type === 'PAD_WELCOME') {
         controllerTokenRef.current = frame.controllerToken;
+        serverInstanceIdRef.current = typeof frame.serverInstanceId === 'string' ? frame.serverInstanceId : undefined;
+        coldRestoreOnlyRef.current = false;
         attempt = 0;
         readyRef.current = true;
         libraryRevision = -1;
@@ -205,6 +225,10 @@ export function usePadConnection(options: Options) {
         acceptLibrary(frame);
         setSuperChatResyncToken((previous) => previous + 1);
         setPhase('connected');
+        return;
+      }
+      if (frame.type === 'PAD_SESSION_RESET') {
+        coldResetAndReconnect();
         return;
       }
       if (frame.type === 'PAD_TAKEN_OVER' || frame.type === 'REVOKED') {
@@ -315,8 +339,13 @@ export function usePadConnection(options: Options) {
             restoreIds.set(cmdId, slot.slotIndex);
             return { ...slot, cmdId };
           });
-        ws.send(JSON.stringify({ type: 'PAD_HELLO', mode, codecs, restoreSlots,
-          controllerToken: mode === 'resume' ? controllerTokenRef.current : undefined }));
+        const coldRestoreOnly = mode === 'connect' && coldRestoreOnlyRef.current;
+        ws.send(JSON.stringify({
+          type: 'PAD_HELLO', mode, codecs, restoreSlots,
+          ...(coldRestoreOnly ? { coldRestoreOnly: true } : {}),
+          controllerToken: mode === 'resume' ? controllerTokenRef.current : undefined,
+          serverInstanceId: mode === 'resume' ? serverInstanceIdRef.current : undefined,
+        }));
       };
       ws.onmessage = ({ data }) => {
         if (!current() || typeof data !== 'string') return;
@@ -329,6 +358,10 @@ export function usePadConnection(options: Options) {
       ws.onclose = ({ code }) => {
         if (!current()) return;
         clearTimers();
+        if (code === 4003) {
+          coldResetAndReconnect();
+          return;
+        }
         if (code === 4002 || code === 4001) {
           stop(code === 4002 ? 'taken-over' : 'revoked');
           return;
@@ -342,6 +375,7 @@ export function usePadConnection(options: Options) {
     takeoverRef.current = () => {
       if (disposed || !blocked) return;
       blocked = false;
+      coldRestoreOnlyRef.current = false;
       attempt = 0;
       setPhase('connecting');
       void connect('takeover');

@@ -178,18 +178,36 @@ export function UpdateModal({
   const isExtracting = downloadState.phase === 'extracting';
   const isBusy = isDownloading || isVerifying || isExtracting;
   const isMac = window.livehub.platform === 'darwin';
+  const isWin = window.livehub.platform === 'win32';
   const hot = updateInfo.hotUpdate;
   const hotVersion = hot?.targetVersion;
   const hotBundle = hot?.eligible ? hot.bundle : undefined;
   const readyVersion = stagedHotUpdateVersion ?? (hot?.alreadyStaged ? hotVersion : undefined);
 
-  const primaryAsset = isMac ? updateInfo.macDmgAsset : updateInfo.isPortableInstall
-    ? updateInfo.portableAsset || updateInfo.installerAsset : updateInfo.installerAsset || updateInfo.portableAsset;
-  const secondaryAsset = isMac ? undefined : updateInfo.isPortableInstall
-    ? updateInfo.installerAsset : updateInfo.portableAsset;
-  const completedAsset = completedFullAsset &&
-    (!updateInfo.ok || [primaryAsset?.name, secondaryAsset?.name].includes(completedFullAsset.fileName))
-    ? completedFullAsset : null;
+  const primaryAsset = isMac
+    ? updateInfo.macDmgAsset
+    : isWin
+      ? updateInfo.isPortableInstall
+        ? updateInfo.portableAsset || updateInfo.installerAsset
+        : updateInfo.installerAsset || updateInfo.portableAsset
+      : undefined;
+  const secondaryAsset = isWin
+    ? updateInfo.isPortableInstall
+      ? updateInfo.installerAsset
+      : updateInfo.portableAsset
+    : undefined;
+  const supportedAssetNames = [primaryAsset?.name, secondaryAsset?.name].filter(
+    (name): name is string => Boolean(name)
+  );
+  const matchesCurrentPlatformAsset = (fileName: string) =>
+    isMac ? /\.dmg$/i.test(fileName) : isWin ? /\.(exe|zip)$/i.test(fileName) : false;
+  const completedAsset =
+    completedFullAsset &&
+    (updateInfo.ok
+      ? supportedAssetNames.includes(completedFullAsset.fileName)
+      : matchesCurrentPlatformAsset(completedFullAsset.fileName))
+      ? completedFullAsset
+      : null;
   const isCompleted = Boolean(completedAsset);
   const completedIsExe = completedAsset?.filePath.toLowerCase().endsWith('.exe');
   const completedIsDmg = completedAsset?.filePath.toLowerCase().endsWith('.dmg');

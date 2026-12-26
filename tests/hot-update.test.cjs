@@ -626,8 +626,10 @@ test('macOS 更新检查、官方校验、下载暂存与全量 fallback', async
   assert.equal((await updater.installDownloadedUpdate(dmgPath, () => {})).notReady, true);
   assert.deepEqual(opened, [dmgPath]);
 
-  const installer = await updater.downloadUpdateAsset(result.installerAsset.url, exe, () => {});
-  assert.ok(installer.verifiedSha256);
+  // F-22: on macOS, Windows .exe installerAsset must be filtered out and rejected by main process.
+  assert.equal(result.installerAsset, undefined);
+  assert.equal(result.portableAsset, undefined);
+  assert.match((await updater.downloadUpdateAsset(`${downloadBase}/${exe}`, exe, () => {})).error, /未经主进程确认/);
   const request = {
     bundleUrl: result.hotUpdate.bundle.url, expectedSha256: checksum, mode: 'stage', targetVersion: version,
   };
@@ -676,8 +678,25 @@ test('macOS 更新检查、官方校验、下载暂存与全量 fallback', async
   assert.ok((await updater.downloadUpdateAsset(fallback.macDmgAsset.url, dmg, () => {}, { channel: 'mirror' })).ok);
   assert.ok(attempted.some((url) => url.startsWith('https://ghfast.top/')));
   assert.ok(!attempted.includes('https://blocked.public.example/asset'));
-  const overlapping = await updater.installDownloadedUpdate(installer.filePath, () => assert.fail('热更新重启已占用退出操作'));
-  assert.match(overlapping.error, /已有安装或重启操作/);
+  const crossPlatform = await updater.installDownloadedUpdate(path.join(updater.getUpdateTempDir(), exe), () => assert.fail('macOS 不得启动 Windows 安装包'));
+  assert.match(crossPlatform.error, /不支持安装 Windows/);
+  // A-37: restore Windows exit-mutex assertion while preserving macOS cross-platform rejection.
+  const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  apiLimited = false;
+  privateMirrorRedirect = false;
+  releaseAssets[4].digest = `sha256:${fullDigest}`;
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  try {
+    const winRes = await updater.checkForAppUpdates();
+    assert.ok(winRes.ok);
+    assert.ok(winRes.installerAsset);
+    const winExeDl = await updater.downloadUpdateAsset(winRes.installerAsset.url, exe, () => {});
+    assert.ok(winExeDl.ok && winExeDl.filePath, winExeDl.error);
+    const overlapping = await updater.installDownloadedUpdate(winExeDl.filePath, () => assert.fail('热更新重启已占用退出操作'));
+    assert.match(overlapping.error, /已有安装或重启操作/);
+  } finally {
+    if (origPlatform) Object.defineProperty(process, 'platform', origPlatform);
+  }
   const leftover = path.join(updater.getUpdateTempDir(), 'old.part');
   await fs.writeFile(leftover, 'stale');
   await updater.cleanStaleUpdateDownloads();

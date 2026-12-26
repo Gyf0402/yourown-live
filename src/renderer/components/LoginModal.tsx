@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_BOSS_KEY_SHORTCUT,
+  PLATFORM_COOKIE_SCOPE_NOTES,
   PLATFORM_LIST,
   formatBossKeyShortcut,
   parseBackupChannels,
@@ -145,6 +146,7 @@ export function LoginModal({
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = useState(false);
+  const [cookieTransferring, setCookieTransferring] = useState(false);
   const updateCheckMounted = useRef(false);
   useEffect(() => {
     updateCheckMounted.current = true;
@@ -250,6 +252,47 @@ export function LoginModal({
     }
   };
 
+  const handleExportCookies = async () => {
+    setCookieTransferring(true);
+    try {
+      const res = await window.livehub.exportAuthCookies();
+      if (res.cancelled) return;
+      if (res.ok) {
+        const warnText = res.warnings.length ? `（${res.warnings.join(' ')}）` : '';
+        setStatusMsg(
+          `已安全导出 ${res.exportedCount ?? 0} 条平台 Cookie（跳过 ${res.skippedCount} 条，权限 0600）${warnText}`
+        );
+      } else {
+        setStatusMsg(`导出 Cookie 失败：${res.error || '未知错误'}`);
+      }
+    } catch {
+      setStatusMsg('导出 Cookie 失败，请重试');
+    } finally {
+      setCookieTransferring(false);
+    }
+  };
+
+  const handleImportCookies = async () => {
+    setCookieTransferring(true);
+    try {
+      const res = await window.livehub.importAuthCookies();
+      if (res.cancelled) return;
+      if (res.ok) {
+        await onRefreshAuth();
+        const warnText = res.warnings.length ? `（${res.warnings.join(' ')}）` : '';
+        setStatusMsg(
+          `已导入 ${res.importedCount ?? 0} 条 Cookie（替换旧记录 ${res.removedCount ?? 0} 条，跳过 ${res.skippedCount} 条）${warnText}`
+        );
+      } else {
+        setStatusMsg(`导入 Cookie 失败：${res.error || '未知错误'}`);
+      }
+    } catch {
+      setStatusMsg('导入 Cookie 失败，请重试');
+    } finally {
+      setCookieTransferring(false);
+    }
+  };
+
   const handleCopyLogs = async () => {
     const codecSummary = `MSE H.264:${codecInfo.mseH264 ? '支持' : '不支持'} | MSE HEVC:${codecInfo.mseHevc ? '支持' : '不支持'} | AV1:${codecInfo.av1 ? '支持' : '不支持'}`;
     const header = appInfo
@@ -341,6 +384,12 @@ export function LoginModal({
                             ? '未登录 · 游客模式'
                             : '未登录 · 游客画质'}
                       </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: -2 }}>
+                      {PLATFORM_COOKIE_SCOPE_NOTES[p.id]}
+                      {(p.id === 'bilibili' || p.id === 'douyu') && auth?.loggedIn && (
+                        <span> · 弹幕发送：{auth.danmakuAuth?.ready ? '已就绪' : '缺少发送凭据'}</span>
+                      )}
                     </div>
                     <div className="login-card-actions">
                       <button
@@ -482,6 +531,19 @@ export function LoginModal({
               </div>
             )}
 
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <button
+                className="icon-btn"
+                onClick={() => {
+                  setActiveTab('backup');
+                  setStatusMsg(null);
+                }}
+              >
+                <Download size={13} />
+                <span>迁移登录态（导出/导入 Cookie）</span>
+              </button>
+            </div>
+
             <div className="info-box">
               <div>• 快捷键：`1`~`4` 切对应分屏独听 · `M` 静音当前屏 · `R` 刷新当前屏 · `Tab` 切焦点 · `Esc` 还原临时放大 · 滚轮调音量。</div>
               <div>• 登录状态保存在本机，供各分屏及斗鱼、B站直连发弹幕使用。</div>
@@ -531,6 +593,34 @@ export function LoginModal({
                   e.target.value = '';
                 }}
               />
+            </div>
+
+            <div className="info-box" style={{ marginTop: 10 }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>平台登录态迁移（Cookie）</div>
+              <div>• 导出/导入仅通过主进程原生文件对话框读写，原始 Cookie 不会经过渲染进程，导出文件权限固定为 <code>0600</code>。</div>
+              <div>• 按平台整组替换：导入或清除前会取消对应平台排队/在途弹幕发送并递增身份代次；仅覆盖六大平台域（含虎牙 <code>yy.com</code>），不会删除自由网页或第三方 OAuth Cookie。</div>
+              <div>• 会话 Cookie（无过期时间）重启后无法保留，分区（CHIPS）Cookie 会被跳过。B 站/斗鱼支持高画质与直连发弹幕；虎牙仅部分高画质；抖音/小红书直连模式始终走匿名流（Cookie 仅用于桌面网页模式）。</div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button
+                className="primary-btn"
+                style={{ flex: 1, height: 36 }}
+                disabled={cookieTransferring || typeof window.livehub.exportAuthCookies !== 'function'}
+                onClick={() => void handleExportCookies()}
+              >
+                <Download size={14} />
+                <span>{cookieTransferring ? '处理中…' : '导出平台 Cookie'}</span>
+              </button>
+              <button
+                className="icon-btn"
+                style={{ flex: 1, height: 36, borderRadius: 10 }}
+                disabled={cookieTransferring || typeof window.livehub.importAuthCookies !== 'function'}
+                onClick={() => void handleImportCookies()}
+              >
+                <Upload size={14} />
+                <span>{cookieTransferring ? '处理中…' : '导入平台 Cookie（整组替换）'}</span>
+              </button>
             </div>
           </div>
         )}

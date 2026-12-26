@@ -45,6 +45,12 @@ import type { WatchStatsTracker } from '../shared/watch-stats-tracker';
 import { CastStreamProxy, type CastStreamProxyOptions } from './cast-stream-proxy';
 import type { DanmakuManager } from './danmaku-manager';
 import { MAX_PAIRED_PADS, PadSessionController, padDanmakuLeaseId, safePadText, type PadSessionOptions } from './pad-session';
+import {
+  MAX_PAIRED_REMOTES,
+  PAIRED_DEVICE_TTL_MS,
+  PairedDeviceStore,
+  type PersistedPairedDevice,
+} from './paired-device-store';
 import { projectPadChannelItem } from './pad-projection';
 import { normalizeLiveTarget } from './restricted-http';
 import { recordDiagnostic } from './diagnostics';
@@ -59,7 +65,7 @@ const TV_WATCH_LEASE_TTL_MS = 7_500;
 const RECONNECT_MIN_INTERVAL_MS = 1_100;
 
 const VIRTUAL_NIC_RE =
-  /(wsl|hyper-v|vethernet|docker|vmware|virtualbox|vbox|tailscale|zerotier|clash|mihomo|sing-box|wireguard|tun|tap|utun|loopback|npcap)/i;
+  /(^br-[0-9a-f]{6,}|wsl|hyper-v|vethernet|docker|vmware|virtualbox|vbox|tailscale|zerotier|clash|mihomo|sing-box|wireguard|tun|tap|utun|loopback|npcap)/i;
 
 const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -129,6 +135,8 @@ type RemoteCommandOutcome = { ok: boolean; error?: string };
 interface PairedDeviceInternal extends CastPairedDevice {
   pendingPadHandshakes: number;
   newlyPairedUntil: number;
+  expiresAt: number;
+  codecsReported: boolean;
   sessionTokenHash: string;
   codecs: CodecProbeResult | null;
   hevcDisabledForRoomKey: string | null;
@@ -143,7 +151,6 @@ interface PairedDeviceInternal extends CastPairedDevice {
 interface PendingPairingInternal extends CastPairingRequest {
   claimSecretHash: string;
   approved: boolean;
-  approvedSessionToken: string | null;
   rejected: boolean;
 }
 
@@ -161,8 +168,15 @@ export interface CastServerDeps {
   getAuthSummary?: PadSessionOptions['getAuthSummary'];
   padFirstConnectGraceMs?: number;
   padSessionOptions?: Pick<PadSessionOptions,
-    'pingIntervalMs' | 'disconnectGraceMs' | 'acquireDanmaku' | 'releaseDanmaku' | 'sendMinIntervalMs'
+    'pingIntervalMs' | 'disconnectGraceMs' | 'acquireDanmaku' | 'releaseDanmaku' | 'sendMinIntervalMs' | 'serverInstanceId'
   >;
+  pairedDeviceStore?: PairedDeviceStore;
+  pairedDeviceTtlMs?: number;
+  strictPort?: boolean;
+  bindRetryAttempts?: number;
+  bindRetryDelayMs?: number;
+  requireExactBindAddress?: boolean;
+  enforceRestrictedTransport?: boolean;
   danmakuManager: DanmakuManager;
   watchStatsTracker: WatchStatsTracker;
   onStatusChanged?: (status: CastServerStatus) => void;
@@ -261,9 +275,16 @@ export class CastServer {
   private readonly streamProxy: CastStreamProxy;
   private readonly padSessions: PadSessionController;
   private serverGen = 0;
+  private stopGen = 0;
+  private lifecycleTail: Promise<void> = Promise.resolve();
+  private deviceMutationTail: Promise<void> = Promise.resolve();
+  private devicePersistRetryTimer?: NodeJS.Timeout;
+  private lastDevicePersistError?: string;
+  private pendingTargetSlotIndex: number | null = null;
   private pendingPadInputs = 0;
   private padAuthTimer?: NodeJS.Timeout;
   private padBootstrap: { tokenHash: string; rawToken: string; expiresAt: number } | null = null;
+  private strictPort: boolean;
 
   private enabled = false;
   private bindAddress = '';
@@ -303,6 +324,7 @@ export class CastServer {
 
   constructor(deps: CastServerDeps) {
     this.deps = deps;
+    this.strictPort = Boolean(deps.strictPort);
     this.streamProxy = new CastStreamProxy(deps.proxyOptions);
     this.padSessions = new PadSessionController({
       acquireDanmaku: (deviceId, slotIndex, platform, roomId, publishBinding) => {
@@ -361,9 +383,142 @@ export class CastServer {
     });
   }
 
-  private getActiveOrigin(): string | null {
+  public getActiveOrigin(): string | null {
     if (!this.httpServer || !this.actualPort || !this.bindAddress) return null;
     return `http://${this.bindAddress}:${this.actualPort}`;
+  }
+
+  public getServerInstanceId(): string {
+    return this.padSessions.getServerInstanceId();
+  }
+
+  public async loadPersistedDevices(): Promise<number> {
+    if (!this.deps.pairedDeviceStore) return 0;
+    const now = Date.now();
+    const restored = await this.deps.pairedDeviceStore.load(now);
+    // Reset all runtime transient maps/connections cleanly when restoring from disk (F-05).
+    for (const devId of Array.from(this.pairedDevices.keys())) {
+      this.revokeDeviceInternal(devId, false);
+    }
+    this.pairedDevices.clear();
+    this.tokenHashToDeviceId.clear();
+    this.ephemeralWsTickets.clear();
+    for (const rec of restored) {
+      const device: PairedDeviceInternal = {
+        deviceId: rec.deviceId,
+        role: rec.role,
+        deviceHint: rec.deviceHint,
+        ip: rec.ip,
+        connected: false,
+        pairedAt: rec.pairedAt,
+        lastSeenAt: rec.lastSeenAt,
+        expiresAt: rec.expiresAt,
+        pendingPadHandshakes: 0,
+        newlyPairedUntil: 0,
+        codecsReported: false,
+        playing: false,
+        sessionTokenHash: rec.sessionTokenHash,
+        codecs: null,
+        hevcDisabledForRoomKey: null,
+        preferHlsForRoomKey: null,
+        lastMediaTime: null,
+        lastHeartbeatAt: 0,
+        playingExpiryTimer: null,
+        processedCmdIds: new Map(),
+        wsClients: new Set(),
+      };
+      this.pairedDevices.set(device.deviceId, device);
+      this.tokenHashToDeviceId.set(device.sessionTokenHash, device.deviceId);
+    }
+    return this.pairedDevices.size;
+  }
+
+  private exportPersistedDevices(): PersistedPairedDevice[] {
+    const now = Date.now();
+    const list: PersistedPairedDevice[] = [];
+    for (const dev of this.pairedDevices.values()) {
+      if (dev.expiresAt <= now) continue;
+      list.push({
+        deviceId: dev.deviceId,
+        role: dev.role,
+        deviceHint: dev.deviceHint,
+        ip: dev.ip,
+        pairedAt: dev.pairedAt,
+        lastSeenAt: dev.lastSeenAt,
+        expiresAt: dev.expiresAt,
+        sessionTokenHash: dev.sessionTokenHash,
+      });
+    }
+    return list;
+  }
+
+  private persistDevices(overrideList?: PersistedPairedDevice[]): Promise<boolean> {
+    if (!this.deps.pairedDeviceStore) return Promise.resolve(true);
+    const list = overrideList ?? this.exportPersistedDevices();
+    return this.deps.pairedDeviceStore.enqueue(list).then((ok) => {
+      if (ok) {
+        this.lastDevicePersistError = undefined;
+        clearTimeout(this.devicePersistRetryTimer);
+        this.devicePersistRetryTimer = undefined;
+      } else if (!overrideList) {
+        this.lastDevicePersistError = '配对设备记录写入磁盘失败，正在自动重试';
+        this.scheduleDevicePersistRetry();
+      }
+      return ok;
+    });
+  }
+
+  private scheduleDevicePersistRetry(): void {
+    if (this.devicePersistRetryTimer || !this.deps.pairedDeviceStore) return;
+    this.devicePersistRetryTimer = setTimeout(() => {
+      this.devicePersistRetryTimer = undefined;
+      if (this.lastDevicePersistError) {
+        void this.persistDevices();
+      }
+    }, 5_000);
+    this.devicePersistRetryTimer.unref?.();
+  }
+
+  private runDeviceMutation<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.deviceMutationTail.then(op, op);
+    this.deviceMutationTail = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private isDeviceActiveAndUnexpired(dev: PairedDeviceInternal): boolean {
+    if (this.pairedDevices.get(dev.deviceId) !== dev) return false;
+    if (dev.expiresAt <= Date.now()) {
+      this.revokeDeviceInternal(dev.deviceId, true);
+      return false;
+    }
+    return true;
+  }
+
+  private pruneExpiredDevices(): boolean {
+    const now = Date.now();
+    let removed = false;
+    for (const dev of Array.from(this.pairedDevices.values())) {
+      if (dev.expiresAt <= now) {
+        this.revokeDeviceInternal(dev.deviceId, false);
+        removed = true;
+      }
+    }
+    if (removed) {
+      void this.persistDevices();
+    }
+    return removed;
+  }
+
+  private runLifecycle<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.lifecycleTail.then(op, op);
+    this.lifecycleTail = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   private getActiveTvInternal(): PairedDeviceInternal | null {
@@ -381,6 +536,7 @@ export class CastServer {
 
   public getStatus(): CastServerStatus {
     this.pruneExpiredPairings();
+    this.pruneExpiredDevices();
     const interfaces = enumerateLanInterfaces(Boolean(this.deps.allowLoopbackBindForTest));
     const effectiveBind =
       this.bindAddress && interfaces.some((i) => i.address === this.bindAddress)
@@ -449,7 +605,7 @@ export class CastServer {
           expiresAt,
         })),
       currentStream: this.currentStream,
-      error: this.lastError,
+      error: this.lastError ?? this.lastDevicePersistError,
     };
   }
 
@@ -491,105 +647,140 @@ export class CastServer {
     return st;
   }
 
-  public async updateConfig(patch: CastConfigPatch): Promise<CastServerStatus> {
-    let needRestartServer = false;
-    let needRefreshStream = false;
-    let needPushTvSettings = false;
-
-    if (typeof patch.bindAddress === 'string' && patch.bindAddress.trim() !== this.bindAddress) {
-      this.bindAddress = patch.bindAddress.trim();
-      if (this.enabled) needRestartServer = true;
-    }
-    if (
-      typeof patch.port === 'number' &&
-      Number.isFinite(patch.port) &&
-      patch.port >= 1024 &&
-      patch.port <= 65535 &&
-      Math.floor(patch.port) !== this.preferredPort
-    ) {
-      this.preferredPort = Math.floor(patch.port);
-      if (this.enabled) needRestartServer = true;
-    }
-    const rawPanes = this.deps.getPersistedState().settings.panes;
-    const allocatedCount = Array.isArray(rawPanes) ? Math.max(1, rawPanes.length) : BASE_PANE_SLOTS;
-    if (
-      typeof patch.targetSlotIndex === 'number' &&
-      Number.isInteger(patch.targetSlotIndex) &&
-      patch.targetSlotIndex >= 0 &&
-      patch.targetSlotIndex < Math.min(MAX_DESKTOP_PANE_SLOTS, allocatedCount) &&
-      patch.targetSlotIndex !== this.targetSlotIndex
-    ) {
-      const activeTv = this.getActiveTvInternal();
-      if (activeTv) {
-        this.clearDevicePlayingLease(activeTv);
-        this.deps.danmakuManager.releaseReceiverLeases(activeTv.deviceId);
+  public updateConfig(patch: CastConfigPatch): Promise<CastServerStatus> {
+    const expectedStopGen = this.stopGen;
+    return this.runLifecycle(async () => {
+      // Only a stopAllCasting()/shutdown() cancels queued updates; adjacent updateConfig()
+      // patches execute in FIFO order without dropping earlier side effects (A-10).
+      if (expectedStopGen !== this.stopGen) {
+        return this.getStatus();
       }
-      this.clearTvWatchLease();
-      this.targetSlotIndex = patch.targetSlotIndex;
-      this.triedLineIds.clear();
-      this.forcedLineId = undefined;
-      this.recentFailTimestamps = [];
-      needRefreshStream = true;
-    }
-    if (typeof patch.localSuspendOnPlaying === 'boolean') {
-      this.localSuspendOnPlaying = patch.localSuspendOnPlaying;
-    }
-    if (
-      typeof patch.tvDanmakuScale === 'number' &&
-      patch.tvDanmakuScale >= 0.8 &&
-      patch.tvDanmakuScale <= 2.4
-    ) {
-      this.tvDanmakuScale = Math.round(patch.tvDanmakuScale * 100) / 100;
-      needPushTvSettings = true;
-    }
+      let needRestartServer = false;
+      let needRefreshStream = false;
+      let needPushTvSettings = false;
 
-    const wantEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : this.enabled;
+      if (typeof patch.bindAddress === 'string' && patch.bindAddress.trim() !== this.bindAddress) {
+        this.bindAddress = patch.bindAddress.trim();
+        if (this.enabled) needRestartServer = true;
+      }
+      if (
+        typeof patch.port === 'number' &&
+        Number.isFinite(patch.port) &&
+        patch.port >= 1024 &&
+        patch.port <= 65535 &&
+        Math.floor(patch.port) !== this.preferredPort
+      ) {
+        this.preferredPort = Math.floor(patch.port);
+        if (this.enabled) needRestartServer = true;
+      }
+      const rawPanes = this.deps.getPersistedState().settings.panes;
+      const allocatedCount = Array.isArray(rawPanes) ? Math.max(1, rawPanes.length) : BASE_PANE_SLOTS;
+      if (
+        typeof patch.targetSlotIndex === 'number' &&
+        Number.isInteger(patch.targetSlotIndex) &&
+        patch.targetSlotIndex >= 0 &&
+        patch.targetSlotIndex < Math.min(MAX_DESKTOP_PANE_SLOTS, allocatedCount) &&
+        patch.targetSlotIndex !== this.targetSlotIndex
+      ) {
+        const activeTv = this.getActiveTvInternal();
+        if (activeTv) {
+          this.clearDevicePlayingLease(activeTv);
+          this.deps.danmakuManager.releaseReceiverLeases(activeTv.deviceId);
+        }
+        this.clearTvWatchLease();
+        this.targetSlotIndex = patch.targetSlotIndex;
+        this.triedLineIds.clear();
+        this.forcedLineId = undefined;
+        this.recentFailTimestamps = [];
+        needRefreshStream = true;
+      }
+      if (typeof patch.localSuspendOnPlaying === 'boolean') {
+        this.localSuspendOnPlaying = patch.localSuspendOnPlaying;
+      }
+      if (
+        typeof patch.tvDanmakuScale === 'number' &&
+        patch.tvDanmakuScale >= 0.8 &&
+        patch.tvDanmakuScale <= 2.4
+      ) {
+        this.tvDanmakuScale = Math.round(patch.tvDanmakuScale * 100) / 100;
+        needPushTvSettings = true;
+      }
 
-    if (!wantEnabled) {
-      await this.stopHttpServer();
-      this.enabled = false;
-      this.lastError = undefined;
+      const wantEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : this.enabled;
+
+      if (!wantEnabled) {
+        await this.stopHttpServer();
+        this.enabled = false;
+        this.lastError = undefined;
+        const st = this.getStatus();
+        this.deps.onStatusChanged?.(st);
+        return st;
+      }
+
+      if (!this.httpServer || needRestartServer) {
+        await this.stopHttpServer();
+        if (expectedStopGen !== this.stopGen) {
+          this.enabled = false;
+          return this.getStatus();
+        }
+        this.enabled = true;
+        await this.startHttpServer(expectedStopGen);
+        if (expectedStopGen !== this.stopGen) {
+          await this.stopHttpServer();
+          return this.getStatus();
+        }
+      } else {
+        this.enabled = true;
+      }
+
+      if (needRefreshStream) {
+        void this.syncTargetSlotStream(true);
+      } else if (needPushTvSettings) {
+        this.broadcastTvSettings();
+        this.broadcastRemoteState();
+      }
+
       const st = this.getStatus();
       this.deps.onStatusChanged?.(st);
       return st;
-    }
+    });
+  }
 
-    if (!this.httpServer || needRestartServer) {
+  public stopAllCasting(): Promise<CastServerStatus> {
+    this.stopGen++;
+    return this.runLifecycle(async () => {
+      this.pendingPairings.clear();
+      this.remoteBootstrap = null;
+      this.padBootstrap = null;
       await this.stopHttpServer();
-      this.enabled = true;
-      await this.startHttpServer();
-    } else {
-      this.enabled = true;
-    }
-
-    if (needRefreshStream) {
-      void this.syncTargetSlotStream(true);
-    } else if (needPushTvSettings) {
-      this.broadcastTvSettings();
-      this.broadcastRemoteState();
-    }
-
-    const st = this.getStatus();
-    this.deps.onStatusChanged?.(st);
-    return st;
+      this.enabled = false;
+      for (const devId of Array.from(this.pairedDevices.keys())) {
+        this.revokeDeviceInternal(devId, false);
+      }
+      const persisted = await this.persistDevices();
+      this.lastError = persisted ? undefined : '已停止服务，但清空已配对设备落盘失败，请检查数据卷';
+      const st = this.getStatus();
+      this.deps.onStatusChanged?.(st);
+      return st;
+    });
   }
 
-  public async stopAllCasting(): Promise<CastServerStatus> {
-    for (const devId of Array.from(this.pairedDevices.keys())) {
-      this.revokeDeviceInternal(devId);
-    }
-    this.pendingPairings.clear();
-    this.remoteBootstrap = null;
-    await this.stopHttpServer();
-    this.enabled = false;
-    this.lastError = undefined;
-    const st = this.getStatus();
-    this.deps.onStatusChanged?.(st);
-    return st;
-  }
-
-  public async shutdown(): Promise<void> {
-    await this.stopAllCasting();
+  /**
+   * Graceful non-revoking server shutdown (F-08): closes listeners, disconnects active
+   * sockets, releases leases, and drains the paired-device queue while KEEPING paired
+   * devices persisted on disk for seamless container restarts.
+   */
+  public shutdown(): Promise<void> {
+    this.stopGen++;
+    return this.runLifecycle(async () => {
+      clearTimeout(this.devicePersistRetryTimer);
+      this.devicePersistRetryTimer = undefined;
+      await this.stopHttpServer();
+      this.enabled = false;
+      this.lastError = undefined;
+      await this.deviceMutationTail;
+      await this.deps.pairedDeviceStore?.drain();
+    });
   }
 
   private clearDevicePlayingLease(dev: PairedDeviceInternal): void {
@@ -622,29 +813,52 @@ export class CastServer {
     this.deps.watchStatsTracker.clearExternalLeases('tv:');
   }
 
-  private async startHttpServer(): Promise<void> {
-    const interfaces = enumerateLanInterfaces(Boolean(this.deps.allowLoopbackBindForTest));
-    if (interfaces.length === 0) {
-      this.lastError = '未检测到可用的局域网 IPv4 网卡，请检查 Wi-Fi 或网线连接';
-      recordDiagnostic('warn', 'cast', this.lastError);
-      return;
+  private async startHttpServer(expectedGen: number): Promise<void> {
+    const maxAttempts = this.strictPort && this.bindAddress
+      ? Math.max(1, this.deps.bindRetryAttempts ?? 1)
+      : 1;
+    const retryDelayMs = Math.max(0, this.deps.bindRetryDelayMs ?? 1500);
+    let chosen: CastNetworkInterfaceInfo | undefined;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (expectedGen !== this.stopGen) return;
+      const interfaces = enumerateLanInterfaces(Boolean(this.deps.allowLoopbackBindForTest));
+      if (this.bindAddress) {
+        const exact = interfaces.find((i) => i.address === this.bindAddress);
+        if (exact) {
+          chosen = exact;
+          break;
+        }
+        this.lastError = `所选局域网网卡 (${this.bindAddress}) 当前不可用，请重新选择可用网卡`;
+      } else if (this.deps.requireExactBindAddress) {
+        this.lastError = '无头模式必须显式指定固定局域网绑定地址';
+      } else if (interfaces.length > 0) {
+        chosen = interfaces[0];
+        break;
+      } else {
+        this.lastError = '未检测到可用的局域网 IPv4 网卡，请检查 Wi-Fi 或网线连接';
+      }
+      if (attempt < maxAttempts) {
+        recordDiagnostic('warn', 'cast', `${this.lastError}（第 ${attempt}/${maxAttempts} 次重试中）`);
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, retryDelayMs);
+          timer.unref?.();
+        });
+      }
     }
 
-    let chosen = interfaces[0];
-    if (this.bindAddress) {
-      const exact = interfaces.find((i) => i.address === this.bindAddress);
-      if (!exact) {
-        this.lastError = `所选局域网网卡 (${this.bindAddress}) 当前不可用，请重新选择可用网卡`;
-        recordDiagnostic('warn', 'cast', this.lastError);
-        return;
-      }
-      chosen = exact;
+    if (!chosen) {
+      recordDiagnostic('warn', 'cast', this.lastError || '未找到可用的绑定网卡');
+      return;
     }
+    if (expectedGen !== this.stopGen) return;
 
     this.bindAddress = chosen.address;
     this.lastError = undefined;
+    const portAttempts = this.strictPort ? 1 : MAX_PORT_PROBES;
 
-    for (let offset = 0; offset < MAX_PORT_PROBES; offset++) {
+    for (let offset = 0; offset < portAttempts; offset++) {
+      if (expectedGen !== this.stopGen) return;
       const candidatePort = this.preferredPort + offset;
       if (candidatePort > 65535) break;
 
@@ -686,6 +900,17 @@ export class CastServer {
           server.listen(candidatePort, this.bindAddress);
         });
 
+        // Re-check stop generation after async listen to prevent stale listeners after shutdown (F-08).
+        if (expectedGen !== this.stopGen) {
+          try {
+            wss.close();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+          } catch {
+            // Ignore close errors
+          }
+          return;
+        }
+
         this.httpServer = server;
         this.wsServer = wss;
         this.actualPort = candidatePort;
@@ -705,16 +930,19 @@ export class CastServer {
         } catch {
           // Ignore
         }
-        if (code === 'EADDRINUSE') {
+        if (code === 'EADDRINUSE' && !this.strictPort) {
           continue;
         }
-        this.lastError = `启动局域网投屏服务失败：${err instanceof Error ? err.message : String(err)}`;
+        this.lastError =
+          code === 'EADDRINUSE'
+            ? `固定端口 ${candidatePort} 已被占用`
+            : `启动局域网投屏服务失败：${err instanceof Error ? err.message : String(err)}`;
         recordDiagnostic('error', 'cast', this.lastError);
         return;
       }
     }
 
-    this.lastError = `端口 ${this.preferredPort}..${this.preferredPort + MAX_PORT_PROBES - 1} 均被占用`;
+    this.lastError = `端口 ${this.preferredPort}..${this.preferredPort + portAttempts - 1} 均被占用`;
     recordDiagnostic('error', 'cast', this.lastError);
   }
 
@@ -734,6 +962,7 @@ export class CastServer {
       this.clearDevicePlayingLease(dev);
       if (dev.role === 'tv') this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
       dev.connected = false;
+      dev.codecsReported = false;
       dev.playing = false;
       for (const ws of dev.wsClients) {
         try {
@@ -801,6 +1030,10 @@ export class CastServer {
     const id = this.tokenHashToDeviceId.get(sha256Hex(rawToken));
     const dev = id && this.pairedDevices.get(id);
     if (!dev || dev.role !== expectedRole) return null;
+    if (dev.expiresAt <= Date.now()) {
+      this.revokeDeviceInternal(dev.deviceId, true);
+      return null;
+    }
     dev.lastSeenAt = Date.now();
     return dev;
   }
@@ -818,85 +1051,22 @@ export class CastServer {
     }
   }
 
-  // 正文和配对凭证验证后同步完成容量检查、淘汰与创建，中间不能等待异步操作。
-  private admitPadDevice(deviceHint: string, ip: string) {
-    const pads = [...this.pairedDevices.values()].filter(dev => dev.role === 'pad');
-    if (pads.length >= MAX_PAIRED_PADS) {
-      const now = Date.now();
-      const oldest = pads.filter(dev => !dev.connected && dev.newlyPairedUntil <= now)
-        .sort((a, b) => a.lastSeenAt - b.lastSeenAt)[0];
-      if (!oldest) return null;
-      this.revokeDeviceInternal(oldest.deviceId);
-    }
-    return this.createPairedDevice('pad', deviceHint, ip);
-  }
-
-  private createPairedDevice(
-    role: CastDeviceRole,
-    deviceHint: string,
-    ip: string
-  ): { device: PairedDeviceInternal; rawSessionToken: string } {
-    // Phase 1a enforces 1 active paired TV at a time
-    if (role === 'tv') {
-      for (const existing of Array.from(this.pairedDevices.values())) {
-        if (existing.role === 'tv') {
-          this.revokeDeviceInternal(existing.deviceId);
-        }
-      }
-    }
-
-    const rawSessionToken = crypto.randomBytes(24).toString('base64url');
-    const sessionTokenHash = sha256Hex(rawSessionToken);
-    const deviceId = `${role}-${crypto.randomBytes(8).toString('hex')}`;
-    const now = Date.now();
-    const device: PairedDeviceInternal = {
-      deviceId,
-      role,
-      deviceHint,
-      ip,
-      connected: false,
-      pairedAt: now,
-      pendingPadHandshakes: 0,
-      newlyPairedUntil: role === 'pad' ? now + (this.deps.padFirstConnectGraceMs ?? 30_000) : 0,
-      lastSeenAt: now,
-      playing: false,
-      sessionTokenHash,
-      codecs: null,
-      hevcDisabledForRoomKey: null,
-      preferHlsForRoomKey: null,
-      lastMediaTime: null,
-      lastHeartbeatAt: 0,
-      playingExpiryTimer: null,
-      processedCmdIds: new Map(),
-      wsClients: new Set(),
-    };
-    this.pairedDevices.set(deviceId, device);
-    this.tokenHashToDeviceId.set(sessionTokenHash, deviceId);
-    recordDiagnostic('info', 'cast', `已配对${role === 'tv' ? '大屏接收端' : role === 'pad' ? '平板' : '手机遥控器'}：${deviceHint} (${ip})`);
-    return { device, rawSessionToken };
-  }
-
   public respondPairing(requestId: string, approve: boolean): CastServerStatus {
     this.pruneExpiredPairings();
+    this.pruneExpiredDevices();
     const pending = this.pendingPairings.get(requestId);
     if (pending && !pending.approved && !pending.rejected) {
-      if (approve) {
-        pending.approved = true;
-        if (pending.role !== 'pad') {
-          pending.approvedSessionToken = this.createPairedDevice(
-            pending.role, pending.deviceHint, pending.ip
-          ).rawSessionToken;
-        }
-      } else {
-        pending.rejected = true;
-      }
+      // Unify device creation inside claim() for ALL roles so un-claimed approvals never
+      // persist orphan credentials or prematurely revoke an active TV (F-06).
+      if (approve) pending.approved = true;
+      else pending.rejected = true;
     }
     const st = this.getStatus();
     this.deps.onStatusChanged?.(st);
     return st;
   }
 
-  private revokeDeviceInternal(deviceId: string): void {
+  private revokeDeviceInternal(deviceId: string, persist = true): void {
     const dev = this.pairedDevices.get(deviceId);
     if (!dev) return;
     this.pairedDevices.delete(deviceId);
@@ -932,14 +1102,157 @@ export class CastServer {
       }
     }
     dev.wsClients.clear();
+    if (persist) {
+      void this.persistDevices();
+    }
   }
 
   public revokeDevice(deviceId: string): CastServerStatus {
-    this.revokeDeviceInternal(deviceId);
+    this.revokeDeviceInternal(deviceId, true);
     const st = this.getStatus();
     this.deps.onStatusChanged?.(st);
     this.broadcastRemoteState();
     return st;
+  }
+
+  private async admitAndPersistDevice(
+    role: CastDeviceRole,
+    deviceHint: string,
+    ip: string,
+    generation: number,
+    validatePrecondition: () => { ok: true; consume: () => void } | { ok: false; status: number; error: string }
+  ): Promise<
+    | { ok: true; device: PairedDeviceInternal; rawSessionToken: string }
+    | { ok: false; status: number; error: string }
+  > {
+    return this.runDeviceMutation(async () => {
+      if (generation !== this.serverGen) {
+        return { ok: false, status: 401, error: '服务已重启，请重新配对' };
+      }
+      this.pruneExpiredPairings();
+      this.pruneExpiredDevices();
+      const check = validatePrecondition();
+      if (!check.ok) return check;
+
+      // Compute eviction targets WITHOUT revoking existing devices yet (A-12).
+      const evictedIds: string[] = [];
+      if (role === 'tv') {
+        for (const existing of this.pairedDevices.values()) {
+          if (existing.role === 'tv') evictedIds.push(existing.deviceId);
+        }
+      } else if (role === 'pad') {
+        const pads = [...this.pairedDevices.values()].filter((d) => d.role === 'pad');
+        if (pads.length >= MAX_PAIRED_PADS) {
+          const now = Date.now();
+          const oldest = pads
+            .filter((d) => !d.connected && d.newlyPairedUntil <= now)
+            .sort((a, b) => a.lastSeenAt - b.lastSeenAt)[0];
+          if (!oldest) return { ok: false, status: 409, error: PAD_CAPACITY_ERROR };
+          evictedIds.push(oldest.deviceId);
+        }
+      } else if (role === 'remote') {
+        const remotes = [...this.pairedDevices.values()].filter((d) => d.role === 'remote');
+        if (remotes.length >= MAX_PAIRED_REMOTES) {
+          const oldest = remotes
+            .filter((d) => !d.connected)
+            .sort((a, b) => a.lastSeenAt - b.lastSeenAt)[0];
+          if (!oldest) {
+            return {
+              ok: false,
+              status: 409,
+              error: `已达遥控端并发上限（${MAX_PAIRED_REMOTES} 台），请先断开一台设备`,
+            };
+          }
+          evictedIds.push(oldest.deviceId);
+        }
+      }
+
+      const rawSessionToken = crypto.randomBytes(24).toString('base64url');
+      const sessionTokenHash = sha256Hex(rawSessionToken);
+      const deviceId = `${role}-${crypto.randomBytes(8).toString('hex')}`;
+      const now = Date.now();
+      const ttlMs = this.deps.pairedDeviceTtlMs ?? PAIRED_DEVICE_TTL_MS;
+      const candidate: PairedDeviceInternal = {
+        deviceId,
+        role,
+        deviceHint,
+        ip,
+        connected: false,
+        pairedAt: now,
+        pendingPadHandshakes: 0,
+        newlyPairedUntil: role === 'pad' ? now + (this.deps.padFirstConnectGraceMs ?? 30_000) : 0,
+        lastSeenAt: now,
+        expiresAt: now + ttlMs,
+        codecsReported: false,
+        playing: false,
+        sessionTokenHash,
+        codecs: null,
+        hevcDisabledForRoomKey: null,
+        preferHlsForRoomKey: null,
+        lastMediaTime: null,
+        lastHeartbeatAt: 0,
+        playingExpiryTimer: null,
+        processedCmdIds: new Map(),
+        wsClients: new Set(),
+      };
+
+      const evictedSet = new Set(evictedIds);
+      const nextPersisted: PersistedPairedDevice[] = [
+        ...this.exportPersistedDevices().filter((d) => !evictedSet.has(d.deviceId)),
+        {
+          deviceId: candidate.deviceId,
+          role: candidate.role,
+          deviceHint: candidate.deviceHint,
+          ip: candidate.ip,
+          pairedAt: candidate.pairedAt,
+          lastSeenAt: candidate.lastSeenAt,
+          expiresAt: candidate.expiresAt,
+          sessionTokenHash: candidate.sessionTokenHash,
+        },
+      ];
+
+      // Consume token only after synchronous capacity check passes? Wait: for QR races,
+      // deviceMutationTail serializes callers so the second caller sees the rotated bootstrap!
+      const persisted = await this.persistDevices(nextPersisted);
+      if (!persisted) {
+        return { ok: false, status: 500, error: '配对记录落盘失败，请稍后重试' };
+      }
+      if (generation !== this.serverGen) {
+        // Compensate disk write if server stopped while persisting so no orphan stays on disk (A-12).
+        await this.persistDevices(this.exportPersistedDevices());
+        return { ok: false, status: 401, error: '服务已重启，请重新配对' };
+      }
+
+      for (const oldId of evictedIds) {
+        this.revokeDeviceInternal(oldId, false);
+      }
+      this.pairedDevices.set(candidate.deviceId, candidate);
+      this.tokenHashToDeviceId.set(candidate.sessionTokenHash, candidate.deviceId);
+      check.consume();
+      recordDiagnostic('info', 'cast', `已配对${role === 'tv' ? '大屏接收端' : role === 'pad' ? '平板' : '手机遥控器'}：${deviceHint} (${ip})`);
+      return { ok: true, device: candidate, rawSessionToken };
+    });
+  }
+
+  public revokeDeviceAsync(
+    deviceId: string
+  ): Promise<{ ok: boolean; persisted: boolean; status: CastServerStatus; error?: string }> {
+    return this.runDeviceMutation(async () => {
+      this.revokeDeviceInternal(deviceId, false);
+      const persisted = await this.persistDevices();
+      const st = this.getStatus();
+      this.deps.onStatusChanged?.(st);
+      this.broadcastRemoteState();
+      if (!persisted) {
+        return {
+          ok: false,
+          persisted: false,
+          status: st,
+          error: '设备已在内存中撤销，但持久化写入失败，正在自动重试',
+        };
+      }
+      return { ok: true, persisted: true, status: st };
+    });
   }
 
   private sendJson(
@@ -1158,7 +1471,6 @@ export class CastServer {
         expiresAt: now + PAIRING_REQUEST_TTL_MS,
         claimSecretHash: sha256Hex(claimSecret),
         approved: false,
-        approvedSessionToken: null,
         rejected: false,
       });
 
@@ -1193,19 +1505,31 @@ export class CastServer {
       }
 
       const role = entry.role;
-      const token = role === 'pad' ? this.admitPadDevice(entry.deviceHint, entry.ip)?.rawSessionToken
-        : entry.approvedSessionToken;
-      if (!token) return this.sendJson(res, 409, { ok: false, error: PAD_CAPACITY_ERROR });
-      this.pendingPairings.delete(requestId);
-      if (role === 'pad') this.emitStatusChanged();
+      const admit = await this.admitAndPersistDevice(role, entry.deviceHint, entry.ip, generation, () => {
+        const latestEntry = this.pendingPairings.get(requestId);
+        if (!latestEntry || latestEntry.claimSecretHash !== sha256Hex(claimSecret)) {
+          return { ok: false, status: 404, error: '配对请求已失效' };
+        }
+        if (latestEntry.rejected) {
+          this.pendingPairings.delete(requestId);
+          return { ok: false, status: 403, error: '配对请求已被拒绝' };
+        }
+        if (!latestEntry.approved) {
+          return { ok: false, status: 409, error: '配对请求尚未批准' };
+        }
+        return { ok: true, consume: () => { this.pendingPairings.delete(requestId); } };
+      });
+      if (!admit.ok) {
+        return this.sendJson(res, admit.status, { ok: false, error: admit.error });
+      }
+      this.emitStatusChanged();
       const cookieName = ROLE_COOKIE[role];
-      // Keep long-lived credential strictly inside HttpOnly cookie (never expose in JSON or localStorage)
       this.sendJson(
         res,
         200,
         { ok: true, status: 'approved', role },
         {
-          'Set-Cookie': `${cookieName}=${token}; HttpOnly; SameSite=Strict; Path=/cast; Max-Age=2592000`,
+          'Set-Cookie': `${cookieName}=${admit.rawSessionToken}; HttpOnly; SameSite=Strict; Path=/cast; Max-Age=2592000`,
         }
       );
       return;
@@ -1213,27 +1537,38 @@ export class CastServer {
 
     if (pathname === '/cast/api/pair/pad-qr' || pathname === '/cast/api/pair/remote-qr') {
       const role = pathname.endsWith('/pad-qr') ? 'pad' : 'remote';
-      const bootstrap = role === 'pad' ? this.padBootstrap : this.remoteBootstrap;
       const { pairToken, deviceHint } = body;
       if (typeof pairToken !== 'string' || !pairToken.trim() ||
           (deviceHint !== undefined && typeof deviceHint !== 'string') ||
           (body.role !== undefined && body.role !== role)) {
         return this.sendJson(res, 400, { ok: false, error: '无效的配对请求' });
       }
-      if (!bootstrap || bootstrap.expiresAt <= Date.now() || bootstrap.tokenHash !== sha256Hex(pairToken.trim())) {
-        return this.sendJson(res, 403, {
-          ok: false, error: '扫码配对凭证已失效或已被使用，请在电脑端刷新二维码或使用配对码连接',
-        });
-      }
+      const tokenHash = sha256Hex(pairToken.trim());
       const ip = normalizeRemoteIp(req.socket.remoteAddress);
       const hint = deviceHint?.trim().slice(0, 36) || summarizeUserAgent(req.headers['user-agent'], role);
-      const admitted = role === 'pad' ? this.admitPadDevice(hint, ip) : this.createPairedDevice(role, hint, ip);
-      if (!admitted) return this.sendJson(res, 409, { ok: false, error: PAD_CAPACITY_ERROR });
-      if (role === 'pad') this.ensurePadBootstrapToken(true);
-      else this.ensureRemoteBootstrapToken(true);
+      const admit = await this.admitAndPersistDevice(role, hint, ip, generation, () => {
+        const bootstrap = role === 'pad' ? this.padBootstrap : this.remoteBootstrap;
+        if (!bootstrap || bootstrap.expiresAt <= Date.now() || bootstrap.tokenHash !== tokenHash) {
+          return {
+            ok: false,
+            status: 403,
+            error: '扫码配对凭证已失效或已被使用，请在电脑端刷新二维码或使用配对码连接',
+          };
+        }
+        return {
+          ok: true,
+          consume: () => {
+            if (role === 'pad') this.ensurePadBootstrapToken(true);
+            else this.ensureRemoteBootstrapToken(true);
+          },
+        };
+      });
+      if (!admit.ok) {
+        return this.sendJson(res, admit.status, { ok: false, error: admit.error });
+      }
       this.emitStatusChanged();
       return this.sendJson(res, 200, { ok: true, role }, {
-        'Set-Cookie': `${ROLE_COOKIE[role]}=${admitted.rawSessionToken}; HttpOnly; SameSite=Strict; Path=/cast; Max-Age=2592000`,
+        'Set-Cookie': `${ROLE_COOKIE[role]}=${admit.rawSessionToken}; HttpOnly; SameSite=Strict; Path=/cast; Max-Age=2592000`,
       });
     }
 
@@ -1287,7 +1622,8 @@ export class CastServer {
             (group !== undefined && (!safePadText(group) || !group.trim())) ||
             (fallbackPlatform !== undefined && !isLivePlatform(fallbackPlatform as ChannelPlatform))) return invalid();
         const gen = this.serverGen;
-        const isCurrentDevice = () => gen === this.serverGen && this.pairedDevices.get(dev.deviceId) === dev;
+        const isCurrentDevice = () =>
+          gen === this.serverGen && this.isDeviceActiveAndUnexpired(dev);
         if (opId && replayLibraryOperation) {
           const replay = await replayLibraryOperation(opId);
           if (!isCurrentDevice()) return this.sendJson(res, 401, { ok: false });
@@ -1536,15 +1872,18 @@ export class CastServer {
 
     const roles = urlObj.searchParams.getAll('role');
     const role = roles.length === 1 ? parseCastRole(roles[0]) : null;
+    this.pruneExpiredDevices();
     let dev = role ? this.authenticateRequest(req, role) : null;
     if (urlObj.searchParams.has('wsTicket')) {
       const key = sha256Hex(urlObj.searchParams.get('wsTicket')!);
       const ticket = this.ephemeralWsTickets.get(key);
       this.ephemeralWsTickets.delete(key);
       const candidate = ticket && this.pairedDevices.get(ticket.deviceId);
-      dev = ticket && candidate && ticket.expiresAt > Date.now() && ticket.serverGen === this.serverGen &&
-        ticket.role === role && candidate.role === role && (!dev || dev.deviceId === ticket.deviceId) &&
-        urlObj.searchParams.getAll('wsTicket').length === 1 ? candidate : null;
+      dev = ticket && candidate && candidate.expiresAt > Date.now() && ticket.expiresAt > Date.now() &&
+        ticket.serverGen === this.serverGen && ticket.role === role && candidate.role === role &&
+        (!dev || dev.deviceId === ticket.deviceId) && urlObj.searchParams.getAll('wsTicket').length === 1
+        ? candidate
+        : null;
     }
 
     if (!dev) {
@@ -1602,6 +1941,7 @@ export class CastServer {
     }
     ws.on('message', raw => {
       if (!dev.wsClients.has(ws) || ws.readyState !== WebSocket.OPEN) return;
+      if (!this.isDeviceActiveAndUnexpired(dev)) return;
       const text = Buffer.isBuffer(raw) ? raw.toString('utf-8') : String(raw);
       if (text.length > 32 * 1024) return;
       try {
@@ -1632,7 +1972,12 @@ export class CastServer {
           return;
         case 'tv':
           if (dev.wsClients.size) return;
-          if (this.getActiveTvInternal() === dev) this.cancelTvReconnect();
+          if (this.getActiveTvInternal() === dev) {
+            this.cancelTvReconnect();
+            this.resolveInFlightToken += 1;
+            this.streamProxy.revokeTicketsForReceiver(dev.deviceId);
+          }
+          dev.codecsReported = false;
           this.deps.watchStatsTracker.updateExternalLease(`tv:${dev.deviceId}`, null);
           this.deps.danmakuManager.releaseReceiverLeases(dev.deviceId);
           break;
@@ -1836,6 +2181,7 @@ export class CastServer {
           userAgent: typeof probe.userAgent === 'string' ? probe.userAgent.slice(0, 180) : '',
         };
       }
+      dev.codecsReported = true;
       void this.syncTargetSlotStream(true);
       return;
     }
@@ -2048,6 +2394,7 @@ export class CastServer {
     };
 
     const action = msg.action;
+    const activeTargetSlot = this.pendingTargetSlotIndex ?? this.targetSlotIndex;
     if (action === 'select-slot') {
       const rawPanes = this.deps.getPersistedState().settings.panes;
       const paneCount = Array.isArray(rawPanes) ? Math.max(1, rawPanes.length) : BASE_PANE_SLOTS;
@@ -2059,14 +2406,20 @@ export class CastServer {
       ) {
         const idx = msg.slotIndex;
         dispatchRemoteMutation({ type: 'select-slot', slotIndex: idx });
-        if (outcome.ok) void this.updateConfig({ targetSlotIndex: idx });
+        if (outcome.ok) {
+          // Track pending slot immediately so back-to-back select-channel commands target the new slot (A-11).
+          this.pendingTargetSlotIndex = idx;
+          void this.updateConfig({ targetSlotIndex: idx }).finally(() => {
+            if (this.pendingTargetSlotIndex === idx) this.pendingTargetSlotIndex = null;
+          });
+        }
       } else {
         outcome = { ok: false, error: '无效的画面槽位' };
       }
     } else if (action === 'select-channel' && typeof msg.channelId === 'string') {
       dispatchRemoteMutation({
         type: 'select-channel',
-        slotIndex: this.targetSlotIndex,
+        slotIndex: activeTargetSlot,
         channelId: msg.channelId,
       });
       if (outcome.ok) {
@@ -2080,14 +2433,14 @@ export class CastServer {
       this.triedLineIds.clear();
       dispatchRemoteMutation({
         type: 'select-quality',
-        slotIndex: this.targetSlotIndex,
+        slotIndex: activeTargetSlot,
         qualityId: msg.qualityId,
       });
     } else if (action === 'select-line' && typeof msg.lineId === 'string') {
       this.forcedLineId = msg.lineId;
       dispatchRemoteMutation({
         type: 'select-line',
-        slotIndex: this.targetSlotIndex,
+        slotIndex: activeTargetSlot,
         lineId: msg.lineId,
       });
     } else if (action === 'reload-stream') {
@@ -2098,18 +2451,18 @@ export class CastServer {
     } else if (action === 'toggle-mute') {
       dispatchRemoteMutation({
         type: 'toggle-mute',
-        slotIndex: this.targetSlotIndex,
+        slotIndex: activeTargetSlot,
       });
     } else if (action === 'set-volume' && typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
       dispatchRemoteMutation({
         type: 'set-volume',
-        slotIndex: this.targetSlotIndex,
+        slotIndex: activeTargetSlot,
         volume: Math.max(0, Math.min(1, msg.volume)),
       });
     } else if (action === 'toggle-danmaku') {
       dispatchRemoteMutation({
         type: 'toggle-danmaku',
-        slotIndex: this.targetSlotIndex,
+        slotIndex: activeTargetSlot,
       });
     } else if (action === 'update-danmaku-prefs') {
       const finite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -2289,8 +2642,9 @@ export class CastServer {
       return;
     }
 
-    // If no paired TV exists yet, update metadata descriptor without minting orphan stream tickets
-    if (!activeTv) {
+    // Skip real stream extraction and media ticket minting when TV is absent, offline,
+    // or has not completed TV_HELLO capability negotiation yet (F-11).
+    if (!activeTv || !activeTv.connected || !activeTv.codecsReported) {
       this.currentStream = {
         epoch: nextEpoch,
         slotIndex: this.targetSlotIndex,
@@ -2337,7 +2691,7 @@ export class CastServer {
     const tvSupportsHevc = flv ? allowHevc && Boolean(tvCodecs?.mseHevc) : hls && hlsHevc;
     const tvSupportsAv1 = flv ? Boolean(tvCodecs?.mseAv1) : hls && hlsAv1;
 
-    const streamReq: DirectStreamRequest = {
+    const streamReq: DirectStreamRequest & { transportPolicy?: 'restricted' } = {
       platform: target.platform,
       roomId: target.roomId,
       ...(target.platform === 'xiaohongshu' && pane?.url ? { roomUrl: pane.url } : {}),
@@ -2350,6 +2704,7 @@ export class CastServer {
         hevcFlv: tvSupportsHevc,
         av1Flv: tvSupportsAv1,
       },
+      transportPolicy: 'restricted',
       enforcePublicStreamProbe: true,
       allowLoopbackProbeForTest: Boolean(this.deps.proxyOptions?.allowLoopbackForTest),
     };
@@ -2371,12 +2726,16 @@ export class CastServer {
       };
     }
 
-    // Re-verify server state, token generation, and active TV device identity after async extraction!
+    // Re-verify server state, token generation, TV connectivity, capability handshake, and expiry (A-27).
+    const latestTv = this.getActiveTvInternal();
     if (
       myResolveToken !== this.resolveInFlightToken ||
       !this.enabled ||
       !this.httpServer ||
-      this.getActiveTvInternal()?.deviceId !== activeTv.deviceId
+      latestTv?.deviceId !== activeTv.deviceId ||
+      !latestTv.connected ||
+      !latestTv.codecsReported ||
+      latestTv.expiresAt <= Date.now()
     ) {
       return;
     }

@@ -21,6 +21,7 @@ export default defineConfig({
         tv: path.resolve(__dirname, 'tv.html'),
         remote: path.resolve(__dirname, 'remote.html'),
         pad: path.resolve(__dirname, 'pad.html'),
+        admin: path.resolve(__dirname, 'admin.html'),
       },
     },
   },

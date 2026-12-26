@@ -20,21 +20,19 @@ import zlib from 'node:zlib';
 import { VersionedStateAuthority } from '../shared/cast-command';
 import { sanitizeLayoutPresets, sanitizeLayoutPresetsRevision } from '../shared/layout-presets';
 import {
-  buildCanonicalUrl,
-  buildWebRoomId,
+  cookieDomainMatches,
   DEFAULT_BOSS_KEY_SHORTCUT,
   detectPlatformFromUrl,
   formatBossKeyShortcut,
+  getPlatformForCookieDomain,
   isAuthenticatedXiaohongshuWebSession,
   isLivePlatform,
   isValidLayoutMode,
-  isValidXiaohongshuRoomId,
   parseLiveInput,
   PLATFORMS,
   resolveBossKeyShortcut,
   SAMPLE_CHANNELS,
   sanitizeXiaohongshuLiveRoomUrl,
-  suggestWebSiteName,
 } from '../shared/platforms';
 import { getMaxCustomLayoutSlot, sanitizeCustomLayout } from '../shared/custom-layout';
 import {
@@ -63,7 +61,6 @@ import type {
   PlayerLiveStatusReport,
   PersistedState,
   PlatformId,
-  ResolvedLiveInput,
   HotUpdateDownloadOptions,
   UpdateDownloadOptions,
   UpdateDownloadProgress,
@@ -82,17 +79,28 @@ import { PreparedHotUpdateError, readHotUpdateState } from './hot-update-store';
 import { MiniWindowController } from './mini-window-controller';
 import { projectPadAuthSummary } from './pad-projection';
 import { CastServer } from './cast-server';
+import {
+  exportAuthCookieBundleFromAdapter,
+  flushCookiesBounded,
+  maybeImportStartupCookieFileWithAdapter,
+  PlatformCookieController,
+  readBoundedCookieBundleFile,
+  sanitizeCookieErrorMessage,
+  withElectronCdpCookieAdapter,
+  writeFileAtomicPrivate,
+  type PlatformCookieHooks,
+} from './auth-cookie-transfer';
+import { ADMIN_MIN_TOKEN_LENGTH, DEFAULT_ADMIN_PORT, HeadlessAdminServer } from './headless-admin-server';
+import { resolveShortLiveInput, resolveShortLiveInputRestricted } from './live-input-resolver';
+import { PAIRED_DEVICES_FILENAME, PairedDeviceStore } from './paired-device-store';
 import { applyAuthoritativeLibraryOperation } from './library-operation';
 import { launchAtLogin } from './launch-at-login';
 import { LiveStatusCoordinator } from './live-status-coordinator';
-import { normalizeLiveTarget, projectRestrictedLiveInputFailure, requestRestrictedHttp, validateRestrictedLiveUrl, type RestrictedFetcher, type RestrictedHttpOptions } from './restricted-http';
 import { WatchStatsDiskPersistence } from './watch-stats-persistence';
 import {
   checkLiveStatuses,
   cleanupStreamExtractor,
-  enrichXiaohongshuRoomMeta,
   resolveDirectStream,
-  resolveDouyuRealRid,
   type StreamTransportOptions,
 } from './stream-extractor';
 import { DanmakuManager } from './danmaku-manager';
@@ -120,14 +128,18 @@ import {
   RELEASES_PAGE_URL,
 } from './updater';
 
-// Enable hardware video decode + Windows HEVC (MediaFoundation) + GPU rasterization + auto-play
-app.commandLine.appendSwitch(
-  'enable-features',
-  'PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport'
-);
-app.commandLine.appendSwitch('ignore-gpu-blocklist');
-app.commandLine.appendSwitch('enable-accelerated-video-decode');
-app.commandLine.appendSwitch('enable-gpu-rasterization');
+const isHeadless = process.env.YOUROWN_LIVE_HEADLESS === '1';
+
+if (!isHeadless) {
+  // Enable hardware video decode + Windows HEVC (MediaFoundation) + GPU rasterization + auto-play
+  app.commandLine.appendSwitch(
+    'enable-features',
+    'PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport'
+  );
+  app.commandLine.appendSwitch('ignore-gpu-blocklist');
+  app.commandLine.appendSwitch('enable-accelerated-video-decode');
+  app.commandLine.appendSwitch('enable-gpu-rasterization');
+}
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // Prevent Chromium from auto-pausing or throttling live video when occluded or in background
 app.commandLine.appendSwitch('disable-background-timer-throttling');
@@ -188,6 +200,11 @@ const mainWatchStatsTracker = new WatchStatsTracker({
   isDocumentHiddenFn: () => false,
 });
 let castServer: CastServer | null = null;
+let headlessAdminServer: HeadlessAdminServer | null = null;
+let pairedDeviceStore: PairedDeviceStore | null = null;
+let headlessRecoveryTimer: NodeJS.Timeout | null = null;
+let shutdownPromise: Promise<void> | null = null;
+const platformCookieController = new PlatformCookieController();
 const liveStatuses = new LiveStatusCoordinator(
   (items) => checkLiveStatuses(items, { transportPolicy: 'restricted' }),
   (packet) => {
@@ -228,6 +245,27 @@ const danmakuManager = new DanmakuManager(
       }
     },
     getSession: () => session.fromPartition(LIVEHUB_PARTITION),
+    // Use CDP Network.getCookies so CHIPS partitioned cookies are excluded on Bilibili sends (A-01).
+    getScopedCookies: async (url) => {
+      const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+      return withElectronCdpCookieAdapter(liveSession, async (adapter) => {
+        const list = adapter.getForUrl ? await adapter.getForUrl(url) : await adapter.getAll();
+        return list
+          .filter((c) => !c.partitionKey)
+          .map((c) => ({
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            hostOnly: c.hostOnly,
+            path: c.path,
+            secure: c.secure,
+            httpOnly: c.httpOnly,
+            sameSite: (c.sameSite ?? 'unspecified') as Electron.Cookie['sameSite'],
+            session: Boolean(c.session),
+            ...(c.expirationDate !== undefined ? { expirationDate: c.expirationDate } : {}),
+          }));
+      });
+    },
   }
 );
 
@@ -253,7 +291,7 @@ mainWatchStatsTracker.subscribeRealtime(update => {
   }
 });
 
-app.on('second-instance', () => { if (!isQuitting) showMainWindow(); });
+app.on('second-instance', () => { if (!isQuitting && !isHeadless) showMainWindow(); });
 
 function getStateFilePath(): string {
   return path.join(app.getPath('userData'), 'livehub-state.json');
@@ -453,14 +491,24 @@ async function readPersistedState(): Promise<PersistedState | null> {
   if (recovering) {
     castServer?.notifyLibrarySynced(authority.getLibrarySnapshot());
     const settings = loaded.settings;
-    registerBossShortcut(resolveBossKeyShortcut(settings.bossKeyShortcut));
-    await castServer?.updateConfig({
-      bindAddress: settings.castBindAddress,
-      port: settings.castPort,
-      targetSlotIndex: settings.castTargetSlotIndex,
-      localSuspendOnPlaying: settings.castLocalSuspend,
-      tvDanmakuScale: settings.castDanmakuScale,
-    });
+    if (!isHeadless) {
+      registerBossShortcut(resolveBossKeyShortcut(settings.bossKeyShortcut));
+      await castServer?.updateConfig({
+        bindAddress: settings.castBindAddress,
+        port: settings.castPort,
+        targetSlotIndex: settings.castTargetSlotIndex,
+        localSuspendOnPlaying: settings.castLocalSuspend,
+        tvDanmakuScale: settings.castDanmakuScale,
+      });
+    } else {
+      // Preserve env-pinned bind/port during headless state recovery, and re-sync same-slot rooms (F-09 / A-22).
+      await castServer?.updateConfig({
+        targetSlotIndex: settings.castTargetSlotIndex,
+        localSuspendOnPlaying: settings.castLocalSuspend,
+        tvDanmakuScale: settings.castDanmakuScale,
+      });
+      castServer?.notifyDesktopStateChanged(loaded);
+    }
   }
   return loaded;
 }
@@ -485,17 +533,31 @@ async function savePersistedStateFromDesktop(incoming: PersistedState): Promise<
   return revision;
 }
 
-function cookieDomainMatches(cookieDomain: string | undefined, domainKeyword: string): boolean {
-  const clean = (cookieDomain || '').toLowerCase().replace(/^\./, '');
-  return clean === domainKeyword || clean.endsWith(`.${domainKeyword}`);
+function buildPlatformCookieHooks(): PlatformCookieHooks {
+  return {
+    onBeforeReplacePlatform: (platform) => {
+      danmakuManager.beginPlatformIdentitySwitch(platform);
+      if (platform === 'douyu' || platform === 'bilibili') {
+        danmakuAuthRevisions[platform] += 1;
+        danmakuManager.setLocalAuthorUid(platform);
+      }
+    },
+    onAfterReplacePlatform: (platform) => {
+      danmakuManager.endPlatformIdentitySwitch(platform);
+      notifyAuthStatusChanged(platform);
+      castServer?.notifyAuthStatusChanged();
+    },
+  };
 }
 
 async function computeAuthStatus(): Promise<AuthStatusMap> {
   const liveSession = session.fromPartition(LIVEHUB_PARTITION);
   const danmakuRevisions = { ...danmakuAuthRevisions };
-  const [cookies, douyuSendCookies] = await Promise.all([
+  const [cookies, douyuSendCookies, biliLiveCookies, biliSendCookies] = await Promise.all([
     liveSession.cookies.get({}),
     liveSession.cookies.get({ url: 'https://www.douyu.com' }),
+    liveSession.cookies.get({ url: 'https://api.live.bilibili.com/room/v1/Room/get_info' }),
+    liveSession.cookies.get({ url: 'https://api.live.bilibili.com/msg/send' }),
   ]);
 
   const findCookie = (domainKeyword: string, names: string[]) =>
@@ -506,23 +568,23 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
         Boolean(c.value)
     );
 
-  const huyaCookie = findCookie('huya.com', ['yyuid', 'udb_uid', 'username']);
-  const huyaName = findCookie('huya.com', ['username'])?.value;
-  const douyuCookie = findCookie('douyu.com', ['acf_auth', 'dy_auth', 'acf_uid', 'acf_username']);
-  const douyuAuthCookie = findCookie('douyu.com', ['acf_auth', 'dy_auth']);
+  // Require real session tokens scoped to live endpoints rather than bare UID or passport-only cookies (F-15 / A-31).
+  const huyaUdbUid = findCookie('huya.com', ['udb_uid']);
+  const huyaYyuid = findCookie('huya.com', ['yyuid']);
+  const huyaName = findCookie('huya.com', ['username']);
+  const huyaLoggedIn = Boolean(huyaUdbUid || (huyaYyuid && huyaName));
+  const douyuAuthCookie = douyuSendCookies.find(
+    (c) => (c.name === 'acf_auth' || c.name === 'dy_auth') && Boolean(c.value)
+  );
   const douyuUid = findCookie('douyu.com', ['acf_uid'])?.value;
   const douyuName = findCookie('douyu.com', ['acf_username', 'acf_uid'])?.value;
-  const biliCookie = findCookie('bilibili.com', ['SESSDATA']);
-  const biliCsrf = findCookie('bilibili.com', ['bili_jct']);
-  const biliUid = findCookie('bilibili.com', ['DedeUserID'])?.value;
+  const biliLiveSess = biliLiveCookies.find((c) => c.name === 'SESSDATA' && Boolean(c.value));
+  const biliSendSess = biliSendCookies.find((c) => c.name === 'SESSDATA' && Boolean(c.value));
+  const biliSendCsrf = biliSendCookies.find((c) => c.name === 'bili_jct' && Boolean(c.value));
+  const biliUid = biliLiveCookies.find((c) => c.name === 'DedeUserID' && Boolean(c.value))?.value;
   danmakuManager.setLocalAuthorUid('douyu', douyuAuthCookie ? douyuUid : undefined);
-  danmakuManager.setLocalAuthorUid('bilibili', biliCookie ? biliUid : undefined);
-  const douyinCookie = findCookie('douyin.com', [
-    'sessionid',
-    'sessionid_ss',
-    'sid_tt',
-    'uid_tt',
-  ]);
+  danmakuManager.setLocalAuthorUid('bilibili', biliLiveSess ? biliUid : undefined);
+  const douyinCookie = findCookie('douyin.com', ['sessionid', 'sessionid_ss', 'sid_tt']);
   const douyinUid = findCookie('douyin.com', ['uid_tt'])?.value;
   const xhsCookie = cookies.find(
     (c) =>
@@ -542,22 +604,22 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
 
   return {
     huya: {
-      loggedIn: Boolean(huyaCookie),
-      accountHint: huyaCookie ? decodeSafe(huyaName) || `UID ${huyaCookie.value}` : undefined,
+      loggedIn: huyaLoggedIn,
+      accountHint: huyaLoggedIn ? decodeSafe(huyaName?.value) || `UID ${(huyaUdbUid ?? huyaYyuid)!.value}` : undefined,
     },
     douyu: {
-      loggedIn: Boolean(douyuCookie),
-      accountHint: douyuCookie ? decodeSafe(douyuName) || '已验证' : undefined,
+      loggedIn: Boolean(douyuAuthCookie),
+      accountHint: douyuAuthCookie ? decodeSafe(douyuName) || '已验证' : undefined,
       danmakuAuth: {
-        ready: douyuSendCookies.some(({ name, value }) => DANMAKU_AUTH_COOKIE_NAMES.douyu.has(name) && Boolean(value)),
+        ready: Boolean(douyuAuthCookie),
         revision: danmakuRevisions.douyu,
       },
     },
     bilibili: {
-      loggedIn: Boolean(biliCookie),
-      accountHint: biliCookie ? (biliUid ? `UID ${biliUid}` : '已验证') : undefined,
+      loggedIn: Boolean(biliLiveSess),
+      accountHint: biliLiveSess ? (biliUid ? `UID ${biliUid}` : '已验证') : undefined,
       danmakuAuth: {
-        ready: Boolean(biliCookie && biliCsrf),
+        ready: Boolean(biliSendSess && biliSendCsrf),
         revision: danmakuRevisions.bilibili,
       },
     },
@@ -782,17 +844,13 @@ function configureLiveSession(): void {
     castServer?.notifyAuthStatusChanged();
     // Ignore transient overwrite removals & non-auth tracking cookie rotations (e.g. Douyin msToken/ttwid)
     if (removed && cause === 'overwrite') return;
-    const domain = (cookie.domain || '').toLowerCase();
-    let changedPlatform: PlatformId | undefined;
-    if (cookieDomainMatches(domain, 'huya.com')) changedPlatform = 'huya';
-    else if (cookieDomainMatches(domain, 'douyu.com')) changedPlatform = 'douyu';
-    else if (cookieDomainMatches(domain, 'bilibili.com')) changedPlatform = 'bilibili';
-    else if (cookieDomainMatches(domain, 'douyin.com')) changedPlatform = 'douyin';
-    else if (cookieDomainMatches(domain, 'xiaohongshu.com')) changedPlatform = 'xiaohongshu';
+    const changedPlatform = getPlatformForCookieDomain(cookie.domain);
     if (changedPlatform && AUTH_COOKIE_NAMES_BY_PLATFORM[changedPlatform].has(cookie.name)) {
       if (changedPlatform === 'douyu' || changedPlatform === 'bilibili') {
         if (DANMAKU_AUTH_COOKIE_NAMES[changedPlatform].has(cookie.name)) {
           danmakuAuthRevisions[changedPlatform] += 1;
+          // Cancel queued sends on live auth cookie rotation too (A-09).
+          danmakuManager.cancelPlatformSends(changedPlatform);
         }
         danmakuManager.setLocalAuthorUid(changedPlatform);
       }
@@ -1424,138 +1482,218 @@ function validateSavedBounds(saved?: WindowBounds): WindowBounds {
   return { width, height, isMaximized: Boolean(saved.isMaximized) };
 }
 
-async function shutdownAndExit(options?: { relaunch?: boolean }): Promise<void> {
-  if (isQuitting) return;
+function shutdownAndExit(options?: { relaunch?: boolean; exitCode?: number }): Promise<void> {
+  if (shutdownPromise) return shutdownPromise;
   isQuitting = true;
-  getHotUpdateRuntimeInfo().cancelStartupAttempt?.();
-  statePersistence.pauseRetries();
-  void cancelActiveUpdateDownload();
+  shutdownPromise = (async () => {
+    let hadFlushError = false;
+    const requestedExitCode = options?.exitCode ?? 0;
+    // Only enforce the hard 15s exit deadline in headless mode so desktop save-confirmation
+    // dialogs are never forcibly killed while the user is choosing (A-04).
+    const deadlineTimer = isHeadless
+      ? setTimeout(() => {
+          console.error('[YourOwn Live] 退出落盘超过总期限 (15s)，强制退出');
+          app.exit(1);
+        }, 15_000)
+      : undefined;
+    deadlineTimer?.unref?.();
 
-  if (boundsSaveTimer) {
-    clearTimeout(boundsSaveTimer);
-    boundsSaveTimer = null;
-  }
-  if (authSyncTimer) {
-    clearTimeout(authSyncTimer);
-    authSyncTimer = null;
-  }
-
-  captureWindowBounds();
-
-  // Ask renderer to flush any unsaved state and await its acknowledgement before closing
-  if (mainWindow && !mainWindow.isDestroyed()) {
     try {
-      const ackPromise = new Promise<void>((resolve) => {
-        beforeCloseAckResolver = resolve;
-      });
-      mainWindow.webContents.send('livehub:before-close');
-      await Promise.race([
-        ackPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-      ]);
-    } catch {
-      // Ignore
-    } finally {
-      beforeCloseAckResolver = null;
-    }
-  }
-
-  if (castServer) {
-    await castServer.shutdown().catch(() => {});
-  }
-  await mainWatchStatsTracker.flushAsync().catch(() => {});
-  mainWatchStatsTracker.dispose();
-
-  if (stateAuthority || lastSavedState || statePersistence.isReadOnlyRecovery) {
-    await finishStateSaveForQuit(statePersistence, () => {
-      const win = mainWindow;
-      return win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && !isBossHidden ? win : undefined;
-    }, async (result, parent) => {
-      const options = {
-        type: 'warning' as const,
-        title: '状态尚未保存',
-        message: result === 'timeout' ? '等待保存超时' : '无法将最新状态写入磁盘',
-        detail: '可以重试保存，或放弃本次尚未保存的改动后退出。',
-        buttons: ['重试保存', '放弃改动并退出'],
-        defaultId: 0,
-        cancelId: 0,
-      };
-      const choice = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
-      return choice.response === 0;
-    });
-  }
-
-  let watchStatsTimeout: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      watchStatsPersistence.waitForIdle(),
-      new Promise<void>((resolve) => { watchStatsTimeout = setTimeout(resolve, 3000); }),
-    ]);
-  } finally {
-    clearTimeout(watchStatsTimeout);
-  }
-
-  danmakuManager.stopAll();
-  cleanupStreamExtractor();
-  globalShortcut.unregisterAll();
-  screen.removeListener('display-removed', handleDisplayMetricsChange);
-  screen.removeListener('display-metrics-changed', handleDisplayMetricsChange);
-
-  if (tray) {
-    try {
-      tray.destroy();
-    } catch {
-      // Ignore
-    }
-    tray = null;
-  }
-
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.hide();
-  }
-
-  for (const win of Array.from(loginWindows.values())) {
-    if (!win.isDestroyed()) win.destroy();
-  }
-  loginWindows.clear();
-
-  for (const win of Array.from(extraWindows)) {
-    if (!win.isDestroyed()) win.destroy();
-  }
-  extraWindows.clear();
-
-  for (const wc of webContents.getAllWebContents()) {
-    try {
-      if (wc.getType() === 'webview' && !wc.isDestroyed()) {
-        wc.setAudioMuted(true);
-        wc.close({ waitForBeforeUnload: false });
+      getHotUpdateRuntimeInfo().cancelStartupAttempt?.();
+      statePersistence.pauseRetries();
+      if (headlessRecoveryTimer) {
+        clearInterval(headlessRecoveryTimer);
+        headlessRecoveryTimer = null;
       }
-    } catch {
-      // Ignore already-disposed webContents
+      void cancelActiveUpdateDownload();
+
+      if (boundsSaveTimer) {
+        clearTimeout(boundsSaveTimer);
+        boundsSaveTimer = null;
+      }
+      if (authSyncTimer) {
+        clearTimeout(authSyncTimer);
+        authSyncTimer = null;
+      }
+
+      if (!isHeadless) {
+        captureWindowBounds();
+      }
+
+      // Ask renderer to flush any unsaved state and await its acknowledgement before closing
+      if (!isHeadless && mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          const ackPromise = new Promise<void>((resolve) => {
+            beforeCloseAckResolver = resolve;
+          });
+          mainWindow.webContents.send('livehub:before-close');
+          await Promise.race([
+            ackPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+          ]);
+        } catch {
+          // Ignore
+        } finally {
+          beforeCloseAckResolver = null;
+        }
+      }
+
+      if (headlessAdminServer) {
+        await headlessAdminServer.shutdown().catch((err) => {
+          hadFlushError = true;
+          console.error('[YourOwn Live] 关闭管理后台失败', err);
+        });
+        headlessAdminServer = null;
+      }
+
+      // Stop accepting new cookie transactions and wait for in-flight replacements before flushing (A-05).
+      const cookiesDrained = await platformCookieController.beginShutdownAndDrain(5000).catch(() => false);
+      if (!cookiesDrained) {
+        hadFlushError = true;
+        console.error('[YourOwn Live] 等待在途 Cookie 事务完成超时');
+      }
+
+      if (castServer) {
+        await castServer.shutdown().catch((err) => {
+          hadFlushError = true;
+          console.error('[YourOwn Live] 关闭投屏网关失败', err);
+        });
+      }
+
+      if (pairedDeviceStore) {
+        const drained = await pairedDeviceStore.drain(3000).catch(() => false);
+        if (!drained) {
+          hadFlushError = true;
+          console.error('[YourOwn Live] 配对设备记录落盘失败或超时');
+        }
+      }
+
+      const statsFlushed = await mainWatchStatsTracker.flushAsync().catch(() => false);
+      if (!statsFlushed && isHeadless) {
+        hadFlushError = true;
+        console.error('[YourOwn Live] 观看统计落盘失败');
+      }
+      mainWatchStatsTracker.dispose();
+
+      if (stateAuthority || lastSavedState || statePersistence.isReadOnlyRecovery) {
+        if (isHeadless) {
+          // Headless mode never opens modal dialogs (F-07).
+          const stateResult = await statePersistence.flushForQuit(4000);
+          if (stateResult !== 'saved' && stateResult !== 'read-only') {
+            hadFlushError = true;
+            console.error(`[YourOwn Live] 无头状态落盘未完成：${stateResult}`);
+          }
+        } else {
+          await finishStateSaveForQuit(statePersistence, () => {
+            const win = mainWindow;
+            return win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && !isBossHidden ? win : undefined;
+          }, async (result, parent) => {
+            const dialogOpts = {
+              type: 'warning' as const,
+              title: '状态尚未保存',
+              message: result === 'timeout' ? '等待保存超时' : '无法将最新状态写入磁盘',
+              detail: '可以重试保存，或放弃本次尚未保存的改动后退出。',
+              buttons: ['重试保存', '放弃改动并退出'],
+              defaultId: 0,
+              cancelId: 0,
+            };
+            const choice = await (parent ? dialog.showMessageBox(parent, dialogOpts) : dialog.showMessageBox(dialogOpts));
+            return choice.response === 0;
+          });
+        }
+      }
+
+      let watchStatsTimeout: NodeJS.Timeout | undefined;
+      let watchStatsIdle = false;
+      try {
+        watchStatsIdle = await Promise.race([
+          watchStatsPersistence.waitForIdle().then(() => true, () => false),
+          new Promise<boolean>((resolve) => {
+            watchStatsTimeout = setTimeout(() => resolve(false), 3000);
+            watchStatsTimeout.unref?.();
+          }),
+        ]);
+      } finally {
+        clearTimeout(watchStatsTimeout);
+      }
+      if (!watchStatsIdle) {
+        hadFlushError = true;
+        console.error('[YourOwn Live] 等待观看统计写盘队列完成超时或失败');
+      }
+
+      danmakuManager.stopAll();
+      cleanupStreamExtractor();
+      if (!isHeadless) {
+        globalShortcut.unregisterAll();
+        screen.removeListener('display-removed', handleDisplayMetricsChange);
+        screen.removeListener('display-metrics-changed', handleDisplayMetricsChange);
+      }
+
+      if (tray) {
+        try {
+          tray.destroy();
+        } catch {
+          // Ignore
+        }
+        tray = null;
+      }
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+      }
+
+      for (const win of Array.from(loginWindows.values())) {
+        if (!win.isDestroyed()) win.destroy();
+      }
+      loginWindows.clear();
+
+      for (const win of Array.from(extraWindows)) {
+        if (!win.isDestroyed()) win.destroy();
+      }
+      extraWindows.clear();
+
+      for (const wc of webContents.getAllWebContents()) {
+        try {
+          if (wc.getType() === 'webview' && !wc.isDestroyed()) {
+            wc.setAudioMuted(true);
+            wc.close({ waitForBeforeUnload: false });
+          }
+        } catch {
+          // Ignore already-disposed webContents
+        }
+      }
+
+      try {
+        const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+        liveSession.flushStorageData();
+        const cookiesFlushed = await flushCookiesBounded(liveSession, 3000);
+        if (!cookiesFlushed) {
+          hadFlushError = true;
+          console.error('[YourOwn Live] Cookie 存储刷盘超时或失败');
+        }
+      } catch (err) {
+        hadFlushError = true;
+        console.error('[YourOwn Live] Cookie 存储刷盘失败', err);
+      }
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.destroy();
+      }
+      mainWindow = null;
+
+      if (options?.relaunch) {
+        app.releaseSingleInstanceLock();
+        app.relaunch();
+      }
+    } catch (err) {
+      hadFlushError = true;
+      console.error('[YourOwn Live] 退出流程异常：', err);
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      app.exit(requestedExitCode !== 0 ? requestedExitCode : (isHeadless && hadFlushError ? 1 : 0));
     }
-  }
-
-  try {
-    const liveSession = session.fromPartition(LIVEHUB_PARTITION);
-    liveSession.flushStorageData();
-    await Promise.race([
-      liveSession.cookies.flushStore(),
-      new Promise((resolve) => setTimeout(resolve, 350)),
-    ]);
-  } catch {
-    // Ignore storage flush errors during shutdown
-  }
-
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.destroy();
-  }
-  mainWindow = null;
-
-  if (options?.relaunch) {
-    app.releaseSingleInstanceLock();
-    app.relaunch();
-  }
-  app.exit(0);
+  })();
+  return shutdownPromise;
 }
 
 function toggleBossMode(): boolean {
@@ -2227,10 +2365,15 @@ function configureDirectStreamNetworking(): void {
 
 app.whenReady().then(async () => {
   const runtime = getHotUpdateRuntimeInfo();
-  await cleanStaleUpdateDownloads();
+  if (isHeadless) {
+    process.on('SIGTERM', () => void shutdownAndExit());
+    process.on('SIGINT', () => void shutdownAndExit());
+  } else {
+    await cleanStaleUpdateDownloads();
+  }
   recordDiagnostic('info', 'system', runtime.isHotUpdated
     ? `当前运行 v${runtime.effectiveVersion}（热更新，基座 v${runtime.baseVersion}）`
-    : `当前运行 v${runtime.effectiveVersion}`);
+    : `当前运行 v${runtime.effectiveVersion}${isHeadless ? '（无头网关模式）' : ''}`);
   if (runtime.lastRollback) {
     const { fromVersion, toVersion, reason } = runtime.lastRollback;
     recordDiagnostic('warn', 'system', `热更新回滚 v${fromVersion} → ${toVersion === 'builtin' ? '内置版本' : 'v' + toVersion}（${reason}）`);
@@ -2239,11 +2382,50 @@ app.whenReady().then(async () => {
   configureLiveSession();
   configureDirectStreamNetworking();
 
+  const cookieHooks = buildPlatformCookieHooks();
+  if (isHeadless) {
+    const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+    const startupImport = await withElectronCdpCookieAdapter(liveSession, (adapter) =>
+      maybeImportStartupCookieFileWithAdapter(
+        app.getPath('userData'),
+        adapter,
+        platformCookieController,
+        cookieHooks,
+        true
+      )
+    ).catch((err) => ({
+      attempted: true,
+      summary: {
+        ok: false, platforms: [] as PlatformId[], importedCount: 0, removedCount: 0,
+        sessionCookieCount: 0, skippedCount: 0, warnings: [] as string[],
+        error: err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '启动 Cookie 适配器初始化失败',
+      },
+      filePath: '',
+    }));
+    if (startupImport.attempted) {
+      if (startupImport.summary?.ok) {
+        recordDiagnostic(
+          'info',
+          'auth',
+          `启动 Cookie 导入完成：写入 ${startupImport.summary.importedCount} 条，替换 ${startupImport.summary.removedCount} 条，跳过 ${startupImport.summary.skippedCount} 条`
+        );
+      } else {
+        recordDiagnostic(
+          'error',
+          'auth',
+          `启动 Cookie 导入失败（已保留源文件）：${startupImport.summary?.error || '未知错误'}`
+        );
+      }
+    }
+  }
+
   const initialState = await loadPersistedState() ?? createDefaultState();
   await mainWatchStatsTracker.hydrate();
   if (isQuitting) return;
-  currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
-  registerBossShortcut(currentBossShortcut);
+  if (!isHeadless) {
+    currentBossShortcut = resolveBossKeyShortcut(initialState.settings.bossKeyShortcut);
+    registerBossShortcut(currentBossShortcut);
+  }
 
   const persistLibraryChange = (authority: VersionedStateAuthority, changed: boolean) =>
     changed || statePersistence.hasFailed
@@ -2269,6 +2451,11 @@ app.whenReady().then(async () => {
   const refreshLiveStatuses = (ids?: string[]) => liveStatuses.refresh(
     ids ?? stateAuthority?.getState().channels.map(ch => ch.id) ?? []
   );
+  if (isHeadless) {
+    pairedDeviceStore = new PairedDeviceStore(
+      path.join(app.getPath('userData'), PAIRED_DEVICES_FILENAME)
+    );
+  }
   castServer = new CastServer({
     resolveLiveInputRestricted: resolveShortLiveInputRestricted,
     applyLibraryOperation,
@@ -2283,14 +2470,21 @@ app.whenReady().then(async () => {
     refreshLiveStatuses,
     getAuthSummary: async () => projectPadAuthSummary(await computeAuthStatus()),
     distDir: path.join(__dirname, '../../dist'),
-    getDevServerUrl: () => (app.isPackaged || runtime.isHotUpdated ? undefined : process.env.VITE_DEV_SERVER_URL),
+    // Disable Vite dev proxy unconditionally in headless production mode (F-18).
+    getDevServerUrl: () => (isHeadless || app.isPackaged || runtime.isHotUpdated ? undefined : process.env.VITE_DEV_SERVER_URL),
     getPersistedState: () => stateAuthority?.getState() ?? lastSavedState ?? initialState,
     resolveStream: async (req) => {
       const liveSession = session.fromPartition(LIVEHUB_PARTITION);
       return resolveDirectStream({ ...req, enforcePublicStreamProbe: true }, liveSession, {
-        transportPolicy: req.transportPolicy,
+        transportPolicy: isHeadless ? 'restricted' : req.transportPolicy,
       });
     },
+    pairedDeviceStore: pairedDeviceStore ?? undefined,
+    strictPort: isHeadless,
+    requireExactBindAddress: isHeadless,
+    enforceRestrictedTransport: isHeadless,
+    bindRetryAttempts: isHeadless ? 10 : 1,
+    bindRetryDelayMs: isHeadless ? 1500 : 0,
     danmakuManager,
     watchStatsTracker: mainWatchStatsTracker,
     onStatusChanged: (status) => {
@@ -2311,6 +2505,140 @@ app.whenReady().then(async () => {
       return { ok, error };
     },
   });
+
+  if (isHeadless) {
+    try {
+      const castBind = (process.env.YOUROWN_LIVE_CAST_BIND || '').trim();
+      const castPortRaw = Number(process.env.YOUROWN_LIVE_CAST_PORT || '19527');
+      const castPort = Number.isInteger(castPortRaw) && castPortRaw >= 1024 && castPortRaw <= 65535 ? castPortRaw : 0;
+      if (!castBind || !castPort) {
+        console.error('[YourOwn Live] 无头模式必须显式指定合法的 YOUROWN_LIVE_CAST_BIND 与 YOUROWN_LIVE_CAST_PORT');
+        await shutdownAndExit({ exitCode: 1 });
+        return;
+      }
+
+      // Validate ALL admin settings BEFORE starting any listening socket (A-20).
+      const adminToken = (process.env.YOUROWN_LIVE_ADMIN_TOKEN || '').trim();
+      const adminBind = (process.env.YOUROWN_LIVE_ADMIN_BIND || castBind).trim();
+      const adminPortRaw = Number(process.env.YOUROWN_LIVE_ADMIN_PORT || String(DEFAULT_ADMIN_PORT));
+      const adminPort =
+        Number.isInteger(adminPortRaw) && adminPortRaw >= 1024 && adminPortRaw <= 65535
+          ? adminPortRaw
+          : 0;
+      if (adminToken) {
+        if (adminToken.length < ADMIN_MIN_TOKEN_LENGTH || adminToken.length > 512) {
+          console.error(`[YourOwn Live] YOUROWN_LIVE_ADMIN_TOKEN 长度必须介于 ${ADMIN_MIN_TOKEN_LENGTH}..512 位`);
+          await shutdownAndExit({ exitCode: 1 });
+          return;
+        }
+        if (!adminBind || !adminPort) {
+          console.error('[YourOwn Live] YOUROWN_LIVE_ADMIN_BIND 或 YOUROWN_LIVE_ADMIN_PORT 无效');
+          await shutdownAndExit({ exitCode: 1 });
+          return;
+        }
+      }
+
+      if (statePersistence.isReadOnlyRecovery) {
+        let recoveryAttempts = 0;
+        headlessRecoveryTimer = setInterval(() => {
+          if (!statePersistence.isReadOnlyRecovery || isQuitting || ++recoveryAttempts > 20) {
+            if (headlessRecoveryTimer) clearInterval(headlessRecoveryTimer);
+            headlessRecoveryTimer = null;
+            return;
+          }
+          void loadPersistedState();
+        }, 15_000);
+        headlessRecoveryTimer.unref?.();
+      }
+
+      const restoredCount = await castServer.loadPersistedDevices();
+      recordDiagnostic('info', 'cast', `已恢复 ${restoredCount} 台有效配对设备`);
+      const status = await castServer.updateConfig({
+        enabled: true,
+        bindAddress: castBind,
+        port: castPort,
+      });
+      if (!status.listening || status.actualPort !== castPort) {
+        console.error(`[YourOwn Live] 无头网关监听失败：${status.error || '端口未就绪'}`);
+        await shutdownAndExit({ exitCode: 1 });
+        return;
+      }
+      console.log(`[YourOwn Live] 无头网关已就绪：http://${status.bindAddress}:${status.actualPort}`);
+
+      if (adminToken) {
+        const activeCast = castServer;
+        headlessAdminServer = new HeadlessAdminServer({
+          distDir: path.join(__dirname, '../../dist'),
+          bindAddress: adminBind,
+          port: adminPort,
+          adminToken,
+          bindRetryAttempts: 10,
+          bindRetryDelayMs: 1500,
+          getCastStatus: () => activeCast.getStatus(),
+          getServerInstanceId: () => activeCast.getServerInstanceId(),
+          getPersistedState: () => stateAuthority?.getState() ?? lastSavedState ?? initialState,
+          getAuthStatus: () => computeAuthStatus(),
+          refreshQr: (role) => role === 'pad' ? activeCast.refreshPadPairingQr() : activeCast.refreshRemotePairingQr(),
+          respondPairing: (requestId, approve) => activeCast.respondPairing(requestId, approve),
+          revokeDevice: (deviceId) => activeCast.revokeDeviceAsync(deviceId),
+          applyTvCommand: async (cmd) => {
+            if (!stateAuthority || statePersistence.isReadOnlyRecovery) {
+              return { ok: false, persisted: false, error: '状态文件处于只读恢复模式，无法写入' };
+            }
+            const applied = stateAuthority.applyRemoteCommand(cmd);
+            if (!applied.ok) {
+              return { ok: false, persisted: false, error: applied.error || '指令被权威状态拒绝' };
+            }
+            // Write to disk FIRST without notifying CastServer so failed writes never silently take effect (A-14).
+            const persisted = await writeAuthoritativeStateToDisk(applied.state, false);
+            if (!persisted) {
+              return {
+                ok: true,
+                persisted: false,
+                error: '权威状态内存中已更新，但落盘失败，请检查数据卷写入权限',
+              };
+            }
+            // Re-read latest authoritative state after async save so older commands never replay stale targets (A-15).
+            const latest = stateAuthority.getState();
+            if (cmd.type === 'select-slot' && typeof latest.settings.castTargetSlotIndex === 'number') {
+              await activeCast.updateConfig({ targetSlotIndex: latest.settings.castTargetSlotIndex });
+            } else if (cmd.type === 'update-danmaku-prefs' && typeof latest.settings.castDanmakuScale === 'number') {
+              await activeCast.updateConfig({ tvDanmakuScale: latest.settings.castDanmakuScale });
+            } else {
+              activeCast.notifyDesktopStateChanged(latest);
+            }
+            return { ok: true, persisted: true };
+          },
+          importCookies: async (bundle, allowedPlatforms) => {
+            const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+            return withElectronCdpCookieAdapter(liveSession, (adapter) =>
+              platformCookieController.importBundleWithAdapter(
+                adapter,
+                bundle,
+                allowedPlatforms,
+                cookieHooks,
+                { requirePartitionMetadata: true }
+              )
+            );
+          },
+          clearCookies: async (platform) => {
+            const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+            const removedCount = await withElectronCdpCookieAdapter(liveSession, (adapter) =>
+              platformCookieController.clearPlatformsWithAdapter(adapter, platform, cookieHooks, true)
+            );
+            return { removedCount, status: await computeAuthStatus() };
+          },
+        });
+        await headlessAdminServer.start();
+        console.log(`[YourOwn Live] 管理后台已就绪：http://${adminBind}:${adminPort}/admin`);
+      }
+      return;
+    } catch (err) {
+      console.error('[YourOwn Live] 无头网关启动异常：', err instanceof Error ? err.message : String(err));
+      await shutdownAndExit({ exitCode: 1 });
+      return;
+    }
+  }
 
   ipcMain.handle('livehub:load-state', async (event) => {
     const loaded = await loadPersistedState();
@@ -2464,24 +2792,157 @@ app.whenReady().then(async () => {
 
   ipcMain.handle('livehub:get-auth-status', async () => computeAuthStatus());
 
-  ipcMain.handle('livehub:clear-cookies', async (_event, platform?: PlatformId) => {
-    const liveSession = session.fromPartition(LIVEHUB_PARTITION);
-    if (!platform) {
-      await liveSession.clearStorageData({ storages: ['cookies'] });
+  const parseStrictPlatforms = (raw: unknown): { ok: true; platforms?: PlatformId[] } | { ok: false; error: string } => {
+    if (raw === undefined) return { ok: true, platforms: undefined };
+    if (!Array.isArray(raw) || raw.length === 0 ||
+        raw.some((p) => typeof p !== 'string' || !isLivePlatform(p as PlatformId))) {
+      return { ok: false, error: '无效的平台参数' };
+    }
+    return { ok: true, platforms: raw as PlatformId[] };
+  };
+
+  ipcMain.handle('livehub:clear-cookies', async (event, platform?: PlatformId) => {
+    if (!isMainFrame(event) || isQuitting) {
       return computeAuthStatus();
     }
-    const meta = PLATFORMS[platform];
-    if (!meta) return computeAuthStatus();
-    const cookies = await liveSession.cookies.get({});
-    for (const cookie of cookies) {
-      const domain = (cookie.domain?.replace(/^\./, '') || '').toLowerCase();
-      if (meta.domainPatterns.some((pattern) => cookieDomainMatches(domain, pattern))) {
-        const scheme = cookie.secure ? 'https' : 'http';
-        const cookieUrl = `${scheme}://${domain}${cookie.path || '/'}`;
-        await liveSession.cookies.remove(cookieUrl, cookie.name);
-      }
+    // Reject explicit invalid platform instead of widening to ALL platforms (A-25).
+    if (platform !== undefined && (typeof platform !== 'string' || !isLivePlatform(platform))) {
+      throw new Error('无效的平台参数');
     }
+    const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+    await withElectronCdpCookieAdapter(liveSession, (adapter) =>
+      platformCookieController.clearPlatformsWithAdapter(adapter, platform, cookieHooks, true)
+    );
     return computeAuthStatus();
+  });
+
+  ipcMain.handle('livehub:export-auth-cookies', async (event, platforms?: PlatformId[]) => {
+    if (!isMainFrame(event) || isQuitting || !mainWindow || mainWindow.isDestroyed()) {
+      return {
+        ok: false, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+        error: '仅主窗口可导出平台 Cookie',
+      };
+    }
+    const parsedPlatforms = parseStrictPlatforms(platforms);
+    if (!parsedPlatforms.ok) {
+      return {
+        ok: false, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+        error: parsedPlatforms.error,
+      };
+    }
+    const navGen = mainFrameNavGeneration;
+    const isStillValid = () =>
+      !isQuitting && navGen === mainFrameNavGeneration && Boolean(mainWindow && !mainWindow.isDestroyed());
+    const dateTag = new Date().toISOString().slice(0, 10);
+    const picked = await dialog.showSaveDialog(mainWindow, {
+      title: '导出平台登录态 Cookie（含敏感凭据，权限 0600）',
+      defaultPath: `yourown-live-auth-cookies-${dateTag}.json`,
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    });
+    if (!isStillValid() || picked.canceled || !picked.filePath) {
+      return {
+        ok: false, cancelled: true, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+      };
+    }
+    try {
+      const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+      const bundle = await withElectronCdpCookieAdapter(liveSession, (adapter) =>
+        exportAuthCookieBundleFromAdapter(adapter, parsedPlatforms.platforms, true)
+      );
+      // Re-check navigation generation after async cookie enumeration (A-26).
+      if (!isStillValid()) {
+        return {
+          ok: false, cancelled: true, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+        };
+      }
+      await writeFileAtomicPrivate(picked.filePath, JSON.stringify(bundle, null, 2));
+      const warnings: string[] = [];
+      if (bundle.sessionCookieCount > 0) {
+        warnings.push(`含 ${bundle.sessionCookieCount} 条会话 Cookie，重启后可能不会保留。`);
+      }
+      if (bundle.skippedCount > 0) {
+        warnings.push(`已跳过 ${bundle.skippedCount} 条不合规或分区 Cookie。`);
+      }
+      return {
+        ok: true,
+        platforms: bundle.platforms,
+        exportedCount: bundle.cookies.length,
+        sessionCookieCount: bundle.sessionCookieCount,
+        skippedCount: bundle.skippedCount,
+        warnings,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        platforms: [],
+        sessionCookieCount: 0,
+        skippedCount: 0,
+        warnings: [],
+        error: err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '导出失败',
+      };
+    }
+  });
+
+  ipcMain.handle('livehub:import-auth-cookies', async (event, platforms?: PlatformId[]) => {
+    if (!isMainFrame(event) || isQuitting || !mainWindow || mainWindow.isDestroyed()) {
+      return {
+        ok: false, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+        error: '仅主窗口可导入平台 Cookie',
+      };
+    }
+    const parsedPlatforms = parseStrictPlatforms(platforms);
+    if (!parsedPlatforms.ok) {
+      return {
+        ok: false, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+        error: parsedPlatforms.error,
+      };
+    }
+    const navGen = mainFrameNavGeneration;
+    const isStillValid = () =>
+      !isQuitting && navGen === mainFrameNavGeneration && Boolean(mainWindow && !mainWindow.isDestroyed());
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择平台登录态 Cookie JSON 文件（按平台整组替换）',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+    });
+    const filePath = picked.filePaths[0];
+    if (!isStillValid() || picked.canceled || !filePath) {
+      return {
+        ok: false, cancelled: true, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+      };
+    }
+    try {
+      const read = await readBoundedCookieBundleFile(filePath);
+      if (!isStillValid()) {
+        return {
+          ok: false, cancelled: true, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [],
+        };
+      }
+      if (!read.ok) {
+        return {
+          ok: false, platforms: [], sessionCookieCount: 0, skippedCount: 0, warnings: [], error: read.error,
+        };
+      }
+      const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+      return await withElectronCdpCookieAdapter(liveSession, (adapter) =>
+        platformCookieController.importBundleWithAdapter(
+          adapter,
+          read.data,
+          parsedPlatforms.platforms,
+          cookieHooks,
+          { requirePartitionMetadata: true, isStillValid }
+        )
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        platforms: [],
+        sessionCookieCount: 0,
+        skippedCount: 0,
+        warnings: [],
+        error: err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '导入失败',
+      };
+    }
   });
 
   ipcMain.handle('livehub:get-webview-preload', () => {
@@ -2529,434 +2990,6 @@ app.whenReady().then(async () => {
       }
     }
   );
-
-const MOBILE_UA =
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
-
-async function resolveShortLiveInput(
-  rawInput: string,
-  fallbackPlatform?: ChannelPlatform,
-  restricted?: RestrictedHttpOptions
-): Promise<ResolvedLiveInput> {
-  const controller = new AbortController();
-  const deadlineAt = Math.min(restricted?.deadlineAt ?? Infinity, Date.now() + (restricted?.timeoutMs ?? 7500));
-  const restrictedOptions = { ...restricted, deadlineAt };
-  const fetchRestricted: RestrictedFetcher = async (url, init, readOptions) =>
-    (await requestRestrictedHttp(url, init, { ...restrictedOptions, ...readOptions })).response;
-  const transport: StreamTransportOptions = restricted
-    ? {
-        transportPolicy: 'restricted',
-        signal: AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())),
-        restrictedFetcher: restricted.lookupAllFn || restricted.allowLoopbackForTest || restricted.maxBodyBytes
-          ? fetchRestricted : undefined,
-      }
-    : {};
-  const initial = parseLiveInput(rawInput, fallbackPlatform);
-  if (initial.ok && restricted) {
-    if (!normalizeLiveTarget(initial.platform, initial.roomId)) {
-      return { ok: false, needsPlatform: false, reason: '请选择有效的直播间' };
-    }
-    try {
-      validateRestrictedLiveUrl(new URL(initial.url));
-    } catch {
-      return { ok: false, needsPlatform: false, reason: '直播链接域名不在允许范围内' };
-    }
-  }
-  if (initial.ok) {
-    // For Douyu vanity/short numeric room IDs (e.g. 728 -> 12821), keep user's friendly URL/roomId
-    // or enrich suggestedName when available, while stream-extractor/danmaku resolve real rid automatically.
-    if (initial.platform === 'douyu') {
-      try {
-        const resolved = await resolveDouyuRealRid(initial.roomId, transport);
-        return {
-          ...initial,
-          roomId: resolved.rid || initial.roomId,
-          url: buildCanonicalUrl('douyu', resolved.rid || initial.roomId),
-          suggestedName: initial.suggestedName || resolved.room?.nickname,
-          suggestedCategory:
-            (resolved.room?.second_lvl_name || resolved.room?.cate_name || '').trim() || undefined,
-        };
-      } catch {
-        return initial;
-      }
-    }
-    if (initial.platform === 'xiaohongshu' && initial.roomId !== 'home') {
-      try {
-        const enriched = await enrichXiaohongshuRoomMeta(initial.roomId, initial.url, transport);
-        return {
-          ...initial,
-          ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
-          suggestedName: initial.suggestedName || enriched?.anchorName,
-        };
-      } catch {
-        return initial;
-      }
-    }
-    return initial;
-  }
-  if (!initial.needsShortResolve || !initial.shortUrl) {
-    return {
-      ok: false,
-      needsPlatform: initial.needsPlatform,
-      roomId: initial.roomId,
-      suggestedName: initial.suggestedName,
-      reason: initial.reason,
-    };
-  }
-
-  const timeout = setTimeout(() => controller.abort(), Math.max(0, deadlineAt - Date.now()));
-  try {
-    // Follow redirects step-by-step so offline Douyin rooms don't silently lose room_id/web_rid by redirecting to live.douyin.com/
-    const maxHops = 8;
-    const visitedUrls: string[] = [initial.shortUrl];
-    const seenUrls = new Set<string>([initial.shortUrl]);
-    let currentUrl = initial.shortUrl;
-    let lastResp: Response | null = null;
-    let redirectLoopDetected = false;
-    let redirectExhausted = false;
-    let invalidRedirect = false;
-    let appSchemeTarget: URL | null = null;
-
-    const headers = {
-      'User-Agent': MOBILE_UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    };
-    if (restricted) {
-      const result = await requestRestrictedHttp(initial.shortUrl, { signal: controller.signal, headers }, restrictedOptions);
-      lastResp = result.response;
-      visitedUrls.splice(0, visitedUrls.length, ...result.visitedUrls);
-      currentUrl = visitedUrls.at(-1) ?? initial.shortUrl;
-      appSchemeTarget = result.appSchemeTarget;
-      invalidRedirect = !appSchemeTarget && lastResp.status >= 300 && lastResp.status < 400;
-    } else {
-      for (let hop = 0; hop < maxHops; hop++) {
-        const resp = await fetch(currentUrl, {
-          redirect: 'manual',
-          signal: controller.signal,
-          headers,
-        });
-        lastResp = resp;
-        if (resp.status >= 300 && resp.status < 400) {
-          const loc = resp.headers.get('location');
-          if (!loc) {
-            invalidRedirect = true;
-            break;
-          }
-          try {
-            const nextParsed = new URL(loc, currentUrl);
-            if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
-              appSchemeTarget = nextParsed;
-              break;
-            }
-            const nextUrl = nextParsed.toString();
-            if (seenUrls.has(nextUrl)) {
-              redirectLoopDetected = true;
-              break;
-            }
-            if (hop === maxHops - 1) {
-              redirectExhausted = true;
-              break;
-            }
-            await resp.body?.cancel().catch(() => {});
-            seenUrls.add(nextUrl);
-            visitedUrls.push(nextUrl);
-            currentUrl = nextUrl;
-            continue;
-          } catch {
-            invalidRedirect = true;
-            break;
-          }
-        }
-        break;
-      }
-    }
-
-    const finalUrl = currentUrl;
-
-    // Xiaohongshu short links (xhslink.com): strictly classify by the verified final landing URL
-    // so intermediate redirects or non-live note links (/explore/...) are never misclassified.
-    let finalHost = '';
-    try {
-      finalHost = new URL(finalUrl).hostname.toLowerCase();
-    } catch {
-      finalHost = '';
-    }
-    const isXhsFlow =
-      initial.platformHint === 'xiaohongshu' ||
-      cookieDomainMatches(finalHost, 'xiaohongshu.com') ||
-      cookieDomainMatches(finalHost, 'xhslink.com') ||
-      appSchemeTarget?.protocol === 'xhsdiscover:';
-
-    if (isXhsFlow) {
-      await lastResp?.body?.cancel().catch(() => {});
-      if (redirectLoopDetected || redirectExhausted) {
-        return {
-          ok: false,
-          needsPlatform: false,
-          reason: '小红书分享短链跳转异常（重定向过多或循环），请粘贴直播间网页链接',
-        };
-      }
-      if (appSchemeTarget) {
-        const dlRoomId = (
-          appSchemeTarget.searchParams.get('room_id') ||
-          appSchemeTarget.searchParams.get('roomId') ||
-          ''
-        ).trim();
-        if (
-          appSchemeTarget.protocol === 'xhsdiscover:' &&
-          isValidXiaohongshuRoomId(dlRoomId)
-        ) {
-          const canonicalRoomUrl = buildCanonicalUrl('xiaohongshu', dlRoomId);
-          const enriched = await enrichXiaohongshuRoomMeta(dlRoomId, canonicalRoomUrl, transport).catch(
-            () => null
-          );
-          const dlNick = (appSchemeTarget.searchParams.get('host_nickname') || '').trim();
-          return {
-            ok: true,
-            platform: 'xiaohongshu',
-            roomId: dlRoomId,
-            url: canonicalRoomUrl,
-            ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
-            suggestedName: initial.suggestedName || enriched?.anchorName || dlNick || undefined,
-          };
-        }
-        return {
-          ok: false,
-          needsPlatform: false,
-          reason: '该小红书短链跳转至客户端专属页面，请复制直播间网页链接后粘贴',
-        };
-      }
-      if (
-        invalidRedirect ||
-        !finalHost ||
-        cookieDomainMatches(finalHost, 'xhslink.com') ||
-        !lastResp ||
-        lastResp.status < 200 ||
-        lastResp.status >= 300
-      ) {
-        return {
-          ok: false,
-          needsPlatform: false,
-          reason: '该小红书分享短链已失效或无法访问，请重新复制最新直播链接',
-        };
-      }
-
-      const finalParsed = parseLiveInput(finalUrl);
-      if (finalParsed.ok && finalParsed.platform === 'xiaohongshu') {
-        if (finalParsed.roomId !== 'home') {
-          const enriched = await enrichXiaohongshuRoomMeta(
-            finalParsed.roomId,
-            finalParsed.url,
-            transport
-          ).catch(() => null);
-          return {
-            ...finalParsed,
-            ...(enriched?.hostId ? { hostId: enriched.hostId } : {}),
-            suggestedName:
-              finalParsed.suggestedName || initial.suggestedName || enriched?.anchorName,
-          };
-        }
-        return {
-          ...finalParsed,
-          suggestedName: finalParsed.suggestedName || initial.suggestedName,
-        };
-      }
-
-      if (finalParsed.ok && finalParsed.platform === 'web') {
-        return {
-          ...finalParsed,
-          suggestedName: initial.suggestedName || finalParsed.suggestedName,
-        };
-      }
-
-      return {
-        ok: false,
-        needsPlatform: false,
-        reason: '未能识别该小红书链接目标，请粘贴直播间链接或自由网页地址',
-      };
-    }
-
-    // Check visited URLs (preferring specific live room URLs first; NEVER accept plaza 'home' as a short-link match!)
-    for (let i = visitedUrls.length - 1; i >= 0; i--) {
-      const candidate = parseLiveInput(visitedUrls[i], initial.platformHint);
-      if (
-        candidate.ok &&
-        isLivePlatform(candidate.platform) &&
-        candidate.roomId !== 'home'
-      ) {
-        if (candidate.platform === 'douyu') {
-          const resolved = await resolveDouyuRealRid(candidate.roomId, transport).catch(() => null);
-          const finalRid = resolved?.rid || candidate.roomId;
-          return {
-            ...candidate,
-            roomId: finalRid,
-            url: buildCanonicalUrl('douyu', finalRid),
-            suggestedName: candidate.suggestedName || initial.suggestedName || resolved?.room?.nickname,
-          };
-        }
-        return {
-          ...candidate,
-          suggestedName: candidate.suggestedName || initial.suggestedName,
-        };
-      }
-    }
-
-    const htmlText = lastResp ? await lastResp.text().catch(() => '') : '';
-
-    // Douyu short links / topic pages
-    if (
-      initial.platformHint === 'douyu' ||
-      visitedUrls.some((u) => /douyu\.com|douyucdn\.cn/i.test(u))
-    ) {
-      const ridFromUrl = visitedUrls
-        .map((u) => u.match(/[?&](?:rid|roomId|room_id)=(\d+)/)?.[1])
-        .find(Boolean);
-      const ridFromHtml =
-        htmlText.match(/"rid"\s*:\s*(\d+)/)?.[1] ||
-        htmlText.match(/room_id["']?\s*[:=]\s*["']?(\d+)/)?.[1] ||
-        htmlText.match(/\$ROOM\.room_id\s*=\s*(\d+)/)?.[1];
-      const rawRid = ridFromUrl || ridFromHtml;
-      if (rawRid) {
-        const resolved = await resolveDouyuRealRid(rawRid, transport).catch(() => null);
-        const finalRid = resolved?.rid || rawRid;
-        return {
-          ok: true,
-          platform: 'douyu',
-          roomId: finalRid,
-          url: buildCanonicalUrl('douyu', finalRid),
-          suggestedName: initial.suggestedName || resolved?.room?.nickname,
-        };
-      }
-      return {
-        ok: false,
-        needsPlatform: false,
-        reason: '未能从该斗鱼链接解析出房间号，请直接粘贴直播间链接或输入斗鱼房间号',
-      };
-    }
-
-    // Douyin short links & reflow links (works even when the streamer is currently offline!)
-    if (
-      initial.platformHint === 'douyin' ||
-      visitedUrls.some((u) => /douyin|iesdouyin|amemv/i.test(u))
-    ) {
-      let roomId: string | undefined;
-      let webRid: string | undefined;
-      for (const u of visitedUrls) {
-        if (!webRid) {
-          webRid =
-            u.match(/[?&]web_rid=(\d+)/)?.[1] ||
-            u.match(/live\.douyin\.com\/(\d+)/)?.[1];
-        }
-        if (!roomId) {
-          roomId =
-            u.match(/\/reflow\/(\d+)/)?.[1] ||
-            u.match(/\/share\/live\/(\d+)/)?.[1] ||
-            u.match(/[?&]room_id=(\d+)/)?.[1];
-        }
-      }
-
-      let nickname: string | undefined;
-
-      if (roomId) {
-        try {
-          const infoResp = await (restricted ? fetchRestricted : fetch)(
-            `https://webcast.amemv.com/webcast/room/reflow/info/?type_id=0&live_id=1&room_id=${roomId}&app_id=1128`,
-            {
-              signal: controller.signal,
-              headers: { 'User-Agent': MOBILE_UA },
-            }
-          );
-          const infoJson = (await infoResp.json().catch(() => null)) as {
-            data?: { room?: { owner?: { web_rid?: string; nickname?: string } } };
-          } | null;
-          webRid = infoJson?.data?.room?.owner?.web_rid || webRid;
-          nickname = infoJson?.data?.room?.owner?.nickname || undefined;
-        } catch {
-          // Ignore reflow API lookup failures and fallback below
-        }
-      }
-
-      if (!webRid && htmlText) {
-        const htmlWebRid =
-          htmlText.match(/"web_rid"\s*:\s*"(\d+)"/) ||
-          htmlText.match(/web_rid=(\d+)/);
-        webRid = htmlWebRid?.[1];
-      }
-
-      if (webRid) {
-        return {
-          ok: true,
-          platform: 'douyin',
-          roomId: webRid,
-          url: buildCanonicalUrl('douyin', webRid),
-          suggestedName: nickname || initial.suggestedName,
-        };
-      }
-
-      // If this was a regular Douyin short video / profile share link (not a live room), open as free web!
-      if (/^https?:\/\//i.test(finalUrl) && !/live\.douyin\.com\/?(\?|$)/i.test(finalUrl)) {
-        return {
-          ok: true,
-          platform: 'web',
-          roomId: buildWebRoomId(finalUrl),
-          url: finalUrl,
-          suggestedName: initial.suggestedName || suggestWebSiteName(finalUrl),
-        };
-      }
-
-      return {
-        ok: false,
-        needsPlatform: false,
-        reason: '该抖音分享链接已失效或主播已下播未返回房间号，请粘贴 live.douyin.com/房间号',
-      };
-    }
-
-    // Non-live short link target (e.g. b23.tv -> bilibili.com/video/BV...): open seamlessly as free web
-    const hasCompletedLanding =
-      !invalidRedirect &&
-      !appSchemeTarget &&
-      !redirectLoopDetected &&
-      !redirectExhausted &&
-      (!lastResp || (lastResp.status >= 200 && lastResp.status < 300));
-    if (hasCompletedLanding && /^https?:\/\//i.test(finalUrl)) {
-      return {
-        ok: true,
-        platform: 'web',
-        roomId: buildWebRoomId(finalUrl),
-        url: finalUrl,
-        suggestedName: initial.suggestedName || suggestWebSiteName(finalUrl),
-      };
-    }
-
-    return {
-      ok: false,
-      needsPlatform: false,
-      reason: `短链接未能解析出有效直播间（落地点：${finalUrl.slice(0, 48)}），请直接粘贴直播间地址或房间号`,
-    };
-  } catch {
-    return {
-      ok: false,
-      needsPlatform: false,
-      reason: '短链接解析超时或网络异常，可直接粘贴直播间链接或选择平台输入房间号',
-    };
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function resolveShortLiveInputRestricted(
-  rawInput: string,
-  fallbackPlatform?: ChannelPlatform,
-  options: RestrictedHttpOptions = {}
-): Promise<ResolvedLiveInput> {
-  try {
-    const result = await resolveShortLiveInput(rawInput, fallbackPlatform, options);
-    return result.ok && normalizeLiveTarget(result.platform, result.roomId)
-      ? result : projectRestrictedLiveInputFailure(result);
-  } catch {
-    return projectRestrictedLiveInputFailure({ ok: false });
-  }
-}
 
   ipcMain.handle(
     'livehub:resolve-live-input',
@@ -3044,11 +3077,12 @@ async function resolveShortLiveInputRestricted(
       return castServer.respondPairing(String(requestId || ''), Boolean(approve));
     }
   );
-  ipcMain.handle('livehub:cast-revoke-device', (_event, deviceId: string) => {
+  ipcMain.handle('livehub:cast-revoke-device', async (_event, deviceId: string) => {
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
-    return castServer.revokeDevice(String(deviceId || ''));
+    const res = await castServer.revokeDeviceAsync(String(deviceId || ''));
+    return res.status;
   });
   ipcMain.handle('livehub:cast-stop-all', async () => {
     if (!castServer) {
@@ -3284,7 +3318,7 @@ async function resolveShortLiveInputRestricted(
   );
 
   app.on('activate', () => {
-    if (isQuitting) return;
+    if (isQuitting || isHeadless) return;
     if (mainWindow && !mainWindow.isDestroyed()) {
       showMainWindow();
     } else {
@@ -3299,11 +3333,11 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
-  globalShortcut.unregisterAll();
+  if (!isHeadless) globalShortcut.unregisterAll();
 });
 
 app.on('window-all-closed', () => {
-  if (!isMac) {
+  if (!isMac && !isHeadless) {
     void shutdownAndExit();
   }
 });
