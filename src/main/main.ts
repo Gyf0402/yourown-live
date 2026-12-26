@@ -44,7 +44,9 @@ import {
   resolveStageMainSlotIndex,
   sanitizePersistedLayoutRevision,
   sanitizeStageDockOrder,
+  sanitizeStageLayoutSnapshot,
 } from '../shared/stage-layout';
+import { sanitizeStageMultiscreenSettings } from '../shared/stage-dock-settings';
 import { NORMAL_WINDOW_MIN_HEIGHT, NORMAL_WINDOW_MIN_WIDTH, createInitialMiniWindowState } from '../shared/mini-window';
 import type {
   ActiveWatchPanePayload,
@@ -96,6 +98,9 @@ import { PAIRED_DEVICES_FILENAME, PairedDeviceStore } from './paired-device-stor
 import { applyAuthoritativeLibraryOperation } from './library-operation';
 import { launchAtLogin } from './launch-at-login';
 import { LiveStatusCoordinator } from './live-status-coordinator';
+import { createIpcAuthorization, defaultIsTrustedDesktopUrl } from './ipc-authorization';
+import { StageDockMainService } from './stage-dock-ipc';
+import { StreamResolutionPriority } from './stream-resolution-scheduler';
 import { WatchStatsDiskPersistence } from './watch-stats-persistence';
 import {
   checkLiveStatuses,
@@ -200,6 +205,7 @@ const mainWatchStatsTracker = new WatchStatsTracker({
   isDocumentHiddenFn: () => false,
 });
 let castServer: CastServer | null = null;
+let stageDockService: StageDockMainService | null = null;
 let headlessAdminServer: HeadlessAdminServer | null = null;
 let pairedDeviceStore: PairedDeviceStore | null = null;
 let headlessRecoveryTimer: NodeJS.Timeout | null = null;
@@ -212,6 +218,7 @@ const liveStatuses = new LiveStatusCoordinator(
       mainWindow.webContents.send('livehub:live-statuses-sync', packet);
     }
     castServer?.notifyLiveStatusesUpdated(packet.statuses, packet.statusSeq);
+    stageDockService?.onLiveStatusesSynced(packet);
   },
   (channelId) => mainWatchStatsTracker.getActiveSnapshot().activePanes.some((p) => p.channelId === channelId)
 );
@@ -449,6 +456,10 @@ async function readPersistedState(): Promise<PersistedState | null> {
       ? true
       : undefined;
     const layoutRevision = sanitizePersistedLayoutRevision(parsed.settings?.layoutRevision);
+    const stageMultiscreen = parsed.settings?.stageMultiscreen !== undefined
+      ? sanitizeStageMultiscreenSettings(parsed.settings.stageMultiscreen)
+      : undefined;
+    const lastStageSnapshot = sanitizeStageLayoutSnapshot(parsed.settings?.lastStageSnapshot, paddedLen);
     const loaded: PersistedState = {
       revision: parsed.revision,
       libraryRevision: parsed.libraryRevision,
@@ -463,6 +474,8 @@ async function readPersistedState(): Promise<PersistedState | null> {
         stageDockCount,
         stageMainSlotIndex,
         ...(stageDockOrder && stageDockOrder.length > 0 ? { stageDockOrder } : { stageDockOrder: undefined }),
+        ...(stageMultiscreen ? { stageMultiscreen } : { stageMultiscreen: undefined }),
+        ...(lastStageSnapshot ? { lastStageSnapshot } : { lastStageSnapshot: undefined }),
         ...(dualSplitReversed ? { dualSplitReversed } : { dualSplitReversed: undefined }),
         ...(layout === 'custom' && rawCustomLayout ? { customLayout: rawCustomLayout } : { customLayout: undefined }),
         stageQualityMode: parsed.settings?.stageQualityMode === 'balanced' || parsed.settings?.stageQualityMode === 'economy'
@@ -536,6 +549,9 @@ async function savePersistedStateFromDesktop(incoming: PersistedState): Promise<
 function buildPlatformCookieHooks(): PlatformCookieHooks {
   return {
     onBeforeReplacePlatform: (platform) => {
+      // Immediately advance authEpoch before cookie replacement starts so in-flight pre-login
+      // or old-account stream extractions are cancelled and never delivered after account swap!
+      stageDockService?.onAuthPlatformChanged(platform);
       danmakuManager.beginPlatformIdentitySwitch(platform);
       if (platform === 'douyu' || platform === 'bilibili') {
         danmakuAuthRevisions[platform] += 1;
@@ -543,6 +559,7 @@ function buildPlatformCookieHooks(): PlatformCookieHooks {
       }
     },
     onAfterReplacePlatform: (platform) => {
+      stageDockService?.onAuthPlatformChanged(platform);
       danmakuManager.endPlatformIdentitySwitch(platform);
       notifyAuthStatusChanged(platform);
       castServer?.notifyAuthStatusChanged();
@@ -634,13 +651,36 @@ async function computeAuthStatus(): Promise<AuthStatusMap> {
   };
 }
 
+const pendingAuthEpochPlatforms = new Set<PlatformId>();
+let pendingAuthEpochAll = false;
+
 function notifyAuthStatusChanged(changedPlatform?: PlatformId): void {
+  // Synchronously accumulate changed platforms and bump authEpoch immediately without waiting for
+  // the 400ms UI debounce or skipping same-label account swaps (e.g. XHS Account A -> Account B).
+  if (changedPlatform) {
+    pendingAuthEpochPlatforms.add(changedPlatform);
+    stageDockService?.onAuthPlatformChanged(changedPlatform);
+  } else {
+    pendingAuthEpochAll = true;
+    stageDockService?.onAuthPlatformChanged(undefined);
+  }
   if (authSyncTimer) clearTimeout(authSyncTimer);
   authSyncTimer = setTimeout(() => {
+    const flushedAll = pendingAuthEpochAll;
+    const flushedPlatforms = [...pendingAuthEpochPlatforms];
+    pendingAuthEpochAll = false;
+    pendingAuthEpochPlatforms.clear();
     void computeAuthStatus().then((status) => {
       const serialized = JSON.stringify(status);
       if (serialized === lastEmittedAuthJson) return;
       lastEmittedAuthJson = serialized;
+      if (flushedAll) {
+        stageDockService?.onAuthPlatformChanged(undefined);
+      } else {
+        for (const p of flushedPlatforms) {
+          stageDockService?.onAuthPlatformChanged(p);
+        }
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('livehub:auth-changed', {
           status,
@@ -1119,6 +1159,7 @@ function syncDanmakuVisibility(): void {
     mainWindow.isMinimized();
   const effectiveHidden = isBossHidden || windowHidden;
   danmakuManager.setRendererHidden(effectiveHidden);
+  stageDockService?.onMainWindowVisibilityChanged(!windowHidden);
   // The tracker emits one full snapshot on restore, even if both show and restore fire.
   mainWatchStatsTracker.setWindowVisibility({
     hidden: windowHidden,
@@ -1140,6 +1181,12 @@ function showMainWindow(): void {
   if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
   if (isBossHidden) {
     isBossHidden = false;
+    try {
+      mainWindow.webContents.setAudioMuted(false);
+    } catch {
+      // Ignore
+    }
+    stageDockService?.onBossHiddenChanged(false);
     mainWindow.webContents.send('livehub:boss-toggled', false);
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -1264,20 +1311,28 @@ function createTray(): void {
   }
 }
 
-function applyWindowChrome(mode: 'normal' | 'mini', isDark = currentWindowDarkTheme): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+function applyWindowChromeTo(
+  win: BrowserWindow | null | undefined,
+  mode: 'normal' | 'mini' | 'stage-dock',
+  isDark = currentWindowDarkTheme
+): void {
+  if (!win || win.isDestroyed()) return;
   try {
-    mainWindow.setBackgroundColor(mode === 'mini' ? '#000000' : (isDark ? '#0c0c0f' : '#f3f3f6'));
+    win.setBackgroundColor(mode === 'mini' ? '#000000' : (isDark ? '#0c0c0f' : '#f3f3f6'));
     if (!isMac) {
-      mainWindow.setTitleBarOverlay({
+      win.setTitleBarOverlay({
         color: '#00000000',
         symbolColor: mode === 'mini' ? '#ececef' : (isDark ? '#ececef' : '#18181b'),
-        height: mode === 'mini' ? 30 : 48,
+        height: mode === 'mini' ? 30 : mode === 'stage-dock' ? 44 : 48,
       });
     }
   } catch {
     // Ignore on unsupported platforms
   }
+}
+
+function applyWindowChrome(mode: 'normal' | 'mini', isDark = currentWindowDarkTheme): void {
+  applyWindowChromeTo(mainWindow, mode, isDark);
 }
 
 function exitPlayerWindowFullscreenNow(): void {
@@ -1401,6 +1456,8 @@ function ensureMiniWindowController(): MiniWindowController {
       latestMiniWindowBounds = b;
     },
     onStateChanged: (nextState: MiniWindowState) => {
+      // Keep StageDock suspended throughout 'entering', 'mini', AND 'leaving' until phase returns to 'normal'
+      void stageDockService?.onMiniModeChanging(nextState.phase !== 'normal');
       if (mainWindow && !mainWindow.isDestroyed()) {
         try {
           mainWindow.webContents.send('livehub:mini-mode-changed', nextState);
@@ -1416,6 +1473,7 @@ function ensureMiniWindowController(): MiniWindowController {
 
 const handleDisplayMetricsChange = () => {
   miniWindowController?.ensureMiniBoundsVisible();
+  stageDockService?.onDisplayTopologyChanged();
 };
 
 function captureWindowBounds(): void {
@@ -1518,6 +1576,7 @@ function shutdownAndExit(options?: { relaunch?: boolean; exitCode?: number }): P
 
       if (!isHeadless) {
         captureWindowBounds();
+        await stageDockService?.shutdown().catch(() => {});
       }
 
       // Ask renderer to flush any unsaved state and await its acknowledgement before closing
@@ -1625,6 +1684,7 @@ function shutdownAndExit(options?: { relaunch?: boolean; exitCode?: number }): P
       cleanupStreamExtractor();
       if (!isHeadless) {
         globalShortcut.unregisterAll();
+        screen.removeListener('display-added', handleDisplayMetricsChange);
         screen.removeListener('display-removed', handleDisplayMetricsChange);
         screen.removeListener('display-metrics-changed', handleDisplayMetricsChange);
       }
@@ -1703,7 +1763,13 @@ function toggleBossMode(): boolean {
     return false;
   }
   isBossHidden = true;
+  try {
+    mainWindow.webContents.setAudioMuted(true);
+  } catch {
+    // Ignore
+  }
   mainWindow.hide();
+  stageDockService?.onBossHiddenChanged(true);
   syncDanmakuVisibility();
   mainWindow.webContents.send('livehub:boss-toggled', true);
   updateTrayMenu();
@@ -1876,7 +1942,7 @@ function createMainWindow(initialState: PersistedState): void {
   });
 
   mainWindow.once('ready-to-show', () => {
-    if (isQuitting) return;
+    if (isQuitting || isBossHidden) return;
     mainWindow?.show();
     mainWindow?.focus();
     captureWindowBounds();
@@ -1964,6 +2030,44 @@ function createMainWindow(initialState: PersistedState): void {
     });
   };
   attachMiniWindowLifecycle(mainWindow);
+
+  const attachStageDockLifecycle = (win: BrowserWindow) => {
+    const blockUntrustedMainNav = (event: Electron.Event, navUrl: string) => {
+      const devUrl =
+        app.isPackaged || getHotUpdateRuntimeInfo().isHotUpdated
+          ? undefined
+          : process.env.VITE_DEV_SERVER_URL;
+      const devOrigin = (() => {
+        if (!devUrl) return undefined;
+        try {
+          return new URL(devUrl).origin;
+        } catch {
+          return undefined;
+        }
+      })();
+      const expectedMainUrl = pathToFileURL(path.join(__dirname, '../../dist/index.html')).href;
+      if (!defaultIsTrustedDesktopUrl(navUrl, 'main', devOrigin, { main: expectedMainUrl })) {
+        event.preventDefault();
+      }
+    };
+    win.webContents.on('will-navigate', blockUntrustedMainNav);
+    win.webContents.on('will-redirect', blockUntrustedMainNav);
+    win.webContents.on(
+      'did-start-navigation',
+      (details, _url, isInPlace, isMainFrame) => {
+        if ((details.isMainFrame ?? isMainFrame) && !(details.isSameDocument ?? isInPlace)) {
+          stageDockService?.onMainRendererReset();
+        }
+      }
+    );
+    win.webContents.on('render-process-gone', () => {
+      stageDockService?.onMainRendererReset();
+    });
+    win.on('closed', () => {
+      stageDockService?.onMainRendererReset();
+    });
+  };
+  attachStageDockLifecycle(mainWindow);
 
   mainWindow.webContents.on(
     'did-start-navigation',
@@ -2489,6 +2593,9 @@ app.whenReady().then(async () => {
     watchStatsTracker: mainWatchStatsTracker,
     onStatusChanged: (status) => {
       liveStatuses.updateReceiverPolling(status);
+      stageDockService?.onCastSuspendedSlotChanged(
+        status.localSuspendActive ? status.targetSlotIndex : null
+      );
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('livehub:cast-status', status);
       }
@@ -2640,7 +2747,55 @@ app.whenReady().then(async () => {
     }
   }
 
+  const desktopDevServerUrl = app.isPackaged || runtime.isHotUpdated ? undefined : process.env.VITE_DEV_SERVER_URL;
+  const desktopDevOrigin = (() => {
+    if (!desktopDevServerUrl) return undefined;
+    try {
+      return new URL(desktopDevServerUrl).origin;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  const expectedDesktopEntryUrls = {
+    main: pathToFileURL(path.join(__dirname, '../../dist/index.html')).href,
+    stageDock: pathToFileURL(path.join(__dirname, '../../dist/stage-dock.html')).href,
+  };
+
+  stageDockService = new StageDockMainService({
+    isMac,
+    getMainWindow: () => mainWindow,
+    focusMainWindow: () => {
+      if (isBossHidden || isQuitting) return;
+      showMainWindow();
+    },
+    getDevServerUrl: () => desktopDevServerUrl,
+    getWindowIcon: () => createTrayIconImage(256),
+    getIsDarkTheme: () => currentWindowDarkTheme,
+    applyWindowChrome: (win, mode, isDark) => applyWindowChromeTo(win, mode, isDark),
+    getAuthoritativeState: () => stateAuthority?.getState() ?? lastSavedState,
+    resolveDirectStreamRaw: async (req, signal) => {
+      const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+      return resolveDirectStream({ ...req, enforcePublicStreamProbe: true }, liveSession, { signal });
+    },
+    registerStreamHost: (rawUrl, referer) => {
+      if (referer) registerStreamHost(rawUrl, referer);
+    },
+    updateWatchStatsSlot: (slotIndex, payload) => mainWatchStatsTracker.updateSlot(slotIndex, payload),
+    recordDiagnostic: (level, source, message) => recordDiagnostic(level, source, message),
+  });
+
+  const ipcAuth = createIpcAuthorization({
+    getMainWindow: () => mainWindow,
+    getStageDockWindow: () => stageDockService?.getDockBrowserWindow() ?? null,
+    isTrustedUrl: (url, role) =>
+      defaultIsTrustedDesktopUrl(url, role, desktopDevOrigin, expectedDesktopEntryUrls),
+  });
+  const isMainFrame = (event: Electron.IpcMainInvokeEvent) => ipcAuth.isMainWindowFrame(event);
+  stageDockService.registerIpcHandlers(ipcMain, ipcAuth);
+
   ipcMain.handle('livehub:load-state', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'load-state');
     const loaded = await loadPersistedState();
     if (!event.sender.isDestroyed()) {
       event.sender.send('livehub:state-persistence-status', statePersistence.hasFailed);
@@ -2650,54 +2805,73 @@ app.whenReady().then(async () => {
     }
     return loaded;
   });
-  ipcMain.handle('livehub:apply-library-op', (_event, op: ChannelLibraryOperation) => applyLibraryOperation(op));
-  ipcMain.handle('livehub:save-state', async (_event, state: PersistedState) =>
-    savePersistedStateFromDesktop(state)
-  );
-  ipcMain.handle('livehub:load-watch-stats', async () => watchStatsPersistence.load());
+  ipcMain.handle('livehub:apply-library-op', (event, op: ChannelLibraryOperation) => {
+    ipcAuth.assertMainWindowFrame(event, 'apply-library-op');
+    return applyLibraryOperation(op);
+  });
+  ipcMain.handle('livehub:save-state', async (event, state: PersistedState) => {
+    ipcAuth.assertMainWindowFrame(event, 'save-state');
+    return savePersistedStateFromDesktop(state);
+  });
+  ipcMain.handle('livehub:load-watch-stats', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'load-watch-stats');
+    return watchStatsPersistence.load();
+  });
   ipcMain.handle(
     'livehub:save-watch-stats',
-    async (_event, stats: WatchStatsStore, options?: WatchStatsSaveOptions) =>
-      watchStatsPersistence.save(stats, options)
+    async (event, stats: WatchStatsStore, options?: WatchStatsSaveOptions) => {
+      ipcAuth.assertMainWindowFrame(event, 'save-watch-stats');
+      return watchStatsPersistence.save(stats, options);
+    }
   );
-  ipcMain.handle('livehub:watch-stats-snapshot', async () => {
+  ipcMain.handle('livehub:watch-stats-snapshot', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'watch-stats-snapshot');
     await mainWatchStatsTracker.hydrate();
     return mainWatchStatsTracker.getSyncSnapshot();
   });
   ipcMain.handle(
     'livehub:watch-stats-report-slot',
-    (_event, slotIndex: number, pane: ActiveWatchPanePayload | null) => {
+    (event, slotIndex: number, pane: ActiveWatchPanePayload | null) => {
+      if (!ipcAuth.isMainWindowFrame(event)) return;
       if (typeof slotIndex !== 'number' || !Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= MAX_DESKTOP_PANE_SLOTS) return;
       mainWatchStatsTracker.updateSlot(slotIndex, pane);
     }
   );
-  ipcMain.handle('livehub:watch-stats-clear-from', (_event, visibleSlotCount: number) => {
+  ipcMain.handle('livehub:watch-stats-clear-from', (event, visibleSlotCount: number) => {
+    if (!ipcAuth.isMainWindowFrame(event)) return;
     if (typeof visibleSlotCount !== 'number') return;
     mainWatchStatsTracker.clearInactiveSlotsFrom(visibleSlotCount);
   });
   ipcMain.handle(
     'livehub:watch-stats-remove-streamer',
-    async (_event, streamerKey: string, memberKeys?: string[]) => {
+    async (event, streamerKey: string, memberKeys?: string[]) => {
+      ipcAuth.assertMainWindowFrame(event, 'watch-stats-remove-streamer');
       await mainWatchStatsTracker.removeStreamerAsync(streamerKey, memberKeys);
       return mainWatchStatsTracker.getSyncSnapshot();
     }
   );
-  ipcMain.handle('livehub:watch-stats-clear-all', async () => {
+  ipcMain.handle('livehub:watch-stats-clear-all', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'watch-stats-clear-all');
     await mainWatchStatsTracker.clearAllAsync();
     return mainWatchStatsTracker.getSyncSnapshot();
   });
-  ipcMain.handle('livehub:watch-stats-import', async (_event, store: WatchStatsStore) => {
+  ipcMain.handle('livehub:watch-stats-import', async (event, store: WatchStatsStore) => {
+    ipcAuth.assertMainWindowFrame(event, 'watch-stats-import');
     await mainWatchStatsTracker.importValidatedStoreAsync(store);
     return mainWatchStatsTracker.getSyncSnapshot();
   });
-  ipcMain.handle('livehub:watch-stats-flush', async () => mainWatchStatsTracker.flushAsync());
-  ipcMain.handle('livehub:ack-before-close', () => {
+  ipcMain.handle('livehub:watch-stats-flush', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'watch-stats-flush');
+    return mainWatchStatsTracker.flushAsync();
+  });
+  ipcMain.handle('livehub:ack-before-close', (event) => {
+    if (!ipcAuth.isMainWindowFrame(event)) return;
     beforeCloseAckResolver?.();
     beforeCloseAckResolver = null;
   });
 
-  ipcMain.handle('livehub:set-always-on-top', (_event, flag: boolean) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
+  ipcMain.handle('livehub:set-always-on-top', (event, flag: boolean) => {
+    if (!ipcAuth.isMainWindowFrame(event) || !mainWindow || mainWindow.isDestroyed()) return false;
     const desired = Boolean(flag);
     if (miniWindowController?.isMiniChromeActive()) {
       miniWindowController.updateNormalAlwaysOnTop(desired);
@@ -2707,8 +2881,8 @@ app.whenReady().then(async () => {
     return mainWindow.isAlwaysOnTop();
   });
 
-  ipcMain.handle('livehub:set-player-window-fullscreen', async (_event, flag: boolean) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+  ipcMain.handle('livehub:set-player-window-fullscreen', async (event, flag: boolean) => {
+    if (!ipcAuth.isMainWindowFrame(event) || !mainWindow || mainWindow.isDestroyed()) return;
     if (flag) {
       if (miniWindowController?.isMiniChromeActive()) {
         await miniWindowController.setMiniMode(false);
@@ -2729,43 +2903,35 @@ app.whenReady().then(async () => {
   ipcMain.handle('livehub:set-mini-mode', async (event, enabled: boolean, slotIndex?: number) => {
     if (
       isQuitting ||
+      !ipcAuth.isMainWindowFrame(event) ||
       !mainWindow ||
-      mainWindow.isDestroyed() ||
-      event.sender !== mainWindow.webContents ||
-      event.senderFrame !== event.sender.mainFrame
+      mainWindow.isDestroyed()
     ) {
       return miniWindowController?.getState() ?? createInitialMiniWindowState();
+    }
+    if (enabled) {
+      await stageDockService?.onMiniModeChanging(true);
     }
     const ctrl = ensureMiniWindowController();
     return ctrl.setMiniMode(Boolean(enabled), slotIndex);
   });
 
   ipcMain.handle('livehub:get-mini-mode-state', (event) => {
-    if (
-      !mainWindow ||
-      mainWindow.isDestroyed() ||
-      event.sender !== mainWindow.webContents ||
-      event.senderFrame !== event.sender.mainFrame
-    ) {
+    if (!ipcAuth.isMainWindowFrame(event)) {
       return createInitialMiniWindowState();
     }
     return ensureMiniWindowController().getState();
   });
 
   ipcMain.handle('livehub:set-mini-always-on-top', (event, flag: boolean) => {
-    if (
-      isQuitting ||
-      !mainWindow ||
-      mainWindow.isDestroyed() ||
-      event.sender !== mainWindow.webContents ||
-      event.senderFrame !== event.sender.mainFrame
-    ) {
+    if (isQuitting || !ipcAuth.isMainWindowFrame(event)) {
       return miniWindowController?.getState() ?? createInitialMiniWindowState();
     }
     return ensureMiniWindowController().setMiniAlwaysOnTop(Boolean(flag));
   });
 
-  ipcMain.handle('livehub:get-window-visibility', () => {
+  ipcMain.handle('livehub:get-window-visibility', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'get-window-visibility');
     const hidden =
       !mainWindow ||
       mainWindow.isDestroyed() ||
@@ -2774,13 +2940,18 @@ app.whenReady().then(async () => {
     return { hidden, bossHidden: isBossHidden };
   });
 
-  ipcMain.handle('livehub:toggle-boss-hide', () => toggleBossMode());
+  ipcMain.handle('livehub:toggle-boss-hide', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'toggle-boss-hide');
+    return toggleBossMode();
+  });
 
-  ipcMain.handle('livehub:set-boss-key', (_event, shortcut: string) =>
-    registerBossShortcut(shortcut)
-  );
+  ipcMain.handle('livehub:set-boss-key', (event, shortcut: string) => {
+    ipcAuth.assertMainWindowFrame(event, 'set-boss-key');
+    return registerBossShortcut(shortcut);
+  });
 
-  ipcMain.handle('livehub:open-login', (_event, platform: PlatformId) => {
+  ipcMain.handle('livehub:open-login', (event, platform: PlatformId) => {
+    ipcAuth.assertMainWindowFrame(event, 'open-login');
     const meta = PLATFORMS[platform];
     if (!meta) return;
     openAuthPopupWindow(
@@ -2790,7 +2961,10 @@ app.whenReady().then(async () => {
     );
   });
 
-  ipcMain.handle('livehub:get-auth-status', async () => computeAuthStatus());
+  ipcMain.handle('livehub:get-auth-status', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'get-auth-status');
+    return computeAuthStatus();
+  });
 
   const parseStrictPlatforms = (raw: unknown): { ok: true; platforms?: PlatformId[] } | { ok: false; error: string } => {
     if (raw === undefined) return { ok: true, platforms: undefined };
@@ -2945,7 +3119,8 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('livehub:get-webview-preload', () => {
+  ipcMain.handle('livehub:get-webview-preload', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'get-webview-preload');
     const rawPath = path.join(__dirname, 'webview-preload.js');
     const unpackedPath = rawPath.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
     const resolved = unpackedPath !== rawPath && existsSync(unpackedPath) ? unpackedPath : rawPath;
@@ -2954,7 +3129,8 @@ app.whenReady().then(async () => {
 
   ipcMain.handle(
     'livehub:wake-webview',
-    async (_event, webContentsId: number, width = 800, height = 500) => {
+    async (event, webContentsId: number, width = 800, height = 500) => {
+      if (!ipcAuth.isMainWindowFrame(event)) return;
       try {
         const wc = webContents.fromId(webContentsId);
         if (!wc || wc.isDestroyed()) return;
@@ -2973,7 +3149,8 @@ app.whenReady().then(async () => {
 
   ipcMain.handle(
     'livehub:register-free-web',
-    (_event, webContentsId: number) => {
+    (event, webContentsId: number) => {
+      if (!ipcAuth.isMainWindowFrame(event)) return;
       if (typeof webContentsId === 'number' && Number.isFinite(webContentsId)) {
         freeWebContentsIds.add(webContentsId);
         const wc = webContents.fromId(webContentsId);
@@ -2994,37 +3171,86 @@ app.whenReady().then(async () => {
   ipcMain.handle(
     'livehub:resolve-live-input',
     async (
-      _event, rawInput: string, fallbackPlatform?: ChannelPlatform,
+      event, rawInput: string, fallbackPlatform?: ChannelPlatform,
       transportPolicy?: StreamTransportOptions['transportPolicy']
-    ) => transportPolicy === 'restricted'
-      ? resolveShortLiveInputRestricted(rawInput, fallbackPlatform)
-      : resolveShortLiveInput(rawInput, fallbackPlatform)
+    ) => {
+      ipcAuth.assertMainWindowFrame(event, 'resolve-live-input');
+      return transportPolicy === 'restricted'
+        ? resolveShortLiveInputRestricted(rawInput, fallbackPlatform)
+        : resolveShortLiveInput(rawInput, fallbackPlatform);
+    }
   );
 
-  ipcMain.handle('livehub:resolve-stream', async (_event, req: DirectStreamRequest) => {
+  ipcMain.handle('livehub:resolve-stream', async (event, req: DirectStreamRequest) => {
+    ipcAuth.assertMainWindowFrame(event, 'resolve-stream');
     const playerObservation = req.playerBinding && liveStatuses.capturePlayerObservation({
       ...req.playerBinding, platform: req.platform, roomId: req.roomId,
     });
-    const liveSession = session.fromPartition(LIVEHUB_PARTITION);
-    const result = await resolveDirectStream(
-      { ...req, enforcePublicStreamProbe: true },
-      liveSession
-    );
+    const navGen = mainFrameNavGeneration;
+    const result = stageDockService
+      ? await stageDockService.streamScheduler.schedule(
+          { ...req, enforcePublicStreamProbe: true },
+          {
+            lane: 'main',
+            priority: StreamResolutionPriority.MAIN,
+            isStillValid: () => !isQuitting && navGen === mainFrameNavGeneration,
+            cloneForCaller: (res) => (playerObservation ? { ...res, playerObservation } : res),
+          }
+        )
+      : await (async () => {
+          const liveSession = session.fromPartition(LIVEHUB_PARTITION);
+          const raw = await resolveDirectStream(
+            { ...req, enforcePublicStreamProbe: true },
+            liveSession
+          );
+          return playerObservation ? { ...raw, playerObservation } : raw;
+        })();
     if (result.ok) {
+      // Bind canonical room identity (Bilibili/Douyu/Huya canonicalRoomId + Xiaohongshu hostId)
+      // on any matching active main lease so alias rooms revoke conflicting dock streams BEFORE returning!
+      if (stageDockService) {
+        const inputKey = `${req.platform}:${String(req.roomId || '').trim().toLowerCase()}`;
+        const canonicalRoom = result.canonicalRoomId || result.roomId;
+        const canonicalKey = result.hostId
+          ? `${result.platform}:host:${result.hostId}`
+          : `${result.platform}:${String(canonicalRoom || '').trim().toLowerCase()}`;
+        const mainLeases = stageDockService.playbackCoordinator.getActiveLeases('main');
+        const matched = mainLeases.find((l) => l.roomKey === inputKey || l.canonicalRoomKey === inputKey);
+        if (matched && canonicalKey !== matched.roomKey) {
+          const bound = await stageDockService.playbackCoordinator.bindCanonicalRoom(
+            matched.leaseId,
+            canonicalKey
+          );
+          if (!bound.ok) {
+            return {
+              ok: false,
+              platform: req.platform,
+              roomId: req.roomId,
+              status: 'error',
+              referer: result.referer,
+              qualities: [],
+              lines: [],
+              error: '无法接管同直播间副屏播放权，请重试',
+            };
+          }
+        }
+      }
       registerStreamHost(result.flvUrl, result.referer);
       registerStreamHost(result.flvFallbackUrl, result.referer);
       registerStreamHost(result.hlsUrl, result.referer);
     }
-    return playerObservation ? { ...result, playerObservation } : result;
+    return result;
   });
 
-  ipcMain.handle('livehub:report-player-live-status', (_event, report: PlayerLiveStatusReport) => {
+  ipcMain.handle('livehub:report-player-live-status', (event, report: PlayerLiveStatusReport) => {
+    if (!ipcAuth.isMainWindowFrame(event)) return;
     if (report && typeof report === 'object') liveStatuses.reportPlayerStatus(report);
   });
 
   ipcMain.handle(
     'livehub:check-live-statuses',
-    async (_event, items: LiveStatusCheckItem[], options?: { maxAgeMs?: number }) => {
+    async (event, items: LiveStatusCheckItem[], options?: { maxAgeMs?: number }) => {
+      ipcAuth.assertMainWindowFrame(event, 'check-live-statuses');
       const maxAgeMs =
         typeof options?.maxAgeMs === 'number' && Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0
           ? options.maxAgeMs
@@ -3033,13 +3259,15 @@ app.whenReady().then(async () => {
     }
   );
 
-  ipcMain.handle('livehub:cast-get-status', () => {
+  ipcMain.handle('livehub:cast-get-status', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'cast-get-status');
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
     return castServer.getStatus();
   });
-  ipcMain.handle('livehub:cast-update-config', async (_event, patch: CastConfigPatch, desktopState?: PersistedState) => {
+  ipcMain.handle('livehub:cast-update-config', async (event, patch: CastConfigPatch, desktopState?: PersistedState) => {
+    ipcAuth.assertMainWindowFrame(event, 'cast-update-config');
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
@@ -3058,11 +3286,13 @@ app.whenReady().then(async () => {
     ]);
     return { ...castServer.getStatus(), stateRevision: revision };
   });
-  ipcMain.handle('livehub:cast-refresh-pad-qr', () => {
+  ipcMain.handle('livehub:cast-refresh-pad-qr', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'cast-refresh-pad-qr');
     if (!castServer) throw new Error('Cast server not initialized');
     return castServer.refreshPadPairingQr();
   });
-  ipcMain.handle('livehub:cast-refresh-remote-qr', () => {
+  ipcMain.handle('livehub:cast-refresh-remote-qr', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'cast-refresh-remote-qr');
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
@@ -3070,21 +3300,24 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle(
     'livehub:cast-respond-pairing',
-    (_event, requestId: string, approve: boolean) => {
+    (event, requestId: string, approve: boolean) => {
+      ipcAuth.assertMainWindowFrame(event, 'cast-respond-pairing');
       if (!castServer) {
         throw new Error('Cast server not initialized');
       }
       return castServer.respondPairing(String(requestId || ''), Boolean(approve));
     }
   );
-  ipcMain.handle('livehub:cast-revoke-device', async (_event, deviceId: string) => {
+  ipcMain.handle('livehub:cast-revoke-device', async (event, deviceId: string) => {
+    ipcAuth.assertMainWindowFrame(event, 'cast-revoke-device');
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
     const res = await castServer.revokeDeviceAsync(String(deviceId || ''));
     return res.status;
   });
-  ipcMain.handle('livehub:cast-stop-all', async () => {
+  ipcMain.handle('livehub:cast-stop-all', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'cast-stop-all');
     if (!castServer) {
       throw new Error('Cast server not initialized');
     }
@@ -3097,37 +3330,43 @@ app.whenReady().then(async () => {
   ipcMain.handle(
     'livehub:start-danmaku',
     async (
-      _event,
+      event,
       slotIndex: number,
       platform: PlatformId,
       roomId: string,
       forceReconnect?: boolean
     ) => {
-      if (!isValidDesktopSlot(slotIndex)) {
+      if (!ipcAuth.isMainWindowFrame(event) || !isValidDesktopSlot(slotIndex)) {
         return { ok: false, error: '无效的分屏槽位' };
       }
       return danmakuManager.startSlot(slotIndex, platform, roomId, Boolean(forceReconnect));
     }
   );
 
-  ipcMain.handle('livehub:stop-danmaku', (_event, slotIndex: number) => {
-    if (!isValidDesktopSlot(slotIndex)) return;
+  ipcMain.handle('livehub:stop-danmaku', (event, slotIndex: number) => {
+    if (!ipcAuth.isMainWindowFrame(event) || !isValidDesktopSlot(slotIndex)) return;
     danmakuManager.stopSlot(slotIndex);
   });
 
-  ipcMain.handle('livehub:get-superchat-snapshot', (_event, slotIndex: number) => {
-    if (!isValidDesktopSlot(slotIndex)) return null;
+  ipcMain.handle('livehub:get-superchat-snapshot', (event, slotIndex: number) => {
+    if (!ipcAuth.isMainWindowFrame(event) || !isValidDesktopSlot(slotIndex)) return null;
     return danmakuManager.getSlotSuperChatSnapshot(slotIndex);
   });
 
   ipcMain.handle(
     'livehub:send-danmaku',
     async (event, platform: PlatformId, roomId: string, text: string) => {
+      const authorizedSender =
+        typeof isMainFrame === 'function'
+          ? isMainFrame(event)
+          : Boolean(
+              mainWindow &&
+                event.sender === mainWindow.webContents &&
+                event.senderFrame === event.sender.mainFrame
+            );
       if (
         isQuitting ||
-        !mainWindow ||
-        event.sender !== mainWindow.webContents ||
-        event.senderFrame !== event.sender.mainFrame ||
+        !authorizedSender ||
         typeof roomId !== 'string' ||
         typeof text !== 'string'
       ) {
@@ -3142,15 +3381,18 @@ app.whenReady().then(async () => {
     }
   );
 
-  ipcMain.handle('livehub:set-window-theme', (_event, isDark: boolean) => {
+  ipcMain.handle('livehub:set-window-theme', (event, isDark: boolean) => {
+    if (!ipcAuth.isMainWindowFrame(event)) return;
     currentWindowDarkTheme = Boolean(isDark);
     applyWindowChrome(
       miniWindowController?.isMiniChromeActive() ? 'mini' : 'normal',
       currentWindowDarkTheme
     );
+    stageDockService?.onThemeChanged(currentWindowDarkTheme);
   });
 
-  ipcMain.handle('livehub:copy-screenshot', async (_event, dataUrl: string) => {
+  ipcMain.handle('livehub:copy-screenshot', async (event, dataUrl: string) => {
+    if (!ipcAuth.isMainWindowFrame(event)) return false;
     try {
       const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
       const buf = Buffer.from(base64, 'base64');
@@ -3194,12 +3436,17 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('livehub:get-diagnostics', () => getDiagnostics());
-  ipcMain.handle('livehub:clear-diagnostics', () => {
+  ipcMain.handle('livehub:get-diagnostics', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'get-diagnostics');
+    return getDiagnostics();
+  });
+  ipcMain.handle('livehub:clear-diagnostics', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'clear-diagnostics');
     clearDiagnostics();
   });
 
-  ipcMain.handle('livehub:get-app-info', () => {
+  ipcMain.handle('livehub:get-app-info', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'get-app-info');
     const { effectiveVersion, baseVersion, isHotUpdated, lastRollback, hotUpdatesRoot } = getHotUpdateRuntimeInfo();
     let stagedHotUpdateVersion: string | undefined;
     try {
@@ -3218,11 +3465,7 @@ app.whenReady().then(async () => {
 
   let coreBenchInFlight = false;
   ipcMain.handle('livehub:run-core-benchmark', async (event, iterations?: number) => {
-    if (
-      !mainWindow ||
-      event.sender !== mainWindow.webContents ||
-      event.senderFrame !== mainWindow.webContents.mainFrame
-    ) {
+    if (!ipcAuth.isMainWindowFrame(event)) {
       throw new Error('拒绝非主窗口发起的压测调用');
     }
     if (coreBenchInFlight) {
@@ -3237,12 +3480,10 @@ app.whenReady().then(async () => {
     }
   });
 
-  ipcMain.handle('livehub:check-updates', async () => {
+  ipcMain.handle('livehub:check-updates', async (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'check-updates');
     return checkForAppUpdates();
   });
-
-  const isMainFrame = (event: Electron.IpcMainInvokeEvent) => mainWindow &&
-    event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame;
 
   ipcMain.handle('livehub:get-launch-at-login', (event) => {
     if (!isMainFrame(event)) throw new Error('仅主窗口可读取开机自启设置');
@@ -3301,14 +3542,19 @@ app.whenReady().then(async () => {
     });
   });
 
-  ipcMain.handle('livehub:open-external-url', async (_event, url: string) => {
+  ipcMain.handle('livehub:open-external-url', async (event, url: string) => {
+    ipcAuth.assertMainWindowFrame(event, 'open-external-url');
     return openSafeExternalUrl(url);
   });
 
-  ipcMain.handle('livehub:open-release-page', openReleasePage);
+  ipcMain.handle('livehub:open-release-page', (event) => {
+    ipcAuth.assertMainWindowFrame(event, 'open-release-page');
+    return openReleasePage();
+  });
   configureApplicationMenu();
   createMainWindow(initialState);
   createTray();
+  screen.on('display-added', handleDisplayMetricsChange);
   screen.on('display-removed', handleDisplayMetricsChange);
   screen.on('display-metrics-changed', handleDisplayMetricsChange);
   recordDiagnostic(

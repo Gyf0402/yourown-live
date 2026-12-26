@@ -1431,6 +1431,7 @@ test('R-02 & R-18: SplitGrid 不清空固定分屏/导播台内联轨道样式�
     const { SplitGrid } = loadTsxModule('renderer/components/SplitGrid.tsx', {
       react: stubReact,
       './LivePane': { LivePane: () => null },
+      './StageStatusCard': { StageStatusCard: () => null },
     });
 
     const fakeGridStyle = { gridTemplateColumns: '64fr 36fr', gridTemplateRows: '70fr 30fr' };

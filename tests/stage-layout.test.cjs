@@ -67,18 +67,19 @@ test('只接受已注册的布局，可见槽数始终在四槽范围内', () =>
   assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 1 }), 2);
   assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 2 }), 3);
   assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 6 }), 7);
-  assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 99 }), 24);
+  assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 23 }), 24);
+  assert.equal(getVisibleSlotCount({ layout: 'stage', stageDockCount: 99 }), 82);
   assert.equal(isValidLayoutMode('custom'), true);
 });
 
 test('副屏数量和主屏行高限制在各自范围内，异常值使用默认配置', () => {
-  assert.deepEqual([MIN_STAGE_DOCK_SLOTS, MAX_STAGE_DOCK_SLOTS, DEFAULT_STAGE_DOCK_SLOTS], [1, 23, 3]);
+  assert.deepEqual([MIN_STAGE_DOCK_SLOTS, MAX_STAGE_DOCK_SLOTS, DEFAULT_STAGE_DOCK_SLOTS], [1, 81, 3]);
   assert.deepEqual([MIN_STAGE_ROW_RATIO, MAX_STAGE_ROW_RATIO, DEFAULT_STAGE_ROW_RATIO], [45, 85, 74]);
   for (const value of [undefined, null, '2', false, {}, NaN, Infinity, -Infinity]) {
     assert.equal(clampStageDockCount(value), 3);
     assert.equal(clampStageRowRatio(value), 74);
   }
-  assert.deepEqual([-4, 1, 2.8, 3, 23, 99].map(clampStageDockCount), [1, 1, 2, 3, 23, 23]);
+  assert.deepEqual([-4, 1, 2.8, 3, 23, 81, 99].map(clampStageDockCount), [1, 1, 2, 3, 23, 81, 81]);
   assert.deepEqual([0, 45, 64.5, 85, 100].map(clampStageRowRatio), [45, 45, 64.5, 85, 85]);
 });
 
@@ -182,13 +183,13 @@ test('增加副屏优先复用空未引用槽，隐藏槽有内容时动态扩�
   assert.equal(expanded.settings.panes[4].url, null);
   assert.equal(expanded.settings.panes[4].muted, true);
 
-  // 可继续扩容超过旧 3 副屏限制，最多 23 副屏（24 总槽）
+  // 可继续扩容超过旧 3/23 副屏限制，最多 81 副屏（82 总槽）
   const sevenDock = resizeStageDockInSettings(occupiedHidden, 7, [0]);
   assert.equal(sevenDock.dockOrder.length, 7);
   assert.equal(sevenDock.settings.stageDockCount, 7);
   const cappedDock = resizeStageDockInSettings(occupiedHidden, 99, [0]);
   assert.equal(cappedDock.dockOrder.length, MAX_STAGE_DOCK_SLOTS);
-  assert.equal(cappedDock.settings.panes.length, 24);
+  assert.equal(cappedDock.settings.panes.length, 82);
 });
 
 test('缩减副屏严格按视觉尾部移除，保留主屏与可见独听且零重载', () => {
@@ -638,6 +639,9 @@ function loadLivePaneModule(hooks, fakeWindow) {
     react: hooks,
     '../codec-probe': { getClientFlvCodecCapabilities: () => ['avc'], supportsMseHevc: () => false },
     '../watch-stats-tracker': { watchStatsTracker: { clearSlot: () => {}, updateSlot: () => {} } },
+    '../playback/usePlaybackLease': {
+      usePlaybackLease: () => ({ leaseId: null, status: 'idle', deniedReason: null, releaseNow: () => {} }),
+    },
     './DirectPlayer': { DirectPlayer: () => null },
     './MiniWindowControls': { MiniWindowControls: () => null },
   };

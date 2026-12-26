@@ -43,6 +43,11 @@ import {
   supportsDirectDanmaku,
 } from '../../shared/platforms';
 import { sanitizeLiveWebviewUrl, type LivePaneUrlSnapshot } from '../../shared/stage-layout';
+import {
+  isDirectStreamTargetEligible,
+  resolveParsedPlaybackTarget,
+} from '../../shared/playback-target';
+import { usePlaybackLease, type PlaybackLeaseBridge } from '../playback/usePlaybackLease';
 import type {
   AuthStatusMap,
   Channel,
@@ -350,6 +355,9 @@ interface LivePaneProps {
   onPaneDragEnd?: () => void;
   stageRole?: 'main' | 'dock';
   stageDockColumn?: number;
+  stageMultiscreenActive?: boolean;
+  stageLeaseRecoveryEpoch?: number;
+  stageSessionId?: string;
   onPromoteStageMain?: (slotIndex: number) => void;
   isActive: boolean;
   isSolo: boolean;
@@ -469,6 +477,9 @@ export const LivePane = memo(function LivePane({
   onPaneDragEnd,
   stageRole,
   stageDockColumn,
+  stageMultiscreenActive = false,
+  stageLeaseRecoveryEpoch = 0,
+  stageSessionId,
   onPromoteStageMain,
   isActive,
   isSolo,
@@ -856,19 +867,15 @@ export const LivePane = memo(function LivePane({
 
   const parsedTarget = useMemo(() => {
     if (!pane.url || isWebPane) return null;
-    const parsed = parseLiveInput(pane.url, pane.platform ?? undefined);
-    return parsed.ok && isLivePlatform(parsed.platform)
-      ? { platform: parsed.platform, roomId: parsed.roomId }
-      : null;
+    return resolveParsedPlaybackTarget(pane.url, pane.platform);
   }, [pane.url, pane.platform, isWebPane]);
 
   const useDirectStream = Boolean(
-    pane.url &&
-      !isWebPane &&
-      pane.mode === 'pure' &&
-      parsedTarget &&
-      parsedTarget.roomId !== 'home' &&
-      !(parsedTarget.platform !== 'xiaohongshu' && pane.url.includes('/user/')) &&
+    isDirectStreamTargetEligible({
+      url: pane.url,
+      platform: pane.platform,
+      mode: pane.mode,
+    }) &&
       typeof window !== 'undefined' &&
       typeof window.livehub?.resolveStream === 'function'
   );
@@ -1496,6 +1503,53 @@ export const LivePane = memo(function LivePane({
     return () => window.clearTimeout(timer);
   }, [useDirectStream, playbackSuspended, isLoading, pane.url, directPlayError, directStream]);
 
+  // Cross-window playback lease arbitration: when Stage multiscreen is active, the Main pane
+  // acquires a 'main' lease from StagePlaybackCoordinator before starting stream extraction,
+  // guaranteeing the dock's DirectPlayer for the same room is revoked & torn down first.
+  const mainLeaseBridge = useMemo<PlaybackLeaseBridge | null>(() => {
+    const msApi = typeof window !== 'undefined' ? window.livehub?.stageMultiscreen : undefined;
+    if (!msApi) return null;
+    return {
+      acquire: (req) => msApi.acquirePlaybackLease(req),
+      release: (leaseId) => msApi.releasePlaybackLease(leaseId),
+      subscribeRevoke: (listener) => msApi.onRevokeLeases(listener),
+    };
+  }, []);
+  const needMainPlaybackLease = Boolean(
+    stageMultiscreenActive &&
+      useDirectStream &&
+      !playbackSuspended &&
+      !bossHidden &&
+      stageSessionId &&
+      mainLeaseBridge
+  );
+  const mainPlaybackLease = usePlaybackLease({
+    enabled: needMainPlaybackLease,
+    slotIndex: pane.slotIndex,
+    roomKey: parsedTarget?.roomKey ?? null,
+    bindingGeneration: navigationGeneration,
+    sessionId: stageSessionId ?? '',
+    recoveryEpoch: stageLeaseRecoveryEpoch + directReloadTick,
+    bridge: mainLeaseBridge,
+    onRevoked: () => {
+      setDirectStream(null);
+      setIsLoading(true);
+    },
+  });
+  // When turning multiscreen ON/OFF while the Main pane stays mounted on the exact same live room,
+  // don't tear down & reload the already-playing stream during the brief background lease registration.
+  // Freshly mounted / promoted / revoked panes strictly wait for mainPlaybackLease.leaseId!
+  const alreadyPlayingCurrentTarget = Boolean(
+    directStream?.ok &&
+      parsedTarget &&
+      directStream.platform === parsedTarget.platform &&
+      directStream.roomId.toLowerCase() === parsedTarget.roomId.toLowerCase() &&
+      mainPlaybackLease.status !== 'revoked' &&
+      mainPlaybackLease.status !== 'denied'
+  );
+  const waitingForMainLease =
+    needMainPlaybackLease && !mainPlaybackLease.leaseId && !alreadyPlayingCurrentTarget;
+
   // A role change should not interrupt a stream while the user is switching between previews.
   // Keep the regular reload/line/credential generation separate from the dock's soft target.
   const previewHeight = dockPreview && !directQualityId
@@ -1504,13 +1558,13 @@ export const LivePane = memo(function LivePane({
   // Don't replace an audible background stream or a floating window for a pending role change.
   const holdAutoQuality = userPaused || isMiniTarget || isObscured;
   const streamRequest = useMemo<DirectStreamRequest | null>(() => {
-    if (!useDirectStream || !parsedTarget || playbackSuspended) return null;
+    if (!useDirectStream || !parsedTarget || playbackSuspended || waitingForMainLease) return null;
     return {
       platform: parsedTarget.platform, roomId: parsedTarget.roomId, qualityId: directQualityId,
       lineId: directLineId, autoHighestQuality, supportsHevc,
     };
   }, [useDirectStream, parsedTarget?.platform, parsedTarget?.roomId, directQualityId, directLineId,
-    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended]);
+    autoHighestQuality, supportsHevc, directReloadTick, platformReloadEpoch, pane.slotIndex, playbackSuspended, waitingForMainLease]);
   streamRequestRef.current = streamRequest;
 
   useEffect(() => {

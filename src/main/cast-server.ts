@@ -87,7 +87,9 @@ const CAST_ENTRIES = ['/tv.html', '/remote.html', '/pad.html'];
 const DEV_PROXY_EXACT = new Set([...CAST_ENTRIES, '/icon.png', '/@react-refresh']);
 const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/pad/',
+  '/src/shared/pane-limits',
   '/src/shared/stage-layout',
+  '/src/shared/stage-dock-settings',
   '/src/shared/global-playback',
   '/src/shared/custom-layout',
   '/src/shared/layout-drop',
