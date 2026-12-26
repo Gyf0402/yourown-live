@@ -823,6 +823,61 @@ test('F-22: filterAssetsForPlatform 在 Linux 过滤全部桌面完整安装包'
   assert.equal(win.macDmgAsset, undefined);
 });
 
+for (const fault of ['temporary', 'persistent', 'wrong-value']) {
+  test(`Cookie 回滚必须核对原值并清理全部新增记录 (${fault})`, async () => {
+    const old = { name: 'SESSDATA', value: 'old', domain: '.bilibili.com', hostOnly: false,
+      path: '/', secure: true, httpOnly: true, sameSite: 'lax' };
+    const partitioned = { ...old, name: 'chip', partitionKey: { topLevelSite: 'https://example.org' } };
+    const jar = new Map([[old.name, old], [partitioned.name, partitioned]]);
+    let retries = 0;
+    const adapter = {
+      supportsPartitionMetadata: true,
+      async getAll() { return [...jar.values()]; },
+      async set(c) {
+        if (c.name === 'bili_jct') throw new Error('write failed');
+        jar.set(c.name, fault === 'wrong-value' && c.value === 'old' ? { ...c, value: 'wrong' } : c);
+      },
+      async remove(c) {
+        if (c.name === 'DedeUserID' && (fault === 'persistent' || (fault === 'temporary' && retries++ === 0))) {
+          throw new Error('cleanup failed');
+        }
+        jar.delete(c.name);
+      },
+      async flush() { return true; },
+    };
+    const result = await new PlatformCookieController().importBundleWithAdapter(adapter, {
+      schema: AUTH_COOKIE_BUNDLE_SCHEMA,
+      cookies: ['DedeUserID', 'other', 'bili_jct'].map(name => ({ ...old, name, value: 'new' })),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(jar.get('chip'), partitioned);
+    assert.equal(jar.has('other'), false);
+    if (fault === 'temporary') {
+      assert.deepEqual([...jar.values()], [partitioned, old]);
+      assert.match(result.error, /已验证回滚/);
+    } else {
+      assert.match(result.error, /回滚未完全成功/);
+      assert.doesNotMatch(result.error, /已验证回滚/);
+    }
+  });
+}
+
+test('启动 Cookie 文件解析失败时保留并发提交的新文件和原始错误文件', async (t) => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'yl-cookie-race-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'import-auth-cookies.json');
+  await fsp.writeFile(file, 'invalid JSON');
+  const rename = fsp.rename;
+  t.mock.method(fsp, 'rename', async (from, to) => {
+    await rename(from, to);
+    if (from === file) await fsp.writeFile(file, '{"new":true}', { flag: 'wx' });
+  });
+  const result = await maybeImportStartupCookieFile(dir, createFakeSession(), new PlatformCookieController());
+  assert.equal(result.summary.ok, false);
+  assert.equal(await fsp.readFile(file, 'utf8'), '{"new":true}');
+  assert.equal(await fsp.readFile(result.filePath, 'utf8'), 'invalid JSON');
+});
+
 test('A-02/A-03/A-05/A-07/A-08: 删除回滚、刷盘超时、停机排空、全跳过不误删与启动文件原子认领', async (t) => {
   const future = Math.floor(Date.now() / 1000) + 3600;
   let records = [

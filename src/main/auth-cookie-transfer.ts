@@ -617,6 +617,12 @@ function cookieIdentityKey(record: RuntimeCookieRecord | PortableAuthCookie): st
   return `${record.name}\0${normalizeDomain(record.domain)}\0${record.hostOnly ? '1' : '0'}\0${record.path || '/'}\0${pkStr}`;
 }
 
+function sameCookieContents(a: RuntimeCookieRecord, b: RuntimeCookieRecord): boolean {
+  return a.value === b.value && a.secure === b.secure && a.httpOnly === b.httpOnly &&
+    normalizeSameSite(a.sameSite) === normalizeSameSite(b.sameSite) &&
+    a.expirationDate === b.expirationDate;
+}
+
 export class PlatformCookieController {
   private readonly queues = new Map<PlatformId, Promise<void>>();
   private readonly activeTasks = new Set<Promise<unknown>>();
@@ -670,33 +676,35 @@ export class PlatformCookieController {
 
   private async restoreSnapshot(
     adapter: CookieJarAdapter,
+    platform: PlatformId,
     snapshot: RuntimeCookieRecord[]
-  ): Promise<{ ok: boolean; restoreErrors: string[] }> {
-    const restoreErrors: string[] = [];
-    for (const old of snapshot) {
-      try {
-        await adapter.set(old);
-      } catch (err) {
-        restoreErrors.push(err instanceof Error ? sanitizeCookieErrorMessage(err.message) : 'restore failed');
+  ): Promise<boolean> {
+    const expected = new Map(snapshot.map(c => [cookieIdentityKey(c), c]));
+    const readCurrent = async () => {
+      const records = (await adapter.getAll()).filter(c => !c.partitionKey && cookieMatchesPlatform(c, platform));
+      return new Map(records.map(c => [cookieIdentityKey(c), c]));
+    };
+    // A failed operation must not block recovery of the remaining cookies.
+    // Retry only outstanding changes and require a fresh, exact read after flushing.
+    let current = await readCurrent().catch(() => undefined);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const [key, cookie] of current ?? []) {
+        if (!expected.has(key)) await adapter.remove(cookie).catch(() => {});
+      }
+      for (const [key, old] of expected) {
+        const existing = current?.get(key);
+        if (!existing || !sameCookieContents(existing, old)) await adapter.set(old).catch(() => {});
+      }
+      const flushed = await adapter.flush().catch(() => false);
+      current = await readCurrent().catch(() => undefined);
+      if (flushed && current && current.size === expected.size && snapshot.every(old => {
+        const actual = current?.get(cookieIdentityKey(old));
+        return actual && sameCookieContents(actual, old);
+      })) {
+        return true;
       }
     }
-    const flushed = await adapter.flush().catch(() => false);
-    if (!flushed) {
-      restoreErrors.push('flush failed during rollback');
-    }
-    if (restoreErrors.length === 0) {
-      try {
-        const after = await adapter.getAll();
-        const afterKeys = new Set(after.map(cookieIdentityKey));
-        const missing = snapshot.filter((s) => !afterKeys.has(cookieIdentityKey(s)));
-        if (missing.length > 0) {
-          restoreErrors.push(`rollback verification missing ${missing.length} cookies`);
-        }
-      } catch {
-        restoreErrors.push('rollback verification failed');
-      }
-    }
-    return { ok: restoreErrors.length === 0, restoreErrors };
+    return false;
   }
 
   private async replaceSinglePlatform(
@@ -742,15 +750,10 @@ export class PlatformCookieController {
         return { removed: matched.length, imported: nextCookies.length };
       } catch (err) {
         // Wrap remove + set + flush in a single rollback handler (A-02).
-        const currentAll = await adapter.getAll().catch(() => []);
-        const currentUnpartitioned = currentAll.filter(
-          (c) => cookieMatchesPlatform(c, platform) && !c.partitionKey
-        );
-        await this.removeMatched(adapter, currentUnpartitioned).catch(() => {});
-        const rollback = await this.restoreSnapshot(adapter, matched);
+        const restored = await this.restoreSnapshot(adapter, platform, matched);
         const baseMsg = err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '写入失败';
-        if (!rollback.ok) {
-          throw new Error(`${baseMsg}；且回滚未完全成功（${rollback.restoreErrors[0] || '请检查登录状态'}）`);
+        if (!restored) {
+          throw new Error(`回滚未完全成功，请检查该平台登录状态。导入或清理失败：${baseMsg}`);
         }
         throw new Error(`${baseMsg}（已验证回滚该平台原有凭据）`);
       }
@@ -977,70 +980,51 @@ export async function maybeImportStartupCookieFileWithAdapter(
     };
   }
 
+  // link creates the pending name exclusively, even if a new file arrived while reading.
+  const preserveFailedImport = async (summary: CookieTransferSummary) => {
+    try {
+      await fs.link(claimedPath, filePath);
+    } catch {
+      return { attempted: true, filePath: claimedPath, summary };
+    }
+    await fs.unlink(claimedPath).catch(() => {});
+    return { attempted: true, filePath, summary };
+  };
+
+  let summary: CookieTransferSummary;
   try {
     const read = await readBoundedCookieBundleFile(claimedPath);
-    if (!read.ok) {
-      await fs.rename(claimedPath, filePath).catch(() => {});
-      return {
-        attempted: true,
-        filePath,
-        summary: {
-          ok: false, platforms: [], importedCount: 0, removedCount: 0,
-          sessionCookieCount: 0, skippedCount: 0, warnings: [],
-          error: read.error,
-        },
-      };
-    }
-    const summary = await controller.importBundleWithAdapter(
+    if (!read.ok) throw new Error(read.error);
+    summary = await controller.importBundleWithAdapter(
       adapter,
       read.data,
       undefined,
       hooks,
       { requirePartitionMetadata }
     );
-    if (summary.ok) {
-      try {
-        await fs.unlink(claimedPath);
-      } catch (err) {
-        const unlinkError = err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '删除已导入文件失败';
-        return {
-          attempted: true,
-          filePath: claimedPath,
-          unlinkError,
-          summary: {
-            ...summary,
-            warnings: [...summary.warnings, `导入已成功，但删除临时文件失败：${unlinkError}`],
-          },
-        };
-      }
-      return { attempted: true, filePath, summary };
-    }
-    // Restore failed file if no newer file replaced it; never clobber a newer import file.
-    try {
-      await fs.link(claimedPath, filePath);
-      await fs.unlink(claimedPath).catch(() => {});
-    } catch {
-      // Keep claimedPath intact and report it.
-      return { attempted: true, filePath: claimedPath, summary };
-    }
-    return { attempted: true, filePath, summary };
   } catch (err) {
-    try {
-      await fs.link(claimedPath, filePath);
-      await fs.unlink(claimedPath).catch(() => {});
-    } catch {
-      // Keep claimedPath intact.
-    }
+    summary = {
+      ok: false, platforms: [], importedCount: 0, removedCount: 0,
+      sessionCookieCount: 0, skippedCount: 0, warnings: [],
+      error: err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '启动导入失败',
+    };
+  }
+  if (!summary.ok) return preserveFailedImport(summary);
+  try {
+    await fs.unlink(claimedPath);
+  } catch (err) {
+    const unlinkError = err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '删除已导入文件失败';
     return {
       attempted: true,
-      filePath,
+      filePath: claimedPath,
+      unlinkError,
       summary: {
-        ok: false, platforms: [], importedCount: 0, removedCount: 0,
-        sessionCookieCount: 0, skippedCount: 0, warnings: [],
-        error: err instanceof Error ? sanitizeCookieErrorMessage(err.message) : '启动导入失败',
+        ...summary,
+        warnings: [...summary.warnings, `导入已成功，但删除临时文件失败：${unlinkError}`],
       },
     };
   }
+  return { attempted: true, filePath, summary };
 }
 
 export async function maybeImportStartupCookieFile(
