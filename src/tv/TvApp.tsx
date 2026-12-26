@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, ShieldCheck, Tv, Wifi, WifiOff } from 'lucide-react';
 import { PLATFORMS } from '../shared/platforms';
+import { clampVolume } from '../shared/volume';
 import type {
   CastStreamDescriptor,
   CastTvSettingsSnapshot,
@@ -51,8 +52,12 @@ export function TvApp() {
   const [wsConnected, setWsConnected] = useState(false);
   const [stream, setStream] = useState<CastStreamDescriptor | null>(null);
   const [tvSettings, setTvSettings] = useState<CastTvSettingsSnapshot>(DEFAULT_TV_SETTINGS);
-  const [localMutedOverride, setLocalMutedOverride] = useState<boolean | null>(null);
-  const [localVolumeOverride, setLocalVolumeOverride] = useState<number | null>(null);
+  const [tvSettingsSyncSeq, setTvSettingsSyncSeq] = useState(0);
+  const [localAudioOverride, setLocalAudioOverride] = useState<{
+    key: string;
+    muted?: boolean;
+    volume?: number;
+  } | null>(null);
   const [danmakuStatus, setDanmakuStatus] = useState<DanmakuStatusEvent | null>(null);
   const [osdVisible, setOsdVisible] = useState(true);
   const [countdownSec, setCountdownSec] = useState(0);
@@ -60,6 +65,7 @@ export function TvApp() {
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<CastStreamDescriptor | null>(null);
   streamRef.current = stream;
+  const pendingSlotSettingsRef = useRef<Map<number, CastTvSettingsSnapshot>>(new Map());
   const osdTimerRef = useRef<number | null>(null);
   const retryBtnRef = useRef<HTMLButtonElement | null>(null);
   const danmakuListenersRef = useRef<Map<number, (msgs: DanmakuMessage[]) => void>>(new Map());
@@ -305,10 +311,11 @@ export function TvApp() {
             return;
           }
           if (type === 'TV_WELCOME') {
+            pendingSlotSettingsRef.current.clear();
             if (msg.settings && typeof msg.settings === 'object') {
               setTvSettings(msg.settings as CastTvSettingsSnapshot);
-              setLocalMutedOverride(null);
-              setLocalVolumeOverride(null);
+              setTvSettingsSyncSeq((s) => s + 1);
+              setLocalAudioOverride(null);
             }
             if (msg.stream && typeof msg.stream === 'object') {
               setStream(msg.stream as CastStreamDescriptor);
@@ -318,17 +325,42 @@ export function TvApp() {
           }
           if (type === 'TV_SETTINGS') {
             if (msg.settings && typeof msg.settings === 'object') {
-              setTvSettings(msg.settings as CastTvSettingsSnapshot);
-              setLocalMutedOverride(null);
-              setLocalVolumeOverride(null);
+              const incomingSettings = msg.settings as CastTvSettingsSnapshot;
+              const targetSlot =
+                typeof msg.targetSlotIndex === 'number' ? msg.targetSlotIndex : null;
+              const curStream = streamRef.current;
+              if (targetSlot !== null && curStream && targetSlot !== curStream.slotIndex) {
+                pendingSlotSettingsRef.current.set(targetSlot, incomingSettings);
+                return;
+              }
+              setTvSettings(incomingSettings);
+              setTvSettingsSyncSeq((s) => s + 1);
+              setLocalAudioOverride(null);
             }
             return;
           }
           if (type === 'TV_STREAM') {
+            const prevStream = streamRef.current;
+            const nextStream = (msg.stream as CastStreamDescriptor | null) ?? null;
+            const prevKey = prevStream
+              ? `${prevStream.slotIndex}:${prevStream.platform ?? ''}:${prevStream.roomId ?? ''}`
+              : '';
+            const nextKey = nextStream
+              ? `${nextStream.slotIndex}:${nextStream.platform ?? ''}:${nextStream.roomId ?? ''}`
+              : '';
             if (msg.settings && typeof msg.settings === 'object') {
               setTvSettings(msg.settings as CastTvSettingsSnapshot);
+              if (nextStream) pendingSlotSettingsRef.current.delete(nextStream.slotIndex);
+            } else if (nextStream) {
+              const buffered = pendingSlotSettingsRef.current.get(nextStream.slotIndex);
+              if (buffered) {
+                pendingSlotSettingsRef.current.delete(nextStream.slotIndex);
+                setTvSettings(buffered);
+              }
             }
-            const nextStream = (msg.stream as CastStreamDescriptor | null) ?? null;
+            if (!nextStream || prevKey !== nextKey) {
+              setLocalAudioOverride(null);
+            }
             latestSampleRef.current.playing = false;
             setStream(nextStream);
             setDanmakuStatus(null);
@@ -456,7 +488,8 @@ export function TvApp() {
       // Fallback for remote controls when focus landed on document.body before user pressed OK/Enter
       if (
         (e.key === 'Enter' || e.key === ' ') &&
-        (!document.activeElement || document.activeElement === document.body)
+        (!document.activeElement || document.activeElement === document.body) &&
+        !document.querySelector('[role="alertdialog"], .modal-backdrop')
       ) {
         const unmuteBtn = document.querySelector<HTMLButtonElement>('.tv-unmute-banner');
         if (unmuteBtn) {
@@ -542,8 +575,15 @@ export function TvApp() {
     );
   }
 
-  const effectiveMuted = localMutedOverride ?? tvSettings.muted;
-  const effectiveVolume = localVolumeOverride ?? tvSettings.volume;
+  const streamIdentityKey = stream
+    ? `${stream.slotIndex}:${stream.platform ?? ''}:${stream.roomId ?? ''}`
+    : '';
+  const matchedOverride =
+    localAudioOverride && localAudioOverride.key === streamIdentityKey
+      ? localAudioOverride
+      : null;
+  const effectiveMuted = matchedOverride?.muted ?? tvSettings.muted;
+  const effectiveVolume = clampVolume(matchedOverride?.volume ?? tvSettings.volume, 1);
   const platformMeta = stream?.platform ? PLATFORMS[stream.platform] : null;
   const activeQualityLabel = stream?.qualities.find((q) => q.active)?.label;
   const activeLineLabel = stream?.lines.find((l) => l.active)?.label;
@@ -571,6 +611,7 @@ export function TvApp() {
             tvMode
             muted={effectiveMuted}
             volume={effectiveVolume}
+            volumeSyncSeq={tvSettingsSyncSeq}
             fitMode={tvSettings.fitMode}
             isPriorityPane
             reloadToken={stream.epoch}
@@ -585,8 +626,26 @@ export function TvApp() {
             danmakuStatus={danmakuStatus}
             danmakuSubscribeBatch={subscribeTvDanmaku}
             isFullscreen
-            onToggleMute={() => setLocalMutedOverride((prev) => !(prev ?? tvSettings.muted))}
-            onChangeVolume={(v) => setLocalVolumeOverride(v)}
+            onToggleMute={() =>
+              setLocalAudioOverride((prev) => {
+                const same = prev && prev.key === streamIdentityKey ? prev : null;
+                return {
+                  key: streamIdentityKey,
+                  volume: same?.volume,
+                  muted: !(same?.muted ?? tvSettings.muted),
+                };
+              })
+            }
+            onChangeVolume={(v) =>
+              setLocalAudioOverride((prev) => {
+                const same = prev && prev.key === streamIdentityKey ? prev : null;
+                return {
+                  key: streamIdentityKey,
+                  muted: same?.muted,
+                  volume: clampVolume(v, 1),
+                };
+              })
+            }
             onReload={() => requestUpstreamReconnect('manual-reload')}
             onAutoReconnect={(reason) => requestUpstreamReconnect(reason || 'tv-auto-reconnect')}
             onPlaying={() => {

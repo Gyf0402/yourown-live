@@ -7,6 +7,7 @@ import path from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
 import { applyCastRemoteCommand } from '../shared/cast-command';
 import { BASE_PANE_SLOTS, MAX_DESKTOP_PANE_SLOTS, getVisualSlotOrder } from '../shared/stage-layout';
+import { clampVolume } from '../shared/volume';
 import {
   buildCanonicalUrl,
   isLivePlatform,
@@ -101,6 +102,7 @@ const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/renderer/components/DirectPlayer',
   '/src/renderer/components/DanmakuOverlay',
   '/src/renderer/components/DanmakuSettingsPopover',
+  '/src/renderer/components/VolumeBoostPopover',
   '/src/renderer/components/SuperChatPanel',
   '/src/renderer/player/',
   '/src/renderer/styles/',
@@ -111,6 +113,7 @@ const DEV_PROXY_ALLOW_PREFIXES = [
   '/src/shared/superchat',
   '/src/shared/superchat-position',
   '/src/shared/mini-chat-position',
+  '/src/shared/volume',
   '/src/shared/types',
   '/node_modules/',
   '/@vite/',
@@ -2034,7 +2037,7 @@ export class CastServer {
     const pane = s.panes.find((p) => p.slotIndex === this.targetSlotIndex) ?? s.panes[0];
     return {
       muted: Boolean(pane?.muted && s.soloSlotIndex !== this.targetSlotIndex),
-      volume: typeof pane?.volume === 'number' ? pane.volume : 1,
+      volume: clampVolume(pane?.volume, 1),
       fitMode: pane?.fitMode ?? 'contain',
       danmakuEnabled: pane?.danmakuEnabled ?? s.danmakuEnabled,
       danmakuArea: s.danmakuArea ?? 'half',
@@ -2081,7 +2084,7 @@ export class CastServer {
         title: p.url ? p.title : `画面 ${visualIndex + 1}`,
         hasStream: Boolean(p.url && p.platform !== 'web'),
         muted: p.muted,
-        volume: p.volume ?? 1,
+        volume: clampVolume(p.volume, 1),
         danmakuEnabled: p.danmakuEnabled ?? state.settings.danmakuEnabled,
       });
     });
@@ -2099,7 +2102,7 @@ export class CastServer {
         title: p.url ? p.title : `隐藏槽 ${p.slotIndex + 1}`,
         hasStream: Boolean(p.url && p.platform !== 'web'),
         muted: p.muted,
-        volume: p.volume ?? 1,
+        volume: clampVolume(p.volume, 1),
         danmakuEnabled: p.danmakuEnabled ?? state.settings.danmakuEnabled,
       });
     }
@@ -2454,11 +2457,23 @@ export class CastServer {
         slotIndex: activeTargetSlot,
       });
     } else if (action === 'set-volume' && typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
-      dispatchRemoteMutation({
-        type: 'set-volume',
-        slotIndex: activeTargetSlot,
-        volume: Math.max(0, Math.min(1, msg.volume)),
-      });
+      const slotMismatch =
+        typeof msg.expectedSlotIndex === 'number' && msg.expectedSlotIndex !== activeTargetSlot;
+      const activePane = this.deps
+        .getPersistedState()
+        .settings.panes.find((p) => p.slotIndex === activeTargetSlot);
+      const channelMismatch =
+        msg.expectedChannelId !== undefined &&
+        (activePane?.channelId ?? null) !== (msg.expectedChannelId ?? null);
+      if (slotMismatch || channelMismatch) {
+        outcome = { ok: false, error: '投射画面已切换，请重试' };
+      } else {
+        dispatchRemoteMutation({
+          type: 'set-volume',
+          slotIndex: activeTargetSlot,
+          volume: clampVolume(msg.volume, 1),
+        });
+      }
     } else if (action === 'toggle-danmaku') {
       dispatchRemoteMutation({
         type: 'toggle-danmaku',

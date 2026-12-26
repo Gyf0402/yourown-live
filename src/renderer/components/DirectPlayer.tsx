@@ -43,6 +43,16 @@ import {
   supportsDirectDanmakuSend,
 } from '../../shared/platforms';
 import { resolveMiniControlDensity } from '../../shared/mini-window';
+import {
+  VOLUME_MAX_PERCENT,
+  clampVolume,
+  formatVolumePercent,
+  isVolumeBoosted,
+  needsVolumeBoostConfirm,
+  stepVolumeByDelta,
+  toNativeMediaVolume,
+  toVolumeBoostGain,
+} from '../../shared/volume';
 import type {
   CastStreamLoaderType,
   ChannelPlatform,
@@ -60,6 +70,7 @@ import type {
 import { DanmakuOverlay, type DanmakuBatchSubscriber, type DanmakuSendState } from './DanmakuOverlay';
 import { DanmakuSettingsPopover } from './DanmakuSettingsPopover';
 import { SuperChatPanel } from './SuperChatPanel';
+import { VolumeBoostConfirmDialog, VolumeBoostPopover } from './VolumeBoostPopover';
 
 interface MiniSwitchablePaneOption {
   slotIndex: number;
@@ -67,64 +78,108 @@ interface MiniSwitchablePaneOption {
   platform: ChannelPlatform | null;
 }
 
-interface VideoLoudnessNodes {
+type AudioRoutingMode = 'disconnected' | 'bypass' | 'normalize' | 'boost' | 'normalize+boost';
+
+interface VideoAudioNodes {
   ctx: AudioContext;
   source: MediaElementAudioSourceNode;
   analyser: AnalyserNode;
   agcGain: GainNode;
+  boostGain: GainNode;
   compressor: DynamicsCompressorNode;
   sampleBuf: Float32Array<ArrayBuffer>;
   currentGain: number;
-  active: boolean;
+  routingMode: AudioRoutingMode;
 }
 
-let sharedLoudnessCtx: AudioContext | null = null;
-const videoLoudnessMap = new WeakMap<HTMLVideoElement, VideoLoudnessNodes>();
+let sharedAudioCtx: AudioContext | null = null;
+const videoAudioMap = new WeakMap<HTMLVideoElement, VideoAudioNodes>();
 
-function getOrAttachLoudnessNodes(video: HTMLVideoElement): VideoLoudnessNodes | null {
-  const existing = videoLoudnessMap.get(video);
-  if (existing) return existing;
+function resolveAudioRoutingMode(
+  volumeNormalize: boolean,
+  volume: number
+): Exclude<AudioRoutingMode, 'disconnected'> {
+  const boosted = isVolumeBoosted(volume);
+  if (volumeNormalize && boosted) return 'normalize+boost';
+  if (volumeNormalize) return 'normalize';
+  if (boosted) return 'boost';
+  return 'bypass';
+}
+
+function getOrCreateSharedAudioContext(): AudioContext | null {
   try {
     const Ctor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;
-    if (!sharedLoudnessCtx || sharedLoudnessCtx.state === 'closed') {
-      sharedLoudnessCtx = new Ctor();
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new Ctor();
     }
-    const ctx = sharedLoudnessCtx;
-    // CRITICAL: createMediaElementSource can only be called ONCE per <video> element lifetime
-    const source = ctx.createMediaElementSource(video);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 1024;
-    const agcGain = ctx.createGain();
-    agcGain.gain.value = 1;
-    const compressor = ctx.createDynamicsCompressor();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function applyCompressorParams(compressor: DynamicsCompressorNode, boosted: boolean): void {
+  if (boosted) {
+    compressor.threshold.value = -2;
+    compressor.knee.value = 6;
+    compressor.ratio.value = 12;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.12;
+  } else {
     compressor.threshold.value = -10;
     compressor.knee.value = 12;
     compressor.ratio.value = 4;
     compressor.attack.value = 0.005;
     compressor.release.value = 0.2;
+  }
+}
 
-    source.connect(ctx.destination);
-    const nodes: VideoLoudnessNodes = {
+function getOrAttachAudioNodes(video: HTMLVideoElement, ctx: AudioContext): VideoAudioNodes | null {
+  const existing = videoAudioMap.get(video);
+  if (existing && existing.ctx.state !== 'closed') return existing;
+  try {
+    // Prepare all auxiliary nodes BEFORE the one-shot createMediaElementSource(video) call
+    // so an initialization failure never strands an unconnected MediaElementAudioSourceNode.
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    const agcGain = ctx.createGain();
+    agcGain.gain.value = 1;
+    const boostGain = ctx.createGain();
+    boostGain.gain.value = 1;
+    const compressor = ctx.createDynamicsCompressor();
+    applyCompressorParams(compressor, false);
+    const sampleBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+
+    // CRITICAL: createMediaElementSource can only be called ONCE per <video> element lifetime
+    const source = ctx.createMediaElementSource(video);
+    const nodes: VideoAudioNodes = {
       ctx,
       source,
       analyser,
       agcGain,
+      boostGain,
       compressor,
-      sampleBuf: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
+      sampleBuf,
       currentGain: 1,
-      active: false,
+      routingMode: 'disconnected',
     };
-    videoLoudnessMap.set(video, nodes);
+    videoAudioMap.set(video, nodes);
+    try {
+      source.connect(ctx.destination);
+      nodes.routingMode = 'bypass';
+    } catch {
+      // Leave disconnected for setAudioRouting to establish routing
+    }
     return nodes;
   } catch {
     return null;
   }
 }
 
-function resetLoudnessGain(nodes: VideoLoudnessNodes): void {
+function resetLoudnessGain(nodes: VideoAudioNodes): void {
   nodes.currentGain = 1;
   try {
     nodes.agcGain.gain.cancelScheduledValues(nodes.ctx.currentTime);
@@ -134,37 +189,100 @@ function resetLoudnessGain(nodes: VideoLoudnessNodes): void {
   }
 }
 
-function disconnectLoudnessNodes(nodes: VideoLoudnessNodes): void {
+function resetBoostGain(nodes: VideoAudioNodes): void {
+  try {
+    nodes.boostGain.gain.cancelScheduledValues(nodes.ctx.currentTime);
+    nodes.boostGain.gain.setValueAtTime(1, nodes.ctx.currentTime);
+  } catch {
+    nodes.boostGain.gain.value = 1;
+  }
+}
+
+function applyBoostGain(nodes: VideoAudioNodes, volume: number): void {
+  const gain = toVolumeBoostGain(volume);
+  try {
+    if (typeof nodes.boostGain.gain.setTargetAtTime === 'function') {
+      nodes.boostGain.gain.setTargetAtTime(gain, nodes.ctx.currentTime, 0.015);
+      return;
+    }
+  } catch {
+    // Fall back to direct value assignment
+  }
+  nodes.boostGain.gain.value = gain;
+}
+
+function disconnectAudioNodes(nodes: VideoAudioNodes): void {
   try {
     nodes.source.disconnect();
     nodes.analyser.disconnect();
     nodes.agcGain.disconnect();
+    nodes.boostGain.disconnect();
     nodes.compressor.disconnect();
   } catch {
     // Ignore disconnect errors
   }
-  nodes.active = false;
+  nodes.routingMode = 'disconnected';
 }
 
-function setLoudnessRouting(nodes: VideoLoudnessNodes, enable: boolean): void {
-  if (nodes.active === enable) {
-    if (enable) {
+function setAudioRouting(
+  nodes: VideoAudioNodes,
+  nextMode: Exclude<AudioRoutingMode, 'disconnected'>,
+  volume: number,
+  resetAgc = false
+): void {
+  const prevMode = nodes.routingMode;
+  if (nextMode === 'bypass') {
+    if (prevMode !== 'bypass') {
+      disconnectAudioNodes(nodes);
       resetLoudnessGain(nodes);
+      resetBoostGain(nodes);
+      nodes.source.connect(nodes.ctx.destination);
+      nodes.routingMode = 'bypass';
     }
     return;
   }
-  disconnectLoudnessNodes(nodes);
-  if (enable) {
-    resetLoudnessGain(nodes);
-    nodes.source.connect(nodes.analyser);
-    nodes.source.connect(nodes.agcGain);
-    nodes.agcGain.connect(nodes.compressor);
-    nodes.compressor.connect(nodes.ctx.destination);
-    nodes.active = true;
-  } else {
-    nodes.source.connect(nodes.ctx.destination);
-    nodes.active = false;
+
+  const enableNormalize = nextMode === 'normalize' || nextMode === 'normalize+boost';
+  const enableBoost = nextMode === 'boost' || nextMode === 'normalize+boost';
+  const wasNormalize = prevMode === 'normalize' || prevMode === 'normalize+boost';
+  const needsTopologyChange =
+    prevMode === 'disconnected' ||
+    prevMode === 'bypass' ||
+    (prevMode === 'boost' && enableNormalize) ||
+    (wasNormalize && nextMode === 'boost');
+
+  if (needsTopologyChange) {
+    disconnectAudioNodes(nodes);
+    try {
+      if (enableNormalize) {
+        nodes.source.connect(nodes.analyser);
+      }
+      nodes.source.connect(nodes.agcGain);
+      nodes.agcGain.connect(nodes.boostGain);
+      nodes.boostGain.connect(nodes.compressor);
+      nodes.compressor.connect(nodes.ctx.destination);
+    } catch {
+      disconnectAudioNodes(nodes);
+      try {
+        nodes.source.connect(nodes.ctx.destination);
+        nodes.routingMode = 'bypass';
+      } catch {
+        // Ignore fallback error
+      }
+      return;
+    }
   }
+
+  if (!enableNormalize || !wasNormalize || resetAgc) {
+    resetLoudnessGain(nodes);
+  }
+  applyCompressorParams(nodes.compressor, enableBoost);
+  if (enableBoost) {
+    applyBoostGain(nodes, volume);
+  } else {
+    resetBoostGain(nodes);
+  }
+  nodes.routingMode = nextMode;
 }
 
 interface DirectPlayerProps {
@@ -206,6 +324,7 @@ interface DirectPlayerProps {
   compactDock?: boolean;
   muted: boolean;
   volume?: number;
+  volumeSyncSeq?: number;
   volumeNormalize?: boolean;
   fitMode?: VideoFitMode;
   isObscured?: boolean;
@@ -313,6 +432,7 @@ export function DirectPlayer({
   compactDock = false,
   muted,
   volume: controlledVolume = 1,
+  volumeSyncSeq = 0,
   volumeNormalize = false,
   fitMode = 'contain',
   isObscured = false,
@@ -430,8 +550,24 @@ export function DirectPlayer({
   const [scDrawerOpen, setScDrawerOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [miniMoreOpen, setMiniMoreOpen] = useState(false);
+  const [volumePopoverOpen, setVolumePopoverOpen] = useState(false);
+  const [pendingBoostConfirm, setPendingBoostConfirm] = useState<{
+    targetVolume: number;
+    clampedNotice?: boolean;
+    slotIndex: number;
+    streamKey: string;
+    miniMode: boolean;
+    navigationGeneration?: number;
+  } | null>(null);
+  const [videoAudioResetKey, setVideoAudioResetKey] = useState(0);
+  const [audioNodesVersion, setAudioNodesVersion] = useState(0);
   const [miniWidth, setMiniWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 480));
   const miniMoreRef = useRef<HTMLDivElement | null>(null);
+  const volumeBoxRef = useRef<HTMLDivElement | null>(null);
+  const volumeNormalizeRef = useRef(volumeNormalize);
+  volumeNormalizeRef.current = volumeNormalize;
+  const attachedAudioVideoRef = useRef<HTMLVideoElement | null>(null);
+  const lastAgcStreamKeyRef = useRef(streamKey);
   const [composerText, setComposerText] = useState('');
   const [danmakuSendState, setDanmakuSendState] = useState<DanmakuSendState>('idle');
   const [danmakuLoginRequiredAt, setDanmakuLoginRequiredAt] = useState<number | null>(null);
@@ -462,6 +598,7 @@ export function DirectPlayer({
     value: number;
     miniMode: boolean;
     slotIndex: number;
+    streamKey: string;
     commit: ((volume: number) => void) | undefined;
     navigationGeneration?: number;
   } | null>(null);
@@ -469,12 +606,22 @@ export function DirectPlayer({
   miniModeRef.current = miniMode;
   const slotIndexRef = useRef(slotIndex);
   slotIndexRef.current = slotIndex;
+  const streamKeyRef = useRef(streamKey);
+  streamKeyRef.current = streamKey;
   const playerHoveredRef = useRef(false);
   const latestBadgeTextRef = useRef<string>('FLV');
 
-  const propVolume = Math.max(0, Math.min(1, Number.isFinite(controlledVolume) ? controlledVolume : 1));
+  const propVolume = clampVolume(controlledVolume, 1);
+  const prevPropVolumeRef = useRef(propVolume);
+  const prevVolumeSyncSeqRef = useRef(volumeSyncSeq);
+  const lastCommittedVolumeRef = useRef<number | null>(null);
   const [localVolume, setLocalVolume] = useState(propVolume);
   const volume = localVolume;
+  const effectiveMutedUi = muted || ((padMode || tvMode) && autoplayAudioBlocked);
+  const displayVolume = effectiveMutedUi ? 0 : volume;
+  const volumePercent = formatVolumePercent(displayVolume);
+  const sliderVolume = toNativeMediaVolume(displayVolume);
+  const isBoosted = !effectiveMutedUi && isVolumeBoosted(volume);
   const mutedRef = useRef(muted);
   const volumeRef = useRef(volume);
   const dmPanelOpenRef = useRef(dmPanelOpen);
@@ -490,10 +637,11 @@ export function DirectPlayer({
   const onAutoReconnectRef = useRef(onAutoReconnect);
   const onFlvFallbackRef = useRef(onFlvFallback);
   const onChangeVolumeRef = useRef(onChangeVolume);
-  const prevVolumeScopeRef = useRef({ miniMode, slotIndex, navigationGeneration });
+  const prevVolumeScopeRef = useRef({ miniMode, slotIndex, streamKey, navigationGeneration });
   const volumeScopeChanged =
     prevVolumeScopeRef.current.miniMode !== miniMode ||
     prevVolumeScopeRef.current.slotIndex !== slotIndex ||
+    prevVolumeScopeRef.current.streamKey !== streamKey ||
     prevVolumeScopeRef.current.navigationGeneration !== navigationGeneration;
   mutedRef.current = muted;
   volumeRef.current = volumeScopeChanged ? propVolume : volume;
@@ -516,12 +664,86 @@ export function DirectPlayer({
     () => (getNavigationGenerationRef.current ? getNavigationGenerationRef.current() : navigationGenerationRef.current),
     []
   );
+  const resumeAudioContextIfNeeded = useCallback(
+    (video: HTMLVideoElement | null) => {
+      if (!canControlVolume) return;
+      const existing = video ? videoAudioMap.get(video) : undefined;
+      if (existing) {
+        if (existing.ctx.state === 'closed') {
+          if (video) videoAudioMap.delete(video);
+          disconnectAudioNodes(existing);
+          setVideoAudioResetKey((k) => k + 1);
+          return;
+        }
+        if (existing.ctx.state === 'suspended') {
+          void existing.ctx.resume?.()?.catch?.(() => {});
+        }
+        return;
+      }
+      if (
+        sharedAudioCtx?.state === 'suspended' &&
+        (volumeNormalizeRef.current || isVolumeBoosted(volumeRef.current))
+      ) {
+        void sharedAudioCtx.resume?.()?.catch?.(() => {});
+      }
+    },
+    [canControlVolume]
+  );
+
+  const syncVideoVolume = useCallback(
+    (video: HTMLVideoElement | null, nextVol: number, fromUserGesture = false) => {
+      if (!video || !canControlVolume) return;
+      const clamped = clampVolume(nextVol, 1);
+      video.volume = toNativeMediaVolume(clamped);
+      const existing = videoAudioMap.get(video);
+      const wantAudioGraph = volumeNormalizeRef.current || isVolumeBoosted(clamped);
+      if (existing) {
+        if (existing.ctx.state === 'closed') {
+          videoAudioMap.delete(video);
+          disconnectAudioNodes(existing);
+          setVideoAudioResetKey((k) => k + 1);
+          return;
+        }
+        attachedAudioVideoRef.current = video;
+        const mode = resolveAudioRoutingMode(volumeNormalizeRef.current, clamped);
+        setAudioRouting(existing, mode, clamped, false);
+        // Even in bypass mode, an already-attached <video> routes through existing.ctx, so resume whenever suspended!
+        if ((fromUserGesture || !video.muted) && existing.ctx.state === 'suspended') {
+          void existing.ctx.resume?.()?.catch?.(() => {});
+        }
+        return;
+      }
+      if (fromUserGesture && wantAudioGraph) {
+        const ctx = getOrCreateSharedAudioContext();
+        if (!ctx) return;
+        if (ctx.state === 'running') {
+          const nodes = getOrAttachAudioNodes(video, ctx);
+          if (nodes) {
+            attachedAudioVideoRef.current = video;
+            const mode = resolveAudioRoutingMode(volumeNormalizeRef.current, clamped);
+            setAudioRouting(nodes, mode, clamped, false);
+            setAudioNodesVersion((v) => v + 1);
+          }
+        } else if (ctx.state === 'suspended') {
+          void ctx.resume?.()?.catch?.(() => {});
+        }
+      }
+    },
+    [canControlVolume]
+  );
+
   useEffect(() => {
     const scopeChanged =
       prevVolumeScopeRef.current.miniMode !== miniMode ||
       prevVolumeScopeRef.current.slotIndex !== slotIndex ||
+      prevVolumeScopeRef.current.streamKey !== streamKey ||
       prevVolumeScopeRef.current.navigationGeneration !== navigationGeneration;
-    prevVolumeScopeRef.current = { miniMode, slotIndex, navigationGeneration };
+    prevVolumeScopeRef.current = { miniMode, slotIndex, streamKey, navigationGeneration };
+
+    const externalPropChanged = !Object.is(prevPropVolumeRef.current, propVolume);
+    prevPropVolumeRef.current = propVolume;
+    const externalSyncSeqChanged = prevVolumeSyncSeqRef.current !== volumeSyncSeq;
+    prevVolumeSyncSeqRef.current = volumeSyncSeq;
 
     if (scopeChanged) {
       if (volumeCommitTimerRef.current !== null) {
@@ -529,22 +751,57 @@ export function DirectPlayer({
         volumeCommitTimerRef.current = null;
       }
       pendingVolumeCommitRef.current = null;
+      lastCommittedVolumeRef.current = null;
+      setVolumePopoverOpen(false);
+      setPendingBoostConfirm(null);
       setLocalVolume(propVolume);
       volumeRef.current = propVolume;
-      if (canControlVolume && videoRef.current) {
-        videoRef.current.volume = propVolume;
+      syncVideoVolume(videoRef.current, propVolume);
+      return;
+    }
+
+    if (externalSyncSeqChanged) {
+      if (volumeCommitTimerRef.current !== null) {
+        window.clearTimeout(volumeCommitTimerRef.current);
+        volumeCommitTimerRef.current = null;
       }
+      pendingVolumeCommitRef.current = null;
+      lastCommittedVolumeRef.current = null;
+      setLocalVolume(propVolume);
+      volumeRef.current = propVolume;
+      syncVideoVolume(videoRef.current, propVolume);
+      return;
+    }
+
+    if (externalPropChanged) {
+      if (lastCommittedVolumeRef.current !== null && Object.is(propVolume, lastCommittedVolumeRef.current)) {
+        lastCommittedVolumeRef.current = null;
+        if (volumeCommitTimerRef.current === null) {
+          setLocalVolume(propVolume);
+          volumeRef.current = propVolume;
+          syncVideoVolume(videoRef.current, propVolume);
+        }
+        return;
+      }
+      // Newer external update (e.g. mobile remote volume-down) supersedes any pending local 240ms debounce
+      if (volumeCommitTimerRef.current !== null) {
+        window.clearTimeout(volumeCommitTimerRef.current);
+        volumeCommitTimerRef.current = null;
+      }
+      pendingVolumeCommitRef.current = null;
+      lastCommittedVolumeRef.current = null;
+      setLocalVolume(propVolume);
+      volumeRef.current = propVolume;
+      syncVideoVolume(videoRef.current, propVolume);
       return;
     }
 
     if (volumeCommitTimerRef.current === null) {
       setLocalVolume(propVolume);
       volumeRef.current = propVolume;
-      if (canControlVolume && videoRef.current) {
-        videoRef.current.volume = propVolume;
-      }
+      syncVideoVolume(videoRef.current, propVolume);
     }
-  }, [propVolume, miniMode, slotIndex, navigationGeneration, canControlVolume]);
+  }, [propVolume, volumeSyncSeq, miniMode, slotIndex, streamKey, navigationGeneration, canControlVolume, syncVideoVolume]);
 
   const flushPendingVolumeCommit = useCallback(() => {
     if (volumeCommitTimerRef.current !== null) {
@@ -557,37 +814,46 @@ export function DirectPlayer({
       pending &&
       pending.miniMode === miniModeRef.current &&
       pending.slotIndex === slotIndexRef.current &&
+      pending.streamKey === streamKeyRef.current &&
       pending.navigationGeneration === getCurrentNavigationGeneration()
     ) {
+      lastCommittedVolumeRef.current = Object.is(pending.value, prevPropVolumeRef.current)
+        ? null
+        : pending.value;
       pending.commit?.(pending.value);
     }
   }, [getCurrentNavigationGeneration]);
+  const flushPendingVolumeCommitRef = useRef(flushPendingVolumeCommit);
+  flushPendingVolumeCommitRef.current = flushPendingVolumeCommit;
 
-  const commitVolumeSmooth = useCallback((next: number) => {
+  const commitVolumeSmooth = useCallback((next: number, options?: { immediate?: boolean }) => {
     if (!canControlVolume) return;
-    const clamped = Math.max(0, Math.min(1, next));
+    const clamped = clampVolume(next, 1);
     setLocalVolume(clamped);
     volumeRef.current = clamped;
-    if (videoRef.current) {
-      videoRef.current.volume = clamped;
-    }
-    if (miniModeRef.current) {
-      // Mini mode writes only to in-memory runtime audio overlay: commit immediately with zero cross-mode timer leak
+    syncVideoVolume(videoRef.current, clamped, true);
+    if (miniModeRef.current || options?.immediate) {
+      // Mini mode writes only to in-memory runtime audio overlay; explicit boost presets/confirm commit immediately
       if (volumeCommitTimerRef.current !== null) {
         window.clearTimeout(volumeCommitTimerRef.current);
         volumeCommitTimerRef.current = null;
       }
       pendingVolumeCommitRef.current = null;
+      lastCommittedVolumeRef.current = Object.is(clamped, prevPropVolumeRef.current)
+        ? null
+        : clamped;
       onChangeVolumeRef.current?.(clamped);
       return;
     }
     const capturedCommit = onChangeVolumeRef.current;
     const capturedMini = miniModeRef.current;
     const capturedSlot = slotIndexRef.current;
+    const capturedStreamKey = streamKeyRef.current;
     pendingVolumeCommitRef.current = {
       value: clamped,
       miniMode: capturedMini,
       slotIndex: capturedSlot,
+      streamKey: capturedStreamKey,
       commit: capturedCommit,
       navigationGeneration: getCurrentNavigationGeneration(),
     };
@@ -602,12 +868,16 @@ export function DirectPlayer({
         pending &&
         pending.miniMode === miniModeRef.current &&
         pending.slotIndex === slotIndexRef.current &&
+        pending.streamKey === streamKeyRef.current &&
         pending.navigationGeneration === getCurrentNavigationGeneration()
       ) {
+        lastCommittedVolumeRef.current = Object.is(pending.value, prevPropVolumeRef.current)
+          ? null
+          : pending.value;
         pending.commit?.(pending.value);
       }
     }, 240);
-  }, [canControlVolume, getCurrentNavigationGeneration]);
+  }, [canControlVolume, getCurrentNavigationGeneration, syncVideoVolume]);
 
   const showHud = useCallback((msg: string) => {
     setHudToast(msg);
@@ -684,7 +954,15 @@ export function DirectPlayer({
       return;
     }
     controlsHoveredRef.current = false;
-    if (isPaused || dmPanelOpen || composerOpen || miniMoreOpen || chatAdjusting) {
+    if (
+      isPaused ||
+      dmPanelOpen ||
+      composerOpen ||
+      miniMoreOpen ||
+      volumePopoverOpen ||
+      Boolean(pendingBoostConfirm) ||
+      chatAdjusting
+    ) {
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
@@ -699,7 +977,19 @@ export function DirectPlayer({
         idleTimerRef.current = null;
       }
     };
-  }, [isFullscreen, miniMode, padMode, isPaused, dmPanelOpen, composerOpen, miniMoreOpen, chatAdjusting, scheduleIdleHide]);
+  }, [
+    isFullscreen,
+    miniMode,
+    padMode,
+    isPaused,
+    dmPanelOpen,
+    composerOpen,
+    miniMoreOpen,
+    volumePopoverOpen,
+    pendingBoostConfirm,
+    chatAdjusting,
+    scheduleIdleHide,
+  ]);
 
   useEffect(() => {
     if (miniMode) {
@@ -742,19 +1032,38 @@ export function DirectPlayer({
     setComposerOpen(false);
     setDmPanelOpen(false);
     setScDrawerOpen(false);
+    setVolumePopoverOpen(false);
+    setPendingBoostConfirm(null);
   }, [touchLocked]);
 
+  useEffect(() => {
+    if (canControlVolume && !compactDock) return;
+    setVolumePopoverOpen(false);
+    setPendingBoostConfirm(null);
+  }, [canControlVolume, compactDock]);
+
+  useEffect(() => {
+    if (!volumePopoverOpen || pendingBoostConfirm) return;
+    const onDown = (e: MouseEvent) => {
+      if (volumeBoxRef.current && !volumeBoxRef.current.contains(e.target as Node)) {
+        setVolumePopoverOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [volumePopoverOpen, pendingBoostConfirm]);
+
   const padControlsVisible = padMode && !touchLocked &&
-    (padControlsOpen || isPaused || dmPanelOpen || composerOpen || scDrawerOpen || chatAdjusting);
+    (padControlsOpen || isPaused || dmPanelOpen || composerOpen || scDrawerOpen || volumePopoverOpen || Boolean(pendingBoostConfirm) || chatAdjusting);
   useEffect(() => {
     onPadControlsChange?.(padControlsVisible);
   }, [onPadControlsChange, padControlsVisible]);
 
   useEffect(() => {
-    if (!padControlsOpen || touchLocked || isPaused || dmPanelOpen || composerOpen || scDrawerOpen || chatAdjusting) return;
+    if (!padControlsOpen || touchLocked || isPaused || dmPanelOpen || composerOpen || scDrawerOpen || volumePopoverOpen || Boolean(pendingBoostConfirm) || chatAdjusting) return;
     const timer = window.setTimeout(() => setPadControlsOpen(false), 4500);
     return () => window.clearTimeout(timer);
-  }, [padControlsOpen, touchLocked, isPaused, dmPanelOpen, composerOpen, scDrawerOpen, chatAdjusting]);
+  }, [padControlsOpen, touchLocked, isPaused, dmPanelOpen, composerOpen, scDrawerOpen, volumePopoverOpen, pendingBoostConfirm, chatAdjusting]);
 
   useEffect(() => {
     return () => {
@@ -767,15 +1076,17 @@ export function DirectPlayer({
       if (pauseSuspendTimerRef.current !== null) {
         window.clearTimeout(pauseSuspendTimerRef.current);
       }
-      flushPendingVolumeCommit();
-      if (videoRef.current) {
-        const nodes = videoLoudnessMap.get(videoRef.current);
+      flushPendingVolumeCommitRef.current();
+      const targetVideo = videoRef.current ?? attachedAudioVideoRef.current;
+      attachedAudioVideoRef.current = null;
+      if (targetVideo) {
+        const nodes = videoAudioMap.get(targetVideo);
         if (nodes) {
-          disconnectLoudnessNodes(nodes);
+          disconnectAudioNodes(nodes);
         }
       }
     };
-  }, [flushPendingVolumeCommit]);
+  }, []);
 
   useLayoutEffect(() => {
     const room = danmakuSendRoomRef.current;
@@ -842,6 +1153,8 @@ export function DirectPlayer({
 
   useEffect(() => {
     setComposerText('');
+    setVolumePopoverOpen(false);
+    setPendingBoostConfirm(null);
   }, [streamKey]);
 
   useEffect(() => {
@@ -900,20 +1213,108 @@ export function DirectPlayer({
     }
   }, [onScreenshotDataUrl, showHud]);
 
-  const applyVolumeDelta = useCallback(
-    (delta: number) => {
+  const unblockAutoplayOnGesture = useCallback(() => {
+    if (!(padMode || tvMode) || !autoplayBlockedRef.current) return;
+    updateAutoplayBlock(false);
+    if (videoRef.current && !mutedRef.current) {
+      videoRef.current.muted = false;
+      void videoRef.current.play().catch(() => {});
+    }
+  }, [padMode, tvMode, updateAutoplayBlock]);
+
+  const applyCommittedVolume = useCallback(
+    (targetVol: number, options?: { immediate?: boolean; clampedNotice?: boolean }) => {
       if (!canControlVolume) return;
-      const base = mutedRef.current ? 0 : volumeRef.current;
-      const next = Math.max(0, Math.min(1, Math.round((base + delta) * 20) / 20));
+      const clamped = clampVolume(targetVol, 1);
+      if (clamped > 0) {
+        unblockAutoplayOnGesture();
+      }
+      commitVolumeSmooth(clamped, { immediate: options?.immediate });
+      if (clamped > 0 && mutedRef.current) {
+        onToggleMute();
+      } else if (clamped === 0 && !mutedRef.current) {
+        onToggleMute();
+      }
+      const pct = formatVolumePercent(clamped);
+      if (clamped === 0) {
+        showHud('已静音');
+      } else if (options?.clampedNotice && pct >= VOLUME_MAX_PERCENT) {
+        showHud(`音量 ${VOLUME_MAX_PERCENT}% · 已达安全上限`);
+      } else if (isVolumeBoosted(clamped)) {
+        showHud(`音量 ${pct}% · 增强`);
+      } else {
+        showHud(`音量 ${pct}%`);
+      }
+    },
+    [canControlVolume, commitVolumeSmooth, onToggleMute, showHud, unblockAutoplayOnGesture]
+  );
+
+  const requestVolumeChange = useCallback(
+    (targetVol: number, options?: { immediate?: boolean; clampedNotice?: boolean }) => {
+      if (!canControlVolume) return;
+      const clamped = clampVolume(targetVol, 1);
+      const effectiveCurrentMuted =
+        mutedRef.current || ((padMode || tvMode) && autoplayBlockedRef.current);
+      if (needsVolumeBoostConfirm(volumeRef.current, clamped, effectiveCurrentMuted)) {
+        setPendingBoostConfirm({
+          targetVolume: clamped,
+          clampedNotice: options?.clampedNotice,
+          slotIndex: slotIndexRef.current,
+          streamKey: streamKeyRef.current,
+          miniMode: miniModeRef.current,
+          navigationGeneration: getCurrentNavigationGeneration(),
+        });
+        return;
+      }
+      applyCommittedVolume(clamped, options);
+    },
+    [canControlVolume, applyCommittedVolume, getCurrentNavigationGeneration, padMode, tvMode]
+  );
+
+  const handleConfirmBoost = useCallback(() => {
+    const pending = pendingBoostConfirm;
+    if (!pending) return;
+    setPendingBoostConfirm(null);
+    if (
+      pending.slotIndex !== slotIndexRef.current ||
+      pending.streamKey !== streamKeyRef.current ||
+      pending.miniMode !== miniModeRef.current ||
+      pending.navigationGeneration !== getCurrentNavigationGeneration()
+    ) {
+      return;
+    }
+    applyCommittedVolume(pending.targetVolume, {
+      immediate: true,
+      clampedNotice: pending.clampedNotice,
+    });
+  }, [pendingBoostConfirm, applyCommittedVolume, getCurrentNavigationGeneration]);
+
+  const applyVolumeDelta = useCallback(
+    (direction: 1 | -1) => {
+      if (!canControlVolume) return;
+      const effectiveCurrentMuted =
+        mutedRef.current || ((padMode || tvMode) && autoplayBlockedRef.current);
+      const base = effectiveCurrentMuted ? 0 : volumeRef.current;
+      const next = stepVolumeByDelta(base, direction);
+      if (next > 0) {
+        unblockAutoplayOnGesture();
+      }
       commitVolumeSmooth(next);
       if (next > 0 && mutedRef.current) {
         onToggleMute();
       } else if (next === 0 && !mutedRef.current) {
         onToggleMute();
       }
-      showHud(next === 0 ? '已静音' : `音量 ${Math.round(next * 100)}%`);
+      const pct = formatVolumePercent(next);
+      if (next === 0) {
+        showHud('已静音');
+      } else if (isVolumeBoosted(next)) {
+        showHud(`音量 ${pct}% · 增强`);
+      } else {
+        showHud(`音量 ${pct}%`);
+      }
     },
-    [canControlVolume, commitVolumeSmooth, onToggleMute, showHud]
+    [canControlVolume, commitVolumeSmooth, onToggleMute, padMode, showHud, tvMode, unblockAutoplayOnGesture]
   );
 
   const captureFreezePoster = useCallback(() => {
@@ -1059,12 +1460,12 @@ export function DirectPlayer({
     const video = videoRef.current;
     if (!video) return;
     if (muted && !padMode) updateAutoplayBlock(false);
-    video.muted = muted || (padMode && autoplayBlockedRef.current);
-    if (canControlVolume) video.volume = volumeRef.current;
-    if (canControlVolume && !video.muted && sharedLoudnessCtx?.state === 'suspended') {
-      void sharedLoudnessCtx.resume().catch(() => {});
+    video.muted = muted || ((padMode || tvMode) && autoplayBlockedRef.current);
+    syncVideoVolume(video, volumeRef.current);
+    if (!video.muted) {
+      resumeAudioContextIfNeeded(video);
     }
-  }, [muted, volume, padMode, canControlVolume, updateAutoplayBlock]);
+  }, [muted, volume, padMode, tvMode, canControlVolume, updateAutoplayBlock, syncVideoVolume, resumeAudioContextIfNeeded]);
 
   const unlockAutoplayAudio = useCallback(async () => {
     const video = videoRef.current;
@@ -1079,6 +1480,8 @@ export function DirectPlayer({
         await video.play();
         if (instance === mediaInstanceRef.current && mediaEpoch === latestEpochRef.current) {
           video.muted = mutedRef.current;
+          syncVideoVolume(video, volumeRef.current, true);
+          resumeAudioContextIfNeeded(video);
           updateAutoplayBlock(false);
         }
       } catch {
@@ -1090,38 +1493,123 @@ export function DirectPlayer({
     }
     updateAutoplayBlock(false);
     video.muted = false;
-    if (canControlVolume) video.volume = Math.max(0.1, volumeRef.current);
+    syncVideoVolume(video, Math.max(0.1, volumeRef.current), true);
     if (mutedRef.current) onToggleMute();
-    if (canControlVolume && sharedLoudnessCtx?.state === 'suspended') {
-      void sharedLoudnessCtx.resume().catch(() => {});
-    }
+    resumeAudioContextIfNeeded(video);
     void video.play().catch(() => {});
-  }, [canControlVolume, mediaEpoch, onToggleMute, padMode, suspended, touchLocked, updateAutoplayBlock]);
+  }, [mediaEpoch, onToggleMute, padMode, resumeAudioContextIfNeeded, suspended, syncVideoVolume, touchLocked, updateAutoplayBlock]);
 
+  // Effect 1: Web Audio node lifecycle, routing, boostGain, and suspended/closed context recovery
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    if (!volumeNormalize || !canControlVolume) {
-      const existing = videoLoudnessMap.get(video);
+    const existing = videoAudioMap.get(video);
+    if (existing && existing.ctx.state === 'closed') {
+      videoAudioMap.delete(video);
+      disconnectAudioNodes(existing);
+      setVideoAudioResetKey((k) => k + 1);
+      return;
+    }
+
+    const wantWebAudio = canControlVolume && (volumeNormalize || isVolumeBoosted(volume));
+    if (!wantWebAudio) {
       if (existing) {
-        setLoudnessRouting(existing, false);
+        setAudioRouting(existing, 'bypass', 1, false);
+        if (!mutedRef.current && existing.ctx.state === 'suspended') {
+          void existing.ctx.resume?.()?.catch?.(() => {});
+        }
       }
       return;
     }
-    const nodes = getOrAttachLoudnessNodes(video);
-    if (!nodes) return;
-    setLoudnessRouting(nodes, true);
-    if (!mutedRef.current && nodes.ctx.state === 'suspended') {
-      void nodes.ctx.resume().catch(() => {});
+
+    let cancelled = false;
+    let removeStateListener: (() => void) | null = null;
+
+    const attachAndRoute = (ctx: AudioContext) => {
+      if (cancelled || ctx.state === 'closed') return;
+      const hadExisting = Boolean(videoAudioMap.get(video));
+      const nodes = getOrAttachAudioNodes(video, ctx);
+      if (!nodes) return;
+      attachedAudioVideoRef.current = video;
+      const liveVol = volumeRef.current;
+      const mode = resolveAudioRoutingMode(volumeNormalize, liveVol);
+      const resetAgc = volumeNormalize && lastAgcStreamKeyRef.current !== streamKey;
+      lastAgcStreamKeyRef.current = streamKey;
+      setAudioRouting(nodes, mode, liveVol, resetAgc);
+      if (!hadExisting) {
+        setAudioNodesVersion((v) => v + 1);
+      }
+    };
+
+    if (existing) {
+      attachedAudioVideoRef.current = video;
+      const mode = resolveAudioRoutingMode(volumeNormalize, volume);
+      const resetAgc = volumeNormalize && lastAgcStreamKeyRef.current !== streamKey;
+      lastAgcStreamKeyRef.current = streamKey;
+      setAudioRouting(existing, mode, volume, resetAgc);
+      if (!mutedRef.current && existing.ctx.state === 'suspended') {
+        void existing.ctx.resume?.()?.catch?.(() => {});
+      }
+    } else {
+      const ctx = getOrCreateSharedAudioContext();
+      if (ctx) {
+        if (ctx.state === 'running') {
+          attachAndRoute(ctx);
+        } else {
+          // Defer createMediaElementSource until AudioContext is running so non-Electron browsers never go silent
+          const handleStateChange = () => {
+            if (cancelled || ctx.state !== 'running') return;
+            removeStateListener?.();
+            removeStateListener = null;
+            attachAndRoute(ctx);
+          };
+          if (typeof ctx.addEventListener === 'function') {
+            ctx.addEventListener('statechange', handleStateChange);
+            removeStateListener = () => {
+              ctx.removeEventListener('statechange', handleStateChange);
+            };
+          }
+          try {
+            const resumePromise = ctx.resume?.();
+            if (resumePromise && typeof resumePromise.then === 'function') {
+              void resumePromise.then(() => handleStateChange()).catch(() => {});
+            } else {
+              handleStateChange();
+            }
+          } catch {
+            // Wait for user gesture to resume AudioContext
+          }
+        }
+      }
     }
+
+    return () => {
+      cancelled = true;
+      removeStateListener?.();
+      removeStateListener = null;
+    };
+  }, [volumeNormalize, volume, streamKey, canControlVolume, videoAudioResetKey]);
+
+  // Effect 2: Stable 260ms AGC sampling loop decoupled from continuous volume changes
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !volumeNormalize || !canControlVolume) return;
+    const nodes = videoAudioMap.get(video);
+    if (!nodes || nodes.ctx.state === 'closed') return;
 
     // Smooth loudness leveling (target ~ -18 dBFS, silence gate ~ -48 dBFS, compensated for user volume slider)
     const TARGET_RMS = 0.126;
     const SILENCE_GATE_RMS = 0.004;
-    const timer = window.setInterval(() => {
+    const agcTimer = window.setInterval(() => {
       if (video.paused || video.muted || video.readyState < 2) return;
+      if (nodes.ctx.state === 'closed') {
+        videoAudioMap.delete(video);
+        disconnectAudioNodes(nodes);
+        setVideoAudioResetKey((k) => k + 1);
+        return;
+      }
       if (nodes.ctx.state === 'suspended') {
-        void nodes.ctx.resume().catch(() => {});
+        void nodes.ctx.resume?.()?.catch?.(() => {});
         return;
       }
       const vVol = video.volume;
@@ -1141,13 +1629,21 @@ export function DirectPlayer({
       // Fast attack (0.16s) when taming sudden loud peaks, gentle release (1.6s) when lifting quiet talkers
       const alpha = desiredGain < nodes.currentGain ? 0.45 : 0.14;
       nodes.currentGain += (desiredGain - nodes.currentGain) * alpha;
-      nodes.agcGain.gain.setTargetAtTime(nodes.currentGain, nodes.ctx.currentTime, 0.18);
+      try {
+        if (typeof nodes.agcGain.gain.setTargetAtTime === 'function') {
+          nodes.agcGain.gain.setTargetAtTime(nodes.currentGain, nodes.ctx.currentTime, 0.18);
+        } else {
+          nodes.agcGain.gain.value = nodes.currentGain;
+        }
+      } catch {
+        nodes.agcGain.gain.value = nodes.currentGain;
+      }
     }, 260);
 
     return () => {
-      window.clearInterval(timer);
+      window.clearInterval(agcTimer);
     };
-  }, [volumeNormalize, streamKey, canControlVolume]);
+  }, [volumeNormalize, canControlVolume, audioNodesVersion, videoAudioResetKey]);
 
   useEffect(() => {
     if (onToggleFullscreen) return;
@@ -1273,10 +1769,10 @@ export function DirectPlayer({
     }
     video.playbackRate = 1;
     video.muted = mutedRef.current;
-    if (canControlVolume) video.volume = volumeRef.current;
+    syncVideoVolume(video, volumeRef.current);
     void video.play().catch(() => {});
     return true;
-  }, [canControlVolume, mediaEpoch]);
+  }, [mediaEpoch, syncVideoVolume]);
 
   const appliedExternalPausedRef = useRef<boolean | undefined>(externalPaused);
   useEffect(() => {
@@ -1380,8 +1876,8 @@ export function DirectPlayer({
     let disposed = false;
     const isCurrent = () => !disposed && latestEpochRef.current === mediaEpoch;
     const applyAudio = () => {
-      video.muted = mutedRef.current || (padMode && autoplayBlockedRef.current && unlockingInstanceRef.current !== instance);
-      if (canControlVolume) video.volume = volumeRef.current;
+      video.muted = mutedRef.current || ((padMode || tvMode) && autoplayBlockedRef.current && unlockingInstanceRef.current !== instance);
+      syncVideoVolume(video, volumeRef.current);
     };
     const handleAutoplayError = (error: unknown) => {
       if (!isCurrent() || userPausedRef.current || !(error instanceof Error) || error.name !== 'NotAllowedError') return;
@@ -1699,8 +2195,8 @@ export function DirectPlayer({
         }
         setVideoReady(true);
         applyAudio();
-        if (canControlVolume && !video.muted && sharedLoudnessCtx?.state === 'suspended') {
-          void sharedLoudnessCtx.resume().catch(() => {});
+        if (!video.muted) {
+          resumeAudioContextIfNeeded(video);
         }
         if (!userPausedRef.current) onPlayingRef.current?.();
       }
@@ -2220,6 +2716,9 @@ export function DirectPlayer({
     padMode,
     streamCodec,
     canControlVolume,
+    syncVideoVolume,
+    resumeAudioContextIfNeeded,
+    videoAudioResetKey,
     mediaEpoch,
     updateAutoplayBlock,
     useFlvFallback,
@@ -2240,7 +2739,7 @@ export function DirectPlayer({
       if (e.code !== 'Space') return;
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
       if (composerOpenRef.current) return;
-      if (document.querySelector('.modal-backdrop, [role="dialog"], .dm-style-popover')) return;
+      if (document.querySelector('.modal-backdrop, [role="dialog"], [role="alertdialog"], .dm-style-popover')) return;
       const target = e.target instanceof Element ? e.target : null;
       if (target && containerRef.current?.contains(target)) return;
       const tag = target?.tagName?.toLowerCase();
@@ -2285,7 +2784,9 @@ export function DirectPlayer({
     !composerOpen &&
     !scDrawerOpen &&
     !chatAdjusting &&
-    !miniMoreOpen;
+    !miniMoreOpen &&
+    !volumePopoverOpen &&
+    !pendingBoostConfirm;
   const miniDensity = resolveMiniControlDensity(miniWidth);
   const canDirectSend = supportsDirectDanmakuSend(platform) && Boolean(sendDanmakuFn);
   const platformName = platform ? PLATFORMS[platform].shortName : '';
@@ -2330,7 +2831,7 @@ export function DirectPlayer({
         miniMode ? 'is-mini-mode' : ''
       } ${
         isIdleHidden ? 'is-idle' : ''
-      } ${!compactDock && (dmPanelOpen || composerOpen || scDrawerOpen || miniMoreOpen) ? 'dm-menu-open' : ''} ${
+      } ${!compactDock && (dmPanelOpen || composerOpen || scDrawerOpen || miniMoreOpen || volumePopoverOpen || Boolean(pendingBoostConfirm)) ? 'dm-menu-open' : ''} ${
         compactDock ? 'is-compact-dock' : ''
       }`}
       data-pad-controls={padMode ? (padControlsVisible ? 'open' : 'closed') : undefined}
@@ -2358,20 +2859,37 @@ export function DirectPlayer({
       }}
       onMouseDown={() => {
         if ((isFullscreen || miniMode) && !padMode && !touchLocked) wakeControls();
+        if (!mutedRef.current) {
+          resumeAudioContextIfNeeded(videoRef.current);
+        }
       }}
       onWheel={(e) => {
         if (compactDock || touchLocked || !canControlVolume) return;
         if ((isFullscreen || miniMode) && !padMode && !touchLocked) wakeControls();
         const target = e.target as HTMLElement | null;
-        if (target?.closest('.dm-style-popover, .danmaku-chat-panel, .mini-popover-menu')) return;
+        if (target?.closest('.dm-style-popover, .volume-boost-popover, .danmaku-chat-panel, .mini-popover-menu')) return;
         if (Math.abs(e.deltaY) < 4) return;
         e.preventDefault();
-        applyVolumeDelta(e.deltaY < 0 ? 0.05 : -0.05);
+        applyVolumeDelta(e.deltaY < 0 ? 1 : -1);
       }}
       onKeyDown={(e) => {
         if (compactDock || touchLocked) return;
         const target = e.target as HTMLElement | null;
         const tag = target?.tagName?.toLowerCase();
+        if (pendingBoostConfirm) {
+          if (e.key === 'Escape') {
+            e.stopPropagation();
+            setPendingBoostConfirm(null);
+            containerRef.current?.focus();
+          }
+          return;
+        }
+        if (e.key === 'Escape' && volumePopoverOpen) {
+          e.stopPropagation();
+          setVolumePopoverOpen(false);
+          containerRef.current?.focus();
+          return;
+        }
         if (e.key === 'Escape' && miniMoreOpen) {
           e.stopPropagation();
           setMiniMoreOpen(false);
@@ -2426,7 +2944,7 @@ export function DirectPlayer({
             isObscured ||
             (suspended && !isPaused) ||
             composerOpen ||
-            document.querySelector('.modal-backdrop, [role="dialog"], .dm-style-popover')
+            document.querySelector('.modal-backdrop, [role="dialog"], [role="alertdialog"], .dm-style-popover')
           ) {
             return;
           }
@@ -2439,21 +2957,22 @@ export function DirectPlayer({
           toggleFullscreen();
         } else if (e.key === 'ArrowUp' && canControlVolume) {
           e.preventDefault();
-          applyVolumeDelta(0.05);
+          applyVolumeDelta(1);
         } else if (e.key === 'ArrowDown' && canControlVolume) {
           e.preventDefault();
-          applyVolumeDelta(-0.05);
+          applyVolumeDelta(-1);
         }
       }}
     >
       <video
+        key={videoAudioResetKey}
         ref={videoRef}
         className={`direct-video ${videoReady && !delayIsBuffering ? 'is-ready' : ''} ${fitMode === 'cover' ? 'fit-cover' : ''}`}
         style={delayIsBuffering ? { visibility: 'hidden' } : undefined}
         crossOrigin={tvMode ? undefined : 'anonymous'}
         autoPlay={!padMode && delaySeconds === 0 && !isPaused}
         playsInline
-        muted={muted || (padMode && autoplayAudioBlocked)}
+        muted={muted || ((padMode || tvMode) && autoplayAudioBlocked)}
         onClick={() => {
           if (tvMode && autoplayAudioBlocked) {
             unlockAutoplayAudio();
@@ -2858,27 +3377,38 @@ export function DirectPlayer({
                 </button>
               )}
 
-              <div className="direct-volume-box">
+              <div className="direct-volume-box" ref={volumeBoxRef}>
                 <button
                   type="button"
                   className="direct-ctrl-btn"
-                  onClick={onToggleMute}
-                  title={muted ? '取消静音 (M)' : '静音 (M)'}
+                  onClick={() => {
+                    if ((padMode || tvMode) && autoplayAudioBlocked && !muted) {
+                      void unlockAutoplayAudio();
+                    } else {
+                      onToggleMute();
+                    }
+                  }}
+                  title={effectiveMutedUi ? '取消静音 (M)' : '静音 (M)'}
                 >
-                  {muted || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                  {effectiveMutedUi || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
                 </button>
                 {canControlVolume && miniDensity !== 'compact' && (
                   <input
                     type="range"
-                    className="direct-volume-slider"
+                    className={isBoosted ? 'direct-volume-slider is-boosted' : 'direct-volume-slider'}
                     min={0}
                     max={1}
                     step={0.05}
-                    value={muted ? 0 : volume}
-                    style={{ '--val': `${Math.round((muted ? 0 : volume) * 100)}%` } as React.CSSProperties}
-                    title={`音量 ${Math.round((muted ? 0 : volume) * 100)}%（滚轮也可微调）`}
+                    value={sliderVolume}
+                    style={{ '--val': `${Math.round(sliderVolume * 100)}%` } as React.CSSProperties}
+                    title={
+                      isBoosted
+                        ? `音量 ${volumePercent}%（已增强，点击右侧百分比调节或滚轮微调）`
+                        : `音量 ${volumePercent}%（滚轮也可微调）`
+                    }
                     onChange={(e) => {
                       const next = Number(e.target.value);
+                      if (next > 0) unblockAutoplayOnGesture();
                       commitVolumeSmooth(next);
                       if (next > 0 && muted) {
                         onToggleMute();
@@ -2889,6 +3419,36 @@ export function DirectPlayer({
                     onMouseUp={flushPendingVolumeCommit}
                     onTouchEnd={flushPendingVolumeCommit}
                     onKeyUp={flushPendingVolumeCommit}
+                  />
+                )}
+                {canControlVolume && (
+                  <button
+                    type="button"
+                    className={`direct-volume-boost-btn${isBoosted ? ' is-boosted' : ''}${volumePopoverOpen ? ' active' : ''}`}
+                    aria-label={`音量 ${volumePercent}%，点击打开音量增强面板`}
+                    aria-haspopup="dialog"
+                    aria-expanded={volumePopoverOpen}
+                    title={
+                      isBoosted
+                        ? `音量增强 ${volumePercent}%（点击调整或还原 100%）`
+                        : `当前音量 ${volumePercent}%（点击开启音量增强，最高 ${VOLUME_MAX_PERCENT}%）`
+                    }
+                    onClick={() => {
+                      setMiniMoreOpen(false);
+                      setVolumePopoverOpen((open) => !open);
+                    }}
+                  >
+                    {volumePercent}%
+                  </button>
+                )}
+                {canControlVolume && volumePopoverOpen && (
+                  <VolumeBoostPopover
+                    volume={volume}
+                    muted={effectiveMutedUi}
+                    onSelectVolume={(nextVol, opts) =>
+                      requestVolumeChange(nextVol, { immediate: true, clampedNotice: opts?.clampedNotice })
+                    }
+                    onClose={() => setVolumePopoverOpen(false)}
                   />
                 )}
               </div>
@@ -3129,25 +3689,36 @@ export function DirectPlayer({
             <RefreshCw size={13} />
           </button>
 
-          <div className="direct-volume-box">
+          <div className="direct-volume-box" ref={volumeBoxRef}>
             <button
               className="direct-ctrl-btn"
-              onClick={onToggleMute}
-              title={muted ? '取消静音 (M)' : '静音 (M)'}
+              onClick={() => {
+                if ((padMode || tvMode) && autoplayAudioBlocked && !muted) {
+                  void unlockAutoplayAudio();
+                } else {
+                  onToggleMute();
+                }
+              }}
+              title={effectiveMutedUi ? '取消静音 (M)' : '静音 (M)'}
             >
-              {muted || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              {effectiveMutedUi || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
             </button>
             {canControlVolume && <input
               type="range"
-              className="direct-volume-slider"
+              className={isBoosted ? 'direct-volume-slider is-boosted' : 'direct-volume-slider'}
               min={0}
               max={1}
               step={0.05}
-              value={muted ? 0 : volume}
-              style={{ '--val': `${Math.round((muted ? 0 : volume) * 100)}%` } as React.CSSProperties}
-              title={`音量 ${Math.round((muted ? 0 : volume) * 100)}%（滚轮也可微调）`}
+              value={sliderVolume}
+              style={{ '--val': `${Math.round(sliderVolume * 100)}%` } as React.CSSProperties}
+              title={
+                isBoosted
+                  ? `音量 ${volumePercent}%（已增强，点击右侧百分比调节或滚轮微调）`
+                  : `音量 ${volumePercent}%（滚轮也可微调）`
+              }
               onChange={(e) => {
                 const next = Number(e.target.value);
+                if (next > 0) unblockAutoplayOnGesture();
                 commitVolumeSmooth(next);
                 if (next > 0 && muted) {
                   onToggleMute();
@@ -3159,6 +3730,38 @@ export function DirectPlayer({
               onTouchEnd={flushPendingVolumeCommit}
               onKeyUp={flushPendingVolumeCommit}
             />}
+            {canControlVolume && (
+              <button
+                type="button"
+                className={`direct-volume-boost-btn${isBoosted ? ' is-boosted' : ''}${volumePopoverOpen ? ' active' : ''}`}
+                aria-label={`音量 ${volumePercent}%，点击打开音量增强面板`}
+                aria-haspopup="dialog"
+                aria-expanded={volumePopoverOpen}
+                title={
+                  isBoosted
+                    ? `音量增强 ${volumePercent}%（点击调整或还原 100%）`
+                    : `当前音量 ${volumePercent}%（点击开启音量增强，最高 ${VOLUME_MAX_PERCENT}%）`
+                }
+                onClick={() => {
+                  setDmPanelOpen(false);
+                  setComposerOpen(false);
+                  setVolumePopoverOpen((open) => !open);
+                }}
+              >
+                {volumePercent}%
+              </button>
+            )}
+            {canControlVolume && volumePopoverOpen && (
+              <VolumeBoostPopover
+                volume={volume}
+                muted={effectiveMutedUi}
+                padMode={padMode}
+                onSelectVolume={(nextVol, opts) =>
+                  requestVolumeChange(nextVol, { immediate: true, clampedNotice: opts?.clampedNotice })
+                }
+                onClose={() => setVolumePopoverOpen(false)}
+              />
+            )}
           </div>
         </div>
 
@@ -3314,6 +3917,15 @@ export function DirectPlayer({
         </>
         )}
       </div>}
+
+      {!touchLocked && !compactDock && !volumeScopeChanged && canControlVolume && pendingBoostConfirm && (
+        <VolumeBoostConfirmDialog
+          targetVolume={pendingBoostConfirm.targetVolume}
+          clampedNotice={pendingBoostConfirm.clampedNotice}
+          onConfirm={handleConfirmBoost}
+          onCancel={() => setPendingBoostConfirm(null)}
+        />
+      )}
     </div>
   );
 }

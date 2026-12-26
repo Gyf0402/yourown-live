@@ -767,6 +767,7 @@ test('P1-2 回归：小窗调音与普通模式 240ms 防抖严格隔离，退�
       '../player/huya-hevc-loader': {},
       './DanmakuOverlay': { DanmakuOverlay: () => null },
       './DanmakuSettingsPopover': { DanmakuSettingsPopover: () => null },
+      './VolumeBoostPopover': { VolumeBoostPopover: () => null, VolumeBoostConfirmDialog: () => null },
       './SuperChatPanel': { SuperChatPanel: () => null },
     },
     { window: fakeWindow, document: { querySelector: () => null, addEventListener: () => {}, removeEventListener: () => {} } }
@@ -797,6 +798,22 @@ test('P1-2 回归：小窗调音与普通模式 240ms 防抖严格隔离，退�
   });
   miniTree.props.onWheel({ deltaY: 100, preventDefault: () => {}, target: null });
   assert.deepEqual(miniCalls, [0.75]);
+
+  // Boosted volume in mini mode also writes immediately without leaking to persisted callback
+  const miniBoostTree = runRender({
+    slotIndex: 1,
+    platform: 'bilibili',
+    roomId: '100',
+    muted: false,
+    volume: 1.5,
+    miniMode: true,
+    reloadToken: 0,
+    onToggleMute: () => {},
+    onReload: () => {},
+    onChangeVolume: (v) => miniCalls.push(v),
+  });
+  miniBoostTree.props.onWheel({ deltaY: -100, preventDefault: () => {}, target: null });
+  assert.deepEqual(miniCalls, [0.75, 1.6]);
 
   // Immediately exit mini mode (<240ms) and advance timers -> persisted callback must NOT be called
   runRender({
@@ -844,7 +861,7 @@ test('P1-2 回归：小窗调音与普通模式 240ms 防抖严格隔离，退�
   });
   t.mock.timers.tick(500);
   assert.deepEqual(persistedCalls, []);
-  assert.deepEqual(miniCalls, [0.75]);
+  assert.deepEqual(miniCalls, [0.75, 1.6]);
 });
 
 test('P1-3 回归：副屏拔除后退出小窗，正常窗口快照重新校准回主屏可见区域', async () => {

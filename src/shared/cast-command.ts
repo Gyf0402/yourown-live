@@ -24,6 +24,7 @@ import {
   sanitizeLayoutRevision,
 } from './stage-layout';
 import { sanitizeLayoutPresetsRevision } from './layout-presets';
+import { clampVolume } from './volume';
 
 const VALID_AREAS = new Set<DanmakuArea>(['third', 'half', 'full']);
 const VALID_MODES = new Set<DanmakuMode>(['scroll', 'chat']);
@@ -165,7 +166,7 @@ export function applyCastRemoteCommandToSettings(
 
     case 'set-volume': {
       if (typeof cmd.volume !== 'number' || !Number.isFinite(cmd.volume)) return prev;
-      const vol = Math.max(0, Math.min(1, Math.round(cmd.volume * 100) / 100));
+      const vol = clampVolume(cmd.volume, 1);
       return {
         ...prev,
         panes: prev.panes.map((p) =>
@@ -1032,7 +1033,32 @@ export class VersionedStateAuthority {
       if (first) olderChannels.push(first.previous);
       if (edits.some((entry) => entry.revision > incomingRev && entry.forceTitle)) renamedIds.add(pane.channelId);
     }
-    const panes = reconcileLibraryPanes(mergedSettings.panes, olderChannels, channels, renamedIds);
+    const reconciledPanes = reconcileLibraryPanes(mergedSettings.panes, olderChannels, channels, renamedIds);
+    const panes = reconciledPanes.map((pane) => {
+      if (pane.volume === undefined) return pane;
+      const safeVolume = clampVolume(pane.volume, 1);
+      return Object.is(safeVolume, pane.volume) ? pane : { ...pane, volume: safeVolume };
+    });
+    if (Array.isArray(mergedSettings.layoutPresets)) {
+      let presetsChanged = false;
+      const clampedPresets = mergedSettings.layoutPresets.map((preset) => {
+        if (!preset || !Array.isArray(preset.slots)) return preset;
+        let slotsChanged = false;
+        const slots = preset.slots.map((slot) => {
+          if (!slot) return slot;
+          const safeVolume = clampVolume(slot.volume, 1);
+          if (Object.is(safeVolume, slot.volume)) return slot;
+          slotsChanged = true;
+          return { ...slot, volume: safeVolume };
+        });
+        if (!slotsChanged) return preset;
+        presetsChanged = true;
+        return { ...preset, slots };
+      });
+      if (presetsChanged) {
+        mergedSettings = { ...mergedSettings, layoutPresets: clampedPresets };
+      }
+    }
     if (!sameList(panes, mergedSettings.panes)) reconciledStale = true;
     this.revision += 1;
     if (

@@ -46,6 +46,7 @@ import {
   sanitizeStageDockOrder,
 } from '../shared/stage-layout';
 import { NORMAL_WINDOW_MIN_HEIGHT, NORMAL_WINDOW_MIN_WIDTH, createInitialMiniWindowState } from '../shared/mini-window';
+import { clampVolume } from '../shared/volume';
 import type {
   ActiveWatchPanePayload,
   AppSettings,
@@ -416,11 +417,16 @@ async function readPersistedState(): Promise<PersistedState | null> {
       maxReferencedSlot = Math.max(maxReferencedSlot, denseStageTotal - 1);
     }
     const paddedLen = Math.min(MAX_DESKTOP_PANE_SLOTS, Math.max(BASE_PANE_SLOTS, maxReferencedSlot + 1));
-    const panes: PaneSlot[] = Array.from({ length: paddedLen }, (_, idx) => ({
-      ...(defaults.panes[idx] ?? createEmptyPane(idx, idx !== 0)),
-      ...(rawPanes[idx] ?? {}),
-      slotIndex: idx,
-    }));
+    const panes: PaneSlot[] = Array.from({ length: paddedLen }, (_, idx) => {
+      const basePane = defaults.panes[idx] ?? createEmptyPane(idx, idx !== 0);
+      const rawPane = rawPanes[idx];
+      return {
+        ...basePane,
+        ...(rawPane ?? {}),
+        volume: clampVolume(rawPane?.volume, basePane.volume ?? 1),
+        slotIndex: idx,
+      };
+    });
     const rawStageMain = parsed.settings?.stageMainSlotIndex;
     const rawStageOrder = parsed.settings?.stageDockOrder;
     const cleanDockOrder = sanitizeStageDockOrder(

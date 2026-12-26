@@ -259,7 +259,7 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
 .pad-app .direct-ctrl-btn { background: rgba(18, 18, 23, 0.78); border: 0; }
 .pad-app .direct-ctrl-btn svg { width: 17px; height: 17px; }
 .pad-app .direct-controls-group button { margin: 1px; }
-.pad-app .direct-volume-box { min-height: 42px; }
+.pad-app .direct-volume-box { position: static; min-height: 42px; }
 .pad-app .direct-volume-slider, .pad-danmaku-sheet .dm-opacity-slider {
   height: var(--pad-touch);
   background-size: 100% 4px;
@@ -272,6 +272,50 @@ button.pad-icon-btn { width: var(--pad-touch); padding: 0; }
   height: 18px;
 }
 .pad-app .direct-volume-slider { touch-action: none; }
+.pad-app .direct-volume-boost-btn {
+  min-height: 36px;
+  height: 36px;
+  min-width: 48px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  background: rgba(18, 18, 23, 0.78);
+  font-size: 13px;
+}
+.pad-app .direct-volume-boost-btn.is-boosted {
+  background: rgba(245, 158, 11, 0.3);
+}
+.pad-app .dm-style-popover.player-popover.volume-boost-popover {
+  left: 9px;
+  bottom: calc(100% + 8px);
+  width: min(276px, calc(100cqw - 18px));
+  max-height: min(320px, calc(100cqh - 68px));
+  padding: 14px;
+  gap: 12px;
+}
+.pad-app .volume-boost-preset-btn,
+.pad-app .volume-boost-apply-btn,
+.pad-app .volume-boost-reset-btn {
+  min-height: 36px;
+  font-size: 13px;
+}
+.pad-app .volume-boost-input {
+  height: 36px !important;
+  font-size: 16px !important;
+}
+.volume-boost-confirm-card .confirm-btn {
+  min-height: 36px;
+}
+#pad-root ~ .volume-boost-confirm-backdrop .volume-boost-confirm-card,
+.pad-app .volume-boost-confirm-card {
+  background: #1a1b22;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f4f4f6;
+}
+#pad-root ~ .volume-boost-confirm-backdrop .confirm-btn,
+.pad-app .volume-boost-confirm-card .confirm-btn {
+  min-height: 40px;
+  font-size: 14px;
+}
 .pad-app .direct-player-root[data-pad-controls='closed'] .direct-controls-bar { opacity: 0; pointer-events: none; }
 .pad-app .direct-player-root[data-pad-controls='closed'] .direct-controls-bar > * { pointer-events: none; }
 .pad-app .direct-player-root[data-pad-controls='open'] .direct-controls-bar { opacity: 1; transform: none; }
