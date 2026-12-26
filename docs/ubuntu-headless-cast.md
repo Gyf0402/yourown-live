@@ -2,6 +2,8 @@
 
 本文档说明如何在 Ubuntu 24.04 服务器上以 Docker 方式部署 `YourOwn Live` 无头局域网直播网关（提供 `/tv`、`/pad`、`/remote` 与独立端口管理后台 `/admin`）。
 
+请在 x86_64 服务器上安装 Docker 和 Docker Compose，下载 [v0.1.26 源码](https://github.com/Gyf0402/yourown-live/archive/refs/tags/v0.1.26.tar.gz) 并解压。在包含 `docker-compose.yml` 的目录中执行部署命令。首次使用且无需迁移桌面数据时，先运行 `sudo install -d -m 0700 -o 10001 -g 10001 /srv/yourown-live-data` 创建数据目录，随后直接按第 4 节启动。
+
 > 下文示例中的 `192.168.1.100`、`192.168.1.0/24`、`/srv/yourown-live-data` 与 `<your-server>` 均为示例占位值，请按实际局域网环境替换。
 
 ## 1. 安全边界与数据卷说明
@@ -39,7 +41,7 @@ sudo chmod 0600 /srv/yourown-live-data/livehub-*.json
 
 ## 3. 平台登录态（Cookie）迁移说明
 
-在桌面端「设置中心 → 账号管理 → 导出平台 Cookie」导出 JSON（由主进程原生对话框以 `0600` 原子写入，原始值不经渲染进程），然后二选一导入：
+在桌面端「设置中心 → 备份与恢复 → 导出平台 Cookie」导出 JSON。文件含明文登录凭据，请勿分享。导入会整组替换对应平台的 Cookie，请选择以下任一方式导入。
 
 1. **启动导入文件**：放入 `/srv/yourown-live-data/import-auth-cookies.json`（权限 `0600`，属主 `10001:10001`），容器启动导入成功后会自动删除源文件，失败会保留并写日志。
 2. **管理后台导入**：登录 `http://<SERVER_LAN_IP>:19528/admin` 上传（鉴权后单独放开 2 MiB 上限，超限返回 `413`）。
