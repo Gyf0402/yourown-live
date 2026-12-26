@@ -714,10 +714,11 @@ button.danmaku-chat-row:focus-visible {
 }
 
 .direct-volume-box {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding-right: 6px;
+  gap: 5px;
+  padding-right: 4px;
 }
 
 /* Custom range sliders (--val is set inline as a percentage) */
@@ -734,6 +735,70 @@ button.danmaku-chat-row:focus-visible {
 .direct-volume-slider {
   width: 76px;
   background: linear-gradient(90deg, #fff 0 var(--val, 50%), rgba(255, 255, 255, 0.24) var(--val, 50%) 100%);
+}
+
+.direct-volume-slider.is-boosted {
+  background: linear-gradient(90deg, #f5b544 0 var(--val, 100%), rgba(245, 181, 68, 0.28) var(--val, 100%) 100%);
+}
+
+.direct-volume-slider.is-boosted::-webkit-slider-thumb {
+  background: #ffe09e;
+  box-shadow:
+    0 0 0 1px rgba(217, 119, 6, 0.55),
+    0 1px 4px rgba(245, 158, 11, 0.5);
+}
+
+.direct-volume-boost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  min-width: 38px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    transform var(--dur-fast) ease;
+}
+
+.direct-volume-boost-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.26);
+  color: #fff;
+}
+
+.direct-volume-boost-btn:active {
+  transform: scale(0.95);
+}
+
+.direct-volume-boost-btn.active {
+  background: rgba(139, 136, 255, 0.24);
+  border-color: rgba(160, 158, 255, 0.52);
+  color: #e4e3ff;
+}
+
+.direct-volume-boost-btn.is-boosted {
+  color: #ffd57a;
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 181, 68, 0.5);
+}
+
+.direct-volume-boost-btn.is-boosted:hover,
+.direct-volume-boost-btn.is-boosted.active {
+  color: #fff2cc;
+  background: rgba(245, 158, 11, 0.36);
+  border-color: rgba(251, 191, 36, 0.72);
 }
 
 .dm-opacity-slider {

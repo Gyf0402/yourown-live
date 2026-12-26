@@ -998,3 +998,262 @@ html[data-theme='dark'] .update-channel-btn.active {
 .confirm-btn.danger:focus-visible {
   box-shadow: 0 0 0 3px var(--danger-soft);
 }
+
+/* ---------------------------------------------------------------------------
+ * Volume Boost popover & cross-100% confirmation dialog
+ * ------------------------------------------------------------------------ */
+.dm-style-popover.player-popover.volume-boost-popover {
+  bottom: calc(100% + 12px);
+  left: -52px;
+  right: auto;
+  width: min(236px, calc(100cqw - 16px));
+  max-height: min(360px, calc(100cqh - 72px));
+  gap: 10px;
+  padding: 12px;
+  transform-origin: bottom left;
+}
+
+@container pane (max-width: 340px) {
+  .dm-style-popover.player-popover.volume-boost-popover {
+    left: -62px;
+    width: min(224px, calc(100cqw - 12px));
+  }
+}
+
+.volume-boost-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.volume-boost-title-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.volume-boost-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.volume-boost-current {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
+.volume-boost-current.is-boosted {
+  color: #f5b544;
+}
+
+.volume-boost-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+
+.volume-boost-reset-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: var(--text-1);
+}
+
+.volume-boost-presets {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  background: var(--bg-track);
+}
+
+.volume-boost-preset-btn {
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+
+.volume-boost-preset-btn:hover {
+  color: var(--text-1);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.volume-boost-preset-btn.active {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.volume-boost-preset-btn.is-boost-preset.active {
+  color: #ffe3a3;
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(245, 181, 68, 0.56);
+}
+
+.volume-boost-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.volume-boost-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.volume-boost-input {
+  width: 100%;
+  height: 28px !important;
+  padding: 0 22px 0 9px !important;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  color: var(--text-1);
+  font-size: 12px !important;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  user-select: text;
+}
+
+.volume-boost-input:focus {
+  border-color: rgba(245, 181, 68, 0.65);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.volume-boost-input::-webkit-inner-spin-button,
+.volume-boost-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.volume-boost-unit {
+  position: absolute;
+  right: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+.volume-boost-apply-btn {
+  height: 28px;
+  padding: 0 11px;
+  flex-shrink: 0;
+  border: 1px solid rgba(245, 181, 68, 0.35);
+  border-radius: var(--r-sm);
+  background: rgba(245, 158, 11, 0.2);
+  color: #ffe09e;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+
+.volume-boost-apply-btn:hover {
+  background: rgba(245, 158, 11, 0.36);
+  border-color: rgba(251, 191, 36, 0.65);
+  color: #fff;
+}
+
+.volume-boost-feedback {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.volume-boost-feedback.is-error {
+  color: #ff8080;
+}
+
+.volume-boost-feedback.is-hint {
+  color: #f5b544;
+}
+
+.volume-boost-footnote {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.volume-boost-footnote.is-boosted {
+  color: rgba(245, 181, 68, 0.88);
+}
+
+.modal-backdrop.confirm-backdrop.volume-boost-confirm-backdrop {
+  z-index: 10000;
+}
+
+.modal-card.confirm-card.volume-boost-confirm-card {
+  width: min(360px, 100%);
+}
+
+.volume-boost-confirm-icon {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.volume-boost-confirm-clamped {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--warning);
+}
+
+.confirm-btn.primary.volume-boost-confirm-btn {
+  color: #fff;
+  background: #d97706;
+}
+
+.confirm-btn.primary.volume-boost-confirm-btn:hover {
+  background: #b45309;
+  filter: none;
+}
+
+.confirm-btn.primary.volume-boost-confirm-btn:focus-visible {
+  box-shadow: 0 0 0 3px var(--warning-soft);
+}
+
+/* Fullscreen portal fallback: force crisp dark surface when inside dark player fullscreen */
+:fullscreen .volume-boost-confirm-card {
+  --bg-surface: #1c1c21;
+  --bg-track: rgba(255, 255, 255, 0.1);
+  --bg-active: rgba(255, 255, 255, 0.16);
+  --border: rgba(255, 255, 255, 0.14);
+  --text-1: #f4f4f6;
+  --text-2: #b4b4bd;
+  --warning: #f5b544;
+  --warning-soft: rgba(245, 181, 68, 0.16);
+}

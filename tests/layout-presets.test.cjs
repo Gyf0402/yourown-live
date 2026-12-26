@@ -285,7 +285,7 @@ test('损坏分组和无效槽位独立降级，限制长度并修正导播台�
   const partial = {
     ...base, splitRatios: { row: 120, col: 2 },
     slots: [
-      { ...slot, url: 'file:///bad', volume: 5 },
+      { ...slot, url: 'file:///bad', volume: 9 },
       { ...slot, roomId: 'bad rid', url: 'bad url' },
       { ...web, title: web.name, webZoom: 99, webUserAgentMode: 'invalid' },
     ],
@@ -313,7 +313,8 @@ test('损坏分组和无效槽位独立降级，限制长度并修正导播台�
   assert.equal(cleaned.muted, false);
   assert.deepEqual(normal.splitRatios, { col: 20, row: 80 });
   assert.equal(normal.slots[0].url, b.url);
-  assert.equal(normal.slots[0].volume, 1);
+  assert.equal(normal.slots[0].volume, 2);
+  assert.equal(sanitizeLayoutPresets([{ ...base, slots: [{ ...slot, volume: 1.75 }] }])[0].slots[0].volume, 1.75);
   assert.equal(normal.slots[1], null);
   assert.equal(normal.slots[2].webZoom, 1.5);
   assert.equal(normal.slots[2].webUserAgentMode, undefined);
@@ -1139,6 +1140,7 @@ test('PR#24 回归1b：DirectPlayer 同房恢复导航代次变化不销毁重�
       '../player/huya-hevc-loader': { createHuyaHevcLoader: () => {} },
       './DanmakuOverlay': { DanmakuOverlay: () => null },
       './DanmakuSettingsPopover': { DanmakuSettingsPopover: () => null },
+      './VolumeBoostPopover': { VolumeBoostPopover: () => null, VolumeBoostConfirmDialog: () => null },
       './SuperChatPanel': { SuperChatPanel: () => null },
     },
     {
@@ -1403,6 +1405,7 @@ test('PR#24 回归3：调音后立即恢复分组，待提交计时器被取消�
       '../player/huya-hevc-loader': {},
       './DanmakuOverlay': { DanmakuOverlay: () => null },
       './DanmakuSettingsPopover': { DanmakuSettingsPopover: () => null },
+      './VolumeBoostPopover': { VolumeBoostPopover: () => null, VolumeBoostConfirmDialog: () => null },
       './SuperChatPanel': { SuperChatPanel: () => null },
     },
     {

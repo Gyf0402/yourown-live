@@ -24,6 +24,7 @@ import {
   sanitizeStageDockOrder,
   syncStageDockOrder,
 } from './stage-layout';
+import { clampVolume } from './volume';
 import type {
   AppSettings, Channel, CustomLayoutNode, LayoutMode, LayoutPreset, LayoutPresetSlot, LiveRoomStatus, PaneSlot, PlatformId, SplitRatios,
 } from './types';
@@ -205,7 +206,7 @@ function sanitizeSlot(raw: unknown, index: number): LayoutPresetSlot | null {
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : target.roomId,
     mode: raw.mode === 'full' ? 'full' : 'pure',
     muted: typeof raw.muted === 'boolean' ? raw.muted : index !== 0,
-    volume: clamp(raw.volume, 0, 1, 1),
+    volume: clampVolume(raw.volume, 1),
     fitMode: raw.fitMode === 'cover' ? 'cover' : 'contain',
     danmakuEnabled: typeof raw.danmakuEnabled === 'boolean' ? raw.danmakuEnabled : undefined,
     webZoom: web ? normalizeWebZoom(zoom) : undefined,
@@ -658,7 +659,7 @@ export function buildLayoutPresetPlan({
     const { channelId, url, platform, title } = target;
     const { mode, muted, volume, fitMode, danmakuEnabled, webZoom, webUserAgentMode } = slot;
     const pane: PaneSlot = {
-      slotIndex, channelId, url, platform, title, mode, muted, volume, fitMode, danmakuEnabled, webZoom, webUserAgentMode,
+      slotIndex, channelId, url, platform, title, mode, muted, volume: clampVolume(volume, 1), fitMode, danmakuEnabled, webZoom, webUserAgentMode,
     };
     const keepSignedXhsUrl = target.platform === 'xiaohongshu' && previous &&
       previous.roomId.toLowerCase() === target.roomId.toLowerCase() &&
