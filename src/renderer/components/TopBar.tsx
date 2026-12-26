@@ -60,6 +60,10 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onChangeLayout: (layout: LayoutMode) => void;
   onChangeStageDockCount: (delta: -1 | 1) => void;
+  stageMultiscreenEnabled?: boolean;
+  stageMultiscreenVisible?: boolean;
+  onToggleStageMultiscreen?: () => void;
+  onFocusStageDock?: () => void;
   globalPaused: boolean;
   canToggleGlobalPause?: boolean;
   onToggleGlobalPause: () => void;
@@ -138,6 +142,10 @@ export function TopBar({
   onToggleSidebar,
   onChangeLayout,
   onChangeStageDockCount,
+  stageMultiscreenEnabled = false,
+  stageMultiscreenVisible = false,
+  onToggleStageMultiscreen,
+  onFocusStageDock,
   globalPaused,
   canToggleGlobalPause = false,
   onToggleGlobalPause,
@@ -261,27 +269,58 @@ export function TopBar({
           onOpenChange={(open) => setPopover(open ? 'presets' : null)}
         />
         {settings.layout === 'stage' && (
-          <div className="stage-dock-stepper" role="group" aria-label="副屏数量">
-            <button
-              type="button"
-              className="layout-pill"
-              disabled={dockCount <= MIN_STAGE_DOCK_SLOTS}
-              onClick={() => onChangeStageDockCount(-1)}
-              aria-label="减少副屏"
-            >
-              −
-            </button>
-            <span aria-live="polite">1+{dockCount}</span>
-            <button
-              type="button"
-              className="layout-pill"
-              disabled={dockCount >= MAX_STAGE_DOCK_SLOTS}
-              onClick={() => onChangeStageDockCount(1)}
-              aria-label="增加副屏"
-            >
-              +
-            </button>
-          </div>
+          <>
+            <div className="stage-dock-stepper" role="group" aria-label="副屏数量">
+              <button
+                type="button"
+                className="layout-pill"
+                disabled={dockCount <= MIN_STAGE_DOCK_SLOTS}
+                onClick={() => onChangeStageDockCount(-1)}
+                aria-label="减少副屏"
+              >
+                −
+              </button>
+              <span aria-live="polite">1+{dockCount}</span>
+              <button
+                type="button"
+                className="layout-pill"
+                disabled={dockCount >= MAX_STAGE_DOCK_SLOTS}
+                onClick={() => onChangeStageDockCount(1)}
+                aria-label="增加副屏"
+              >
+                +
+              </button>
+            </div>
+            {onToggleStageMultiscreen && (
+              <div className="stage-multiscreen-controls" role="group" aria-label="多屏导播协作">
+                <button
+                  type="button"
+                  className={`layout-pill stage-multiscreen-btn ${stageMultiscreenEnabled ? 'active' : ''}`}
+                  onClick={onToggleStageMultiscreen}
+                  aria-pressed={stageMultiscreenEnabled}
+                  data-tip={
+                    stageMultiscreenEnabled
+                      ? '关闭副屏导播窗并无损收回至单窗'
+                      : '开启多屏协作：在副显示器弹出独立导播监看窗'
+                  }
+                >
+                  <Monitor size={13} />
+                  <span>{stageMultiscreenEnabled ? '收回单窗' : '多屏监看'}</span>
+                </button>
+                {stageMultiscreenEnabled && stageMultiscreenVisible && onFocusStageDock && (
+                  <button
+                    type="button"
+                    className="layout-pill stage-multiscreen-focus-btn"
+                    onClick={onFocusStageDock}
+                    data-tip="聚焦副屏导播监看窗"
+                    aria-label="聚焦副屏导播监看窗"
+                  >
+                    <PictureInPicture2 size={13} />
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         )}
         {settings.layout === 'custom' && (
           <div className="custom-layout-toolbar" role="group" aria-label="自定义布局操作">

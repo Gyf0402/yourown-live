@@ -73,8 +73,10 @@ interface SidebarProps {
   onRenameGroup: (oldName: string, newName: string) => void;
   onRestoreDefaultGroups: () => void;
   onOpenChannel: (channel: Channel) => void;
-  onChannelDragStart?: (channel: Channel) => void;
-  onChannelDragEnd?: () => void;
+  isStageLayout?: boolean;
+  onAppendToStageDock?: (channel: Channel) => void;
+  onChannelDragStart?: (channel: Channel, dragId: string) => void;
+  onChannelDragEnd?: (dragId?: string) => void;
   onLoginPlatform: (platform: PlatformId) => void;
   onOpenWatchStats: () => void;
   onOpenLoginModal: () => void;
@@ -133,6 +135,8 @@ export function Sidebar({
   onRenameGroup,
   onRestoreDefaultGroups,
   onOpenChannel,
+  isStageLayout = false,
+  onAppendToStageDock,
   onChannelDragStart,
   onChannelDragEnd,
   onLoginPlatform,
@@ -857,14 +861,18 @@ export function Sidebar({
                 draggable={!isEditing}
                 onDragStart={(e) => {
                   if (isEditing) return;
+                  const dragId =
+                    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                      ? crypto.randomUUID()
+                      : `drag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
                   e.dataTransfer.setData(
                     'application/x-livehub-channel',
-                    JSON.stringify(channel)
+                    JSON.stringify({ version: 1, dragId })
                   );
-                  e.dataTransfer.setData('text/plain', channel.id);
+                  e.dataTransfer.setData('text/plain', `livehub-channel:${dragId}`);
                   e.dataTransfer.effectAllowed = 'copyMove';
                   setDraggingId(channel.id);
-                  onChannelDragStart?.(channel);
+                  onChannelDragStart?.(channel, dragId);
                 }}
                 onDragOver={(e) => {
                   if (!draggingId || draggingId === channel.id) return;
@@ -1060,6 +1068,15 @@ export function Sidebar({
                       >
                         <Play size={12} />
                       </button>
+                      {isStageLayout && onAppendToStageDock && (
+                        <button
+                          className="mini-btn"
+                          title="加入导播台副屏"
+                          onClick={() => onAppendToStageDock(channel)}
+                        >
+                          <Plus size={12} />
+                        </button>
+                      )}
                       <button
                         className="mini-btn"
                         title="修改备注"

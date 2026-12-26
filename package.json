@@ -12,6 +12,7 @@
     "test": "tsc -p tsconfig.electron.json && node scripts/build-native.mjs --sync-only && node scripts/runtime-compat.mjs && node --test tests/*.test.cjs",
     "test:rust": "cargo test --manifest-path crates/livehub-core/Cargo.toml --locked --features napi/noop,napi-derive/noop",
     "test:playback": "node tests/desktop-playback.cjs",
+    "test:multiscreen": "node tests/desktop-multiscreen.cjs",
     "start": "pnpm build && electron .",
     "dist:win": "pnpm build && electron-builder --win --x64 --publish never",
     "dist:mac": "node scripts/build-native.mjs --mac-arm64 && pnpm build && electron-builder --mac --arm64 --publish never",

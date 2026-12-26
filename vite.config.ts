@@ -18,6 +18,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: path.resolve(__dirname, 'index.html'),
+        stageDock: path.resolve(__dirname, 'stage-dock.html'),
         tv: path.resolve(__dirname, 'tv.html'),
         remote: path.resolve(__dirname, 'remote.html'),
         pad: path.resolve(__dirname, 'pad.html'),

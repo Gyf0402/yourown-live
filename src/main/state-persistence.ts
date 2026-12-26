@@ -1,7 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { BASE_PANE_SLOTS } from '../shared/stage-layout';
+import { getMaxCustomLayoutSlot, sanitizeCustomLayout } from '../shared/custom-layout';
+import {
+  BASE_PANE_SLOTS,
+  LEGACY_EXTENDED_PANE_SLOTS,
+  MAX_DESKTOP_PANE_SLOTS,
+} from '../shared/pane-limits';
 import type { AppSettings, MiniWindowBounds, PersistedState, WindowBounds } from '../shared/types';
+
+export const PRE_EXTENDED_LAYOUT_BACKUP_NAME = 'livehub-state.pre-extended-layout.bak.json';
+export const PRE_MULTISCREEN_BACKUP_NAME = 'livehub-state.pre-multiscreen.bak.json';
 
 const VALID_CHANNEL_PLATFORMS = new Set(['huya', 'douyu', 'bilibili', 'douyin', 'xiaohongshu', 'web']);
 
@@ -45,6 +53,80 @@ function hasExtendedLayoutPreset(presets: AppSettings['layoutPresets'] | undefin
   });
 }
 
+function hasMultiscreenSlotOverflow(settings: Partial<AppSettings>): boolean {
+  if (Array.isArray(settings.panes) && settings.panes.length > LEGACY_EXTENDED_PANE_SLOTS) {
+    return true;
+  }
+  if (
+    typeof settings.stageDockCount === 'number' &&
+    settings.stageDockCount > LEGACY_EXTENDED_PANE_SLOTS - 1
+  ) {
+    return true;
+  }
+  if (
+    typeof settings.stageMainSlotIndex === 'number' &&
+    settings.stageMainSlotIndex >= LEGACY_EXTENDED_PANE_SLOTS
+  ) {
+    return true;
+  }
+  if (Array.isArray(settings.stageDockOrder)) {
+    if (settings.stageDockOrder.length > LEGACY_EXTENDED_PANE_SLOTS - 1) return true;
+    if (
+      settings.stageDockOrder.some(
+        (slot) => typeof slot === 'number' && slot >= LEGACY_EXTENDED_PANE_SLOTS
+      )
+    ) {
+      return true;
+    }
+  }
+  if (settings.customLayout) {
+    const customTree = sanitizeCustomLayout(settings.customLayout, MAX_DESKTOP_PANE_SLOTS);
+    if (customTree && getMaxCustomLayoutSlot(customTree) >= LEGACY_EXTENDED_PANE_SLOTS) {
+      return true;
+    }
+  }
+  if (Array.isArray(settings.layoutPresets)) {
+    for (const preset of settings.layoutPresets) {
+      if (!isPlainObject(preset)) continue;
+      if (Array.isArray(preset.slots) && preset.slots.length > LEGACY_EXTENDED_PANE_SLOTS) return true;
+      if (
+        typeof preset.stageDockCount === 'number' &&
+        preset.stageDockCount > LEGACY_EXTENDED_PANE_SLOTS - 1
+      ) {
+        return true;
+      }
+      if (
+        typeof preset.stageMainSlotIndex === 'number' &&
+        preset.stageMainSlotIndex >= LEGACY_EXTENDED_PANE_SLOTS
+      ) {
+        return true;
+      }
+      if (Array.isArray(preset.stageDockOrder)) {
+        if (preset.stageDockOrder.length > LEGACY_EXTENDED_PANE_SLOTS - 1) return true;
+        if (
+          preset.stageDockOrder.some(
+            (slot) => typeof slot === 'number' && slot >= LEGACY_EXTENDED_PANE_SLOTS
+          )
+        ) {
+          return true;
+        }
+      }
+      if (preset.customLayout) {
+        const tree = sanitizeCustomLayout(preset.customLayout, MAX_DESKTOP_PANE_SLOTS);
+        if (tree && getMaxCustomLayoutSlot(tree) >= LEGACY_EXTENDED_PANE_SLOTS) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isMultiscreenLayoutSettings(
+  settings: Partial<AppSettings> | undefined | null
+): boolean {
+  if (!settings || !Array.isArray(settings.panes)) return false;
+  return hasMultiscreenSlotOverflow(settings);
+}
+
 export function isExtendedLayoutSettings(
   settings: Partial<AppSettings> | undefined | null
 ): boolean {
@@ -77,36 +159,56 @@ function isDecodablePaneEntry(value: unknown): boolean {
 }
 
 /**
+ * Tolerant check matching `main.ts` / `VersionedStateAuthority`'s actual recovery behavior:
+ * a legacy 4-slot or <=24-slot state file with one malformed optional field inside a pane/channel
+ * is still largely recoverable on load and MUST be backed up before writing `> 24`-slot states.
+ */
+function hasRecoverablePaneArray(
+  parsed: unknown,
+  minPanes: number,
+  maxPanes: number
+): parsed is { channels?: unknown; settings: Partial<AppSettings> & { panes: unknown[] } } {
+  if (!isPlainObject(parsed)) return false;
+  if (!isPlainObject(parsed.settings)) return false;
+  const settings = parsed.settings as Partial<AppSettings>;
+  if (!Array.isArray(settings.panes)) return false;
+  if (settings.panes.length < minPanes || settings.panes.length > maxPanes) return false;
+  // Require at least one valid pane entry (object or null slot placeholder)
+  return settings.panes.some((entry) => entry === null || isPlainObject(entry));
+}
+
+/**
  * Checks whether a persisted state payload can be decoded by v0.1.24 / origin/main without throwing
  * and retains 4 recoverable panes (covering all 6 legacy layouts including `1+2`, legacy files with
  * cross-version leftover fields like `stageDockOrder` or extended `layoutPresets`, and non-custom
  * fallback layouts).
  */
 function isRecoverableLegacy4SlotState(parsed: unknown): boolean {
-  if (!isPlainObject(parsed)) return false;
+  if (!hasRecoverablePaneArray(parsed, BASE_PANE_SLOTS, BASE_PANE_SLOTS)) return false;
   if (
     parsed.channels !== undefined &&
     (!Array.isArray(parsed.channels) || !parsed.channels.every(isDecodableChannelRecord))
   ) {
     return false;
   }
-  if (!isPlainObject(parsed.settings)) return false;
-  const settings = parsed.settings as Partial<AppSettings>;
-  if (
-    !Array.isArray(settings.panes) ||
-    settings.panes.length !== BASE_PANE_SLOTS ||
-    !settings.panes.every(isDecodablePaneEntry)
-  ) {
-    return false;
-  }
+  const settings = parsed.settings;
+  if (!settings.panes.every(isDecodablePaneEntry)) return false;
   if (settings.layout === 'custom') return false;
   if (settings.layout !== undefined && typeof settings.layout !== 'string') return false;
   return true;
 }
 
+function isRecoverablePreMultiscreenState(parsed: unknown): boolean {
+  if (!hasRecoverablePaneArray(parsed, 1, LEGACY_EXTENDED_PANE_SLOTS)) return false;
+  const settings = parsed.settings;
+  return !hasMultiscreenSlotOverflow(settings);
+}
+
 async function inspectExistingBackup(
   fileOps: Pick<typeof fs, 'access' | 'readFile'>,
-  backupFile: string
+  backupFile: string,
+  validator: (parsed: unknown) => boolean,
+  label: string
 ): Promise<{ status: 'valid' } | { status: 'missing' } | { status: 'error'; error: unknown }> {
   try {
     await fileOps.access(backupFile);
@@ -129,21 +231,45 @@ async function inspectExistingBackup(
 
   try {
     const parsed = JSON.parse(typeof rawData === 'string' ? rawData : rawData.toString('utf-8')) as unknown;
-    if (isRecoverableLegacy4SlotState(parsed)) {
+    if (validator(parsed)) {
       return { status: 'valid' };
     }
     return {
       status: 'error',
-      error: new Error('已存在的扩展布局前备份文件无效，已阻止覆盖原状态'),
+      error: new Error(`已存在的${label}备份文件无效，已阻止覆盖原状态`),
     };
   } catch (err) {
     return {
       status: 'error',
       error: err instanceof Error
-        ? new Error(`已存在的扩展布局前备份文件无法解析：${err.message}`)
-        : new Error('已存在的扩展布局前备份文件无法解析'),
+        ? new Error(`已存在的${label}备份文件无法解析：${err.message}`)
+        : new Error(`已存在的${label}备份文件无法解析`),
     };
   }
+}
+
+async function ensureAtomicBackup(
+  fileOps: Pick<typeof fs, 'access' | 'readFile' | 'writeFile' | 'rename'>,
+  backupFile: string,
+  existingRaw: Buffer | string,
+  validator: (parsed: unknown) => boolean,
+  label: string
+): Promise<void> {
+  const backupCheck = await inspectExistingBackup(fileOps, backupFile, validator, label);
+  if (backupCheck.status === 'valid') {
+    return;
+  }
+  if (backupCheck.status === 'error') {
+    throw backupCheck.error;
+  }
+
+  const backupTmp = `${backupFile}.tmp`;
+  if (typeof existingRaw === 'string') {
+    await fileOps.writeFile(backupTmp, existingRaw, 'utf-8');
+  } else {
+    await fileOps.writeFile(backupTmp, existingRaw);
+  }
+  await fileOps.rename(backupTmp, backupFile);
 }
 
 export interface StatePersistenceOptions {
@@ -163,7 +289,9 @@ export function createPreExtendedLayoutBackupHook(
   fileOps: Pick<typeof fs, 'access' | 'readFile' | 'writeFile' | 'rename'> = fs
 ): (filePath: string, snapshot: PersistedState) => Promise<void> {
   return async (stateFile: string, snapshot: PersistedState): Promise<void> => {
-    if (!isExtendedLayoutSettings(snapshot.settings)) return;
+    const needsExtendedBackup = isExtendedLayoutSettings(snapshot.settings);
+    const needsMultiscreenBackup = isMultiscreenLayoutSettings(snapshot.settings);
+    if (!needsExtendedBackup && !needsMultiscreenBackup) return;
 
     let existingRaw: Buffer | string;
     try {
@@ -173,34 +301,34 @@ export function createPreExtendedLayoutBackupHook(
         // First save with no existing state file: nothing to back up.
         return;
       }
-      // Never overwrite the original state before confirming whether a legacy backup is needed.
+      // Never overwrite the original state before confirming whether a compatibility backup is needed.
       throw err;
     }
 
     const existingText = typeof existingRaw === 'string' ? existingRaw : existingRaw.toString('utf-8');
     const existing = JSON.parse(existingText) as unknown;
 
-    if (!isRecoverableLegacy4SlotState(existing)) {
-      // On-disk state is already extended (e.g. >4 panes or custom layout): no legacy 4-slot file is being overwritten.
-      return;
+    if (needsExtendedBackup && isRecoverableLegacy4SlotState(existing)) {
+      const backupFile = path.join(path.dirname(stateFile), PRE_EXTENDED_LAYOUT_BACKUP_NAME);
+      await ensureAtomicBackup(
+        fileOps,
+        backupFile,
+        existingRaw,
+        isRecoverableLegacy4SlotState,
+        '扩展布局前'
+      );
     }
 
-    const backupFile = path.join(path.dirname(stateFile), 'livehub-state.pre-extended-layout.bak.json');
-    const backupCheck = await inspectExistingBackup(fileOps, backupFile);
-    if (backupCheck.status === 'valid') {
-      return;
+    if (needsMultiscreenBackup && isRecoverablePreMultiscreenState(existing)) {
+      const backupFile = path.join(path.dirname(stateFile), PRE_MULTISCREEN_BACKUP_NAME);
+      await ensureAtomicBackup(
+        fileOps,
+        backupFile,
+        existingRaw,
+        isRecoverablePreMultiscreenState,
+        '多屏扩容前'
+      );
     }
-    if (backupCheck.status === 'error') {
-      throw backupCheck.error;
-    }
-
-    const backupTmp = `${backupFile}.tmp`;
-    if (typeof existingRaw === 'string') {
-      await fileOps.writeFile(backupTmp, existingRaw, 'utf-8');
-    } else {
-      await fileOps.writeFile(backupTmp, existingRaw);
-    }
-    await fileOps.rename(backupTmp, backupFile);
   };
 }
 

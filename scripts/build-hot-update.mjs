@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import archive from '../dist-electron/main/hot-update-archive.js';
 import store from '../dist-electron/main/hot-update-store.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+for (const required of ['dist/index.html', 'dist/stage-dock.html', 'dist-electron/main/preload.js', 'dist-electron/main/stage-dock-preload.js']) {
+  await access(path.join(root, required));
+}
 const compat = JSON.parse(await readFile(path.join(root, 'dist-electron/runtime-compat.json'), 'utf8'));
 const { schemaVersion, baseVersion: version, electronMajor, mainDepsHash, nativeCoreHash } = compat;
 // 这是首次包含热更新引导器的基座。发布时可显式提高最低版本。
@@ -18,6 +21,7 @@ const metadata = {
   schemaVersion, version, releaseTag: `v${version}`, builtAt: new Date().toISOString(),
   minBaseVersion, electronMajor, nativeCoreHash, mainDepsHash,
   requireFullUpdate: process.env.HOT_UPDATE_REQUIRE_FULL_UPDATE === '1',
+  stageMultiscreen: true,
   entry: store.HOT_UPDATE_ENTRY,
 };
 const name = `YourOwn-Live-${version}-hot-update.tar.gz`;

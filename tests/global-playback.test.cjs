@@ -699,6 +699,11 @@ function loadLivePaneModule(replacements = {}, globals = {}) {
   });
   const scopedRequire = (id) => {
     if (Object.hasOwn(replacements, id)) return replacements[id];
+    if (id === '../playback/usePlaybackLease') {
+      return {
+        usePlaybackLease: () => ({ leaseId: null, granted: true, waiting: false, blockedReason: null }),
+      };
+    }
     if (id.startsWith('../shared/') || id.startsWith('../../shared/')) {
       return require(path.join(repoRoot, 'dist-electron', 'shared', `${path.basename(id)}.js`));
     }

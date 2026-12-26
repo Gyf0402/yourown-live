@@ -204,6 +204,8 @@ interface DirectPlayerProps {
   streamCodec?: 'avc' | 'hevc' | 'av1';
   onPadControlsChange?: (visible: boolean) => void;
   compactDock?: boolean;
+  /** Lightweight preview mode for high-density StageDock tiles (no danmaku/SC/controls/window.livehub). */
+  previewMode?: boolean;
   muted: boolean;
   volume?: number;
   volumeNormalize?: boolean;
@@ -311,6 +313,7 @@ export function DirectPlayer({
   streamCodec,
   onPadControlsChange,
   compactDock = false,
+  previewMode = false,
   muted,
   volume: controlledVolume = 1,
   volumeNormalize = false,
@@ -399,7 +402,8 @@ export function DirectPlayer({
   const [controlsIdle, setControlsIdle] = useState(false);
   const [liveBadge, setLiveBadge] = useState<string>('FLV');
   const [videoReady, setVideoReady] = useState(false);
-  const delaySeconds = tvMode ? 0 : getRoomPlaybackDelaySeconds(playbackDelaySeconds);
+  const effectiveCompactDock = compactDock || previewMode;
+  const delaySeconds = tvMode || previewMode ? 0 : getRoomPlaybackDelaySeconds(playbackDelaySeconds);
   const [delayStatus, setDelayStatus] = useState<string | null>(null);
   const delayIsBuffering = delaySeconds > 0 && delayStatus !== null;
   const [isDelayPlaybackHeld, setIsDelayPlaybackHeld] = useState(false);
@@ -419,7 +423,7 @@ export function DirectPlayer({
   const chatPositionRoomKey = positionRoomKey ?? danmakuDeliveryRoomKey ?? chatPositionFallback;
   const chatPositionAliasKey = positionRoomAliasKey ??
     (chatPositionFallback !== chatPositionRoomKey ? chatPositionFallback : undefined);
-  const sendDanmakuFn = onSendDanmaku ?? window.livehub?.sendDanmaku;
+  const sendDanmakuFn = previewMode ? undefined : (onSendDanmaku ?? window.livehub?.sendDanmaku);
   const loginHint = '请在电脑端登录该平台后即可在平板直连发弹幕';
   const blankProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const blankFrameStreakRef = useRef(0);
@@ -882,7 +886,7 @@ export function DirectPlayer({
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL('image/png');
-      const copyScreenshot = onScreenshotDataUrl ?? window.livehub?.copyScreenshot;
+      const copyScreenshot = onScreenshotDataUrl ?? (previewMode ? undefined : window.livehub?.copyScreenshot);
       if (copyScreenshot) {
         const ok = await copyScreenshot(dataUrl);
         showHud(ok ? '已复制截图到剪贴板' : '截图复制失败');
@@ -2188,8 +2192,20 @@ export function DirectPlayer({
       if (flvPlayer) {
         try {
           flvPlayer.pause();
+        } catch {
+          // Continue teardown steps independently
+        }
+        try {
           flvPlayer.unload();
+        } catch {
+          // Continue teardown steps independently
+        }
+        try {
           flvPlayer.detachMediaElement();
+        } catch {
+          // Continue teardown steps independently
+        }
+        try {
           flvPlayer.destroy();
         } catch {
           // Ignore teardown errors
@@ -2235,7 +2251,7 @@ export function DirectPlayer({
   ]);
 
   useEffect(() => {
-    if (touchLocked || compactDock || !isPriorityPane || isObscured || (suspended && !isPaused)) return;
+    if (touchLocked || effectiveCompactDock || !isPriorityPane || isObscured || (suspended && !isPaused)) return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return;
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
@@ -2293,11 +2309,11 @@ export function DirectPlayer({
     ? createPortal(composer, document.fullscreenElement ?? document.body)
     : composer;
 
-  const danmakuVisible = danmakuEnabled && (padMode || !suspended) && (delaySeconds === 0 || !pauseSuspended);
-  const danmakuObscured = Boolean(isObscured || compactDock);
-  const canAdjustChatPosition = danmakuVisible && danmakuMode === 'chat' && !danmakuObscured &&
+  const danmakuVisible = !previewMode && danmakuEnabled && (padMode || !suspended) && (delaySeconds === 0 || !pauseSuspended);
+  const danmakuObscured = Boolean(isObscured || effectiveCompactDock);
+  const canAdjustChatPosition = !previewMode && danmakuVisible && danmakuMode === 'chat' && !danmakuObscured &&
     !touchLocked && !miniMode && !tvMode && !stageInert && Boolean(normalizeMiniChatRoomKey(chatPositionRoomKey));
-  const dmSettings = dmPanelOpen && !touchLocked && !compactDock &&
+  const dmSettings = !previewMode && dmPanelOpen && !touchLocked && !effectiveCompactDock &&
     onChangeDanmakuArea && onChangeDanmakuOpacity && onChangeDanmakuFontSize &&
     onChangeDanmakuSpeed && onChangeDanmakuMode && onChangeDanmakuBlockKeywords ? (
     <DanmakuSettingsPopover
@@ -2597,46 +2613,48 @@ export function DirectPlayer({
         </div>
       )}
 
-      <DanmakuOverlay
-        playerRef={containerRef}
-        slotIndex={slotIndex}
-        platform={platform}
-        isPlatformLoggedIn={canSendWithLogin}
-        streamKey={streamKey}
-        enabled={danmakuVisible}
-        paused={isPaused || (delaySeconds > 0 && isDelayPlaybackHeld)}
-        isObscured={danmakuObscured}
-        isPriorityPane={isPriorityPane}
-        area={danmakuArea}
-        opacity={danmakuOpacity}
-        fontSize={danmakuFontSize}
-        fontScale={danmakuFontScale}
-        speed={danmakuSpeed}
-        mode={danmakuMode}
-        blockKeywords={danmakuBlockKeywords}
-        showSuperChat={danmakuShowSuperChat}
-        subscribeBatch={danmakuSubscribeBatch}
-        subscribeSuperChat={superChatSubscribe}
-        superChatResyncToken={superChatResyncToken}
-        touchLocked={touchLocked}
-        miniMode={miniMode}
-        padMode={padMode}
-        tvMode={tvMode}
-        stageInert={stageInert}
-        adjustRequestToken={adjustRequestToken}
-        positionRoomKey={chatPositionRoomKey}
-        positionRoomAliasKey={chatPositionAliasKey}
-        onChatAdjustingChange={setChatAdjusting}
-        loginHint={padMode ? loginHint : undefined}
-        delayQueue={danmakuDelayQueue}
-        deliveryRoomKey={deliveryRoomKey}
-        sendState={danmakuSendState}
-        onSendDanmaku={tvMode || (padMode && !canDirectSend) ? undefined : handleSendDanmaku}
-        onLoginPlatform={tvMode || padMode ? undefined : onLoginPlatform}
-        onSwitchToWebMode={tvMode || padMode ? undefined : onSwitchToWebMode}
-      />
+      {!previewMode && (
+        <DanmakuOverlay
+          playerRef={containerRef}
+          slotIndex={slotIndex}
+          platform={platform}
+          isPlatformLoggedIn={canSendWithLogin}
+          streamKey={streamKey}
+          enabled={danmakuVisible}
+          paused={isPaused || (delaySeconds > 0 && isDelayPlaybackHeld)}
+          isObscured={danmakuObscured}
+          isPriorityPane={isPriorityPane}
+          area={danmakuArea}
+          opacity={danmakuOpacity}
+          fontSize={danmakuFontSize}
+          fontScale={danmakuFontScale}
+          speed={danmakuSpeed}
+          mode={danmakuMode}
+          blockKeywords={danmakuBlockKeywords}
+          showSuperChat={danmakuShowSuperChat}
+          subscribeBatch={danmakuSubscribeBatch}
+          subscribeSuperChat={superChatSubscribe}
+          superChatResyncToken={superChatResyncToken}
+          touchLocked={touchLocked}
+          miniMode={miniMode}
+          padMode={padMode}
+          tvMode={tvMode}
+          stageInert={stageInert}
+          adjustRequestToken={adjustRequestToken}
+          positionRoomKey={chatPositionRoomKey}
+          positionRoomAliasKey={chatPositionAliasKey}
+          onChatAdjustingChange={setChatAdjusting}
+          loginHint={padMode ? loginHint : undefined}
+          delayQueue={danmakuDelayQueue}
+          deliveryRoomKey={deliveryRoomKey}
+          sendState={danmakuSendState}
+          onSendDanmaku={tvMode || (padMode && !canDirectSend) ? undefined : handleSendDanmaku}
+          onLoginPlatform={tvMode || padMode ? undefined : onLoginPlatform}
+          onSwitchToWebMode={tvMode || padMode ? undefined : onSwitchToWebMode}
+        />
+      )}
 
-      {!tvMode && (
+      {!tvMode && !previewMode && (
         <SuperChatPanel
           padMode={padMode}
           miniMode={miniMode}
@@ -2649,7 +2667,7 @@ export function DirectPlayer({
           delayQueue={danmakuDelayQueue}
           paused={delaySeconds > 0 && isDelayPlaybackHeld}
           deliveryRoomKey={deliveryRoomKey}
-          isObscured={Boolean(isObscured || compactDock)}
+          isObscured={Boolean(isObscured || effectiveCompactDock)}
           blockKeywords={danmakuBlockKeywords}
           onDrawerOpenChange={setScDrawerOpen}
           touchLocked={touchLocked}
@@ -2659,7 +2677,7 @@ export function DirectPlayer({
         />
       )}
 
-      {!touchLocked && composerOpen && platform && placeComposer(
+      {!previewMode && !touchLocked && composerOpen && platform && placeComposer(
         <div
           ref={composerRef}
           className={`direct-dm-composer${padMode ? ' pad-floating-composer' : ''}`}
@@ -2767,7 +2785,7 @@ export function DirectPlayer({
 
       {hudToast && <div className="direct-hud-toast">{hudToast}</div>}
 
-      {!touchLocked && isPaused && (
+      {!previewMode && !touchLocked && isPaused && (
         <button
           type="button"
           className="direct-playback-center"
@@ -2786,7 +2804,7 @@ export function DirectPlayer({
       {touchLocked && onToggleTouchLock && (
         <button type="button" className="pad-unlock" onClick={onToggleTouchLock}>解除触控锁</button>
       )}
-      {!touchLocked && <div
+      {!previewMode && !touchLocked && <div
         ref={controlsBarRef}
         className="direct-controls-bar"
         inert={padMode && !padControlsVisible}
