@@ -253,12 +253,116 @@ button, input, select, textarea {
   height: 6px;
 }
 
+.rm-slider.is-boosted {
+  accent-color: #f5b544;
+}
+
 .rm-vol-val {
-  width: 38px;
+  min-width: 44px;
   text-align: right;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   color: #b4b5c2;
+  white-space: nowrap;
+}
+
+.rm-vol-val.is-boosted {
+  color: #fcd34d;
+  font-weight: 700;
+}
+
+.rm-boost-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rm-boost-presets {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.rm-boost-chip {
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: #b5b6c4;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.rm-boost-chip.active {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #fff;
+}
+
+.rm-boost-chip.is-boost.active {
+  background: rgba(245, 158, 11, 0.26);
+  border-color: rgba(245, 181, 68, 0.56);
+  color: #fde68a;
+}
+
+.rm-boost-custom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rm-boost-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.rm-boost-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 28px 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #1d202c;
+  color: #f3f3f7;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.rm-boost-input:focus {
+  border-color: rgba(245, 181, 68, 0.65);
+}
+
+.rm-boost-unit {
+  position: absolute;
+  right: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #8f909e;
+  pointer-events: none;
+}
+
+.rm-boost-apply {
+  height: 36px;
+  padding: 0 16px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 181, 68, 0.4);
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rm-boost-error {
+  font-size: 12px;
+  color: #fca5a5;
 }
 
 .rm-select-grid {
@@ -452,6 +556,90 @@ button, input, select, textarea {
   text-align: center;
   color: #7f808e;
   font-size: 13.5px;
+}
+
+.rm-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 7, 11, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.rm-confirm-card {
+  width: min(360px, 100%);
+  padding: 22px 18px 18px;
+  border-radius: 18px;
+  background: #171923;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.rm-confirm-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rm-confirm-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #f4f4f8;
+}
+
+.rm-confirm-desc {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #a6a7b6;
+}
+
+.rm-confirm-clamped {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #fcd34d;
+  font-weight: 500;
+}
+
+.rm-confirm-actions {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.rm-confirm-btn {
+  height: 40px;
+  border-radius: 11px;
+  border: none;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rm-confirm-btn.cancel {
+  background: rgba(255, 255, 255, 0.1);
+  color: #e2e3ec;
+}
+
+.rm-confirm-btn.primary {
+  background: #d97706;
+  color: #fff;
 }
 
 .rm-toast {

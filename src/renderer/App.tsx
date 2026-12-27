@@ -70,6 +70,7 @@ import {
   resolveMiniTargetSlot,
   type MiniAudioOverride,
 } from '../shared/mini-window';
+import { clampVolume } from '../shared/volume';
 import type {
   AppInfo,
   AppSettings,
@@ -181,6 +182,7 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusMap>(DEFAULT_AUTH_STATUS);
   const [reloadEpochs, setReloadEpochs] = useState<Record<PlatformId, number>>(DEFAULT_EPOCHS);
   const [slotReloadTicks, setSlotReloadTicks] = useState<Record<number, number>>({});
+  const [volumeSyncSeqs, setVolumeSyncSeqs] = useState<Record<number, number>>({});
   const [activeSlotIndex, setActiveSlotIndex] = useState(0);
   const [maximizedSlotIndex, setMaximizedSlotIndex] = useState<number | null>(null);
   const [fullscreenSlotIndex, setFullscreenSlotIndex] = useState<number | null>(null);
@@ -680,10 +682,18 @@ export function App() {
           })
         : () => {};
 
+    // A remote command can restore the last saved value while the local wheel edit is still pending.
+    const signalRemoteVolume = (cmd: CastRemoteControlCommand) => {
+      if (cmd.type !== 'set-volume' || !Number.isFinite(cmd.volume)) return;
+      const slot = cmd.slotIndex ?? 0;
+      if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_DESKTOP_PANE_SLOTS) return;
+      setVolumeSyncSeqs((prev) => ({ ...prev, [slot]: (prev[slot] ?? 0) + 1 }));
+    };
     const unlistenCastRemoteCmd =
       typeof window.livehub.onCastRemoteCommand === 'function'
         ? window.livehub.onCastRemoteCommand((cmd, authoritativeState) => {
             if (!authoritativeState) {
+              signalRemoteVolume(cmd);
               if (cmd.type === 'select-channel') paneNavigation.invalidate(cmd.slotIndex ?? 0);
               setSettings((prev) => applyCastRemoteCommandToSettings(prev, channelsRef.current, cmd));
               return;
@@ -741,6 +751,7 @@ export function App() {
                   : {}),
               };
             }
+            signalRemoteVolume(effectiveCmd);
             if (effectiveCmd.type === 'select-channel') paneNavigation.invalidate(effectiveCmd.slotIndex ?? 0);
             const currentChannels = channelsRef.current;
             setSettings((prev) => {
@@ -1399,9 +1410,13 @@ export function App() {
         >
       >
     ) => {
+      const normalizedPatch =
+        patch.volume !== undefined
+          ? { ...patch, volume: clampVolume(patch.volume, 1) }
+          : patch;
       setSettings((prev) => ({
         ...prev,
-        panes: prev.panes.map((p) => (p.slotIndex === slotIndex ? { ...p, ...patch } : p)),
+        panes: prev.panes.map((p) => (p.slotIndex === slotIndex ? { ...p, ...normalizedPatch } : p)),
       }));
     },
     []
@@ -2271,7 +2286,7 @@ export function App() {
         return;
       }
       const nextPane = settingsRef.current.panes[target.slotIndex];
-      const nextVolume = Math.max(0, Math.min(1, Number.isFinite(nextPane?.volume) ? nextPane!.volume! : 1));
+      const nextVolume = clampVolume(nextPane?.volume, 1);
       setMiniAudioOverride((prev) => ({
         muted: prev?.muted ?? false,
         volume: prev?.volume ?? nextVolume,
@@ -2295,9 +2310,7 @@ export function App() {
     setMiniAudioOverride((prev) => {
       const slot = miniStateRef.current.slotIndex;
       const paneVol =
-        slot !== null && Number.isFinite(settingsRef.current.panes[slot]?.volume)
-          ? settingsRef.current.panes[slot]!.volume!
-          : 1;
+        slot !== null ? clampVolume(settingsRef.current.panes[slot]?.volume, 1) : 1;
       const curMuted = prev?.muted ?? false;
       const curVol = prev?.volume ?? paneVol;
       return {
@@ -2308,7 +2321,7 @@ export function App() {
   }, []);
 
   const handleMiniChangeVolume = useCallback((volume: number) => {
-    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+    const clamped = clampVolume(volume, 1);
     setMiniAudioOverride((prev) => ({
       muted: prev?.muted ?? false,
       volume: clamped,
@@ -2682,7 +2695,7 @@ export function App() {
       const target = e.target as HTMLElement | null;
       if (pendingCastPresetApply || (!miniStateRef.current.active && document.querySelector('.layout-preset-popover')) || document.querySelector('.confirm-backdrop') ||
           (e.key !== 'Escape' && target?.closest?.('.modal-backdrop')) ||
-          (e.key === 'Tab' && target?.closest?.('.topbar'))) return;
+          (e.key === 'Tab' && (target?.closest?.('.topbar, .volume-boost-popover, .dm-style-popover, .direct-volume-box') || Boolean(document.querySelector('.volume-boost-popover'))))) return;
       const tag = target?.tagName?.toLowerCase();
       const isTextInput =
         tag === 'textarea' ||
@@ -3053,6 +3066,7 @@ export function App() {
           authStatus={authStatus}
           reloadEpochs={reloadEpochs}
           slotReloadTicks={slotReloadTicks}
+          volumeSyncSeqs={volumeSyncSeqs}
           channelOptions={channelOptions}
           activeSlotIndex={activeSlotIndex}
           maximizedSlotIndex={maximizedSlotIndex}

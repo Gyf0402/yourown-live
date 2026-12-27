@@ -43,6 +43,7 @@ test('StageDockSnapshot 与 StageDockLibrarySnapshot 严格裁剪敏感字段（
         platform: 'xiaohongshu',
         url: signedXhsUrl,
         title: '小红书主播',
+        volume: 1.5,
         muted: true,
         mode: 'pure',
       },
@@ -52,6 +53,7 @@ test('StageDockSnapshot 与 StageDockLibrarySnapshot 严格裁剪敏感字段（
         platform: 'web',
         url: 'https://private.internal/secret-doc?token=abc',
         title: '自由网页',
+        volume: 3,
         muted: true,
         mode: 'full',
       },
@@ -84,6 +86,8 @@ test('StageDockSnapshot 与 StageDockLibrarySnapshot 严格裁剪敏感字段（
   assert.equal(snapJson.includes('layoutPresets'), false, '绝不可包含完整 presets');
   assert.equal(snap.slots.length, 2, 'StageDockSnapshot 仅包含副屏槽位，不包含主屏槽位');
   assert.equal(snap.slots[0].slotIndex, 1);
+  assert.equal(snap.slots[0].volume, 1.5, '副屏应保留增强音量');
+  assert.equal(snap.slots[1].volume, 2, '副屏音量不得超过 200%');
   assert.equal(snap.slots[0].directEligible, true);
   assert.equal(snap.slots[0].roomId, '570576144839352149');
   assert.equal(snap.slots[0].platformReloadEpoch, 3);

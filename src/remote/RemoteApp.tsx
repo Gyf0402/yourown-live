@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   MessageSquare,
   MessageSquareOff,
   Radio,
@@ -10,6 +11,16 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { getChannelPlatformMeta, getLiveStatusLabel } from '../shared/platforms';
+import {
+  VOLUME_BOOST_PRESETS,
+  VOLUME_MAX_PERCENT,
+  clampVolume,
+  formatVolumePercent,
+  isVolumeBoosted,
+  needsVolumeBoostConfirm,
+  parseCustomVolumePercent,
+  toNativeMediaVolume,
+} from '../shared/volume';
 import type {
   CastTvSettingsSnapshot,
   ChannelPlatform,
@@ -136,13 +147,30 @@ export function RemoteApp() {
   const [selectedGroup, setSelectedGroup] = useState<string>('全部');
   const [toast, setToast] = useState<string | null>(null);
   const [localVol, setLocalVol] = useState<number | null>(null);
+  const [switchingSlotTo, setSwitchingSlotTo] = useState<number | null>(null);
+  const [customVolInput, setCustomVolInput] = useState('');
+  const [customVolError, setCustomVolError] = useState<string | null>(null);
+  const [pendingBoostConfirm, setPendingBoostConfirm] = useState<{
+    targetVolume: number;
+    clampedNotice?: boolean;
+    slotIndex: number;
+    channelId: string | null;
+    roomKey: string;
+  } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingAckFeedbackRef = useRef<
-    Map<string, { feedback: string; timer: number }>
+    Map<string, { feedback?: string; timer: number; onSettled?: (ok: boolean) => void }>
   >(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const volTimerRef = useRef<number | null>(null);
+  const pendingVolumeCmdIdRef = useRef<string | null>(null);
+  const switchingSlotToRef = useRef<number | null>(null);
+  switchingSlotToRef.current = switchingSlotTo;
+  const switchingSlotCmdIdRef = useRef<string | null>(null);
+  const confirmCardRef = useRef<HTMLDivElement | null>(null);
+  const confirmCancelRef = useRef<HTMLButtonElement | null>(null);
+  const confirmOkRef = useRef<HTMLButtonElement | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -320,7 +348,15 @@ export function RemoteApp() {
               window.clearTimeout(pending.timer);
               pendingAckFeedbackRef.current.delete(msg.cmdId);
             }
-            if (msg.ok === false) {
+            const ok = msg.ok !== false;
+            if (pendingVolumeCmdIdRef.current === msg.cmdId) {
+              pendingVolumeCmdIdRef.current = null;
+              if (!ok || volTimerRef.current === null) {
+                setLocalVol(null);
+              }
+            }
+            pending?.onSettled?.(ok);
+            if (!ok) {
               showToast(typeof msg.error === 'string' ? msg.error : '操作失败');
             } else if (pending?.feedback) {
               showToast(pending.feedback);
@@ -328,8 +364,19 @@ export function RemoteApp() {
             return;
           }
           if (msg.type === 'REMOTE_STATE') {
-            setRemoteState(msg as unknown as RemoteSnapshot);
-            setLocalVol(null);
+            const snapshot = msg as unknown as RemoteSnapshot;
+            if (
+              switchingSlotToRef.current !== null &&
+              snapshot.targetSlotIndex === switchingSlotToRef.current
+            ) {
+              switchingSlotCmdIdRef.current = null;
+              switchingSlotToRef.current = null;
+              setSwitchingSlotTo(null);
+            }
+            setRemoteState(snapshot);
+            if (volTimerRef.current === null && pendingVolumeCmdIdRef.current === null) {
+              setLocalVol(null);
+            }
           }
         } catch {
           // Ignore
@@ -339,6 +386,16 @@ export function RemoteApp() {
       ws.onclose = (ev) => {
         if (wsRef.current === ws) wsRef.current = null;
         setWsConnected(false);
+        if (volTimerRef.current !== null) {
+          window.clearTimeout(volTimerRef.current);
+          volTimerRef.current = null;
+        }
+        pendingVolumeCmdIdRef.current = null;
+        switchingSlotCmdIdRef.current = null;
+        switchingSlotToRef.current = null;
+        setLocalVol(null);
+        setSwitchingSlotTo(null);
+        setPendingBoostConfirm(null);
         if (disposed) return;
         if (ev.code === 4001) {
           setRemoteState(null);
@@ -381,20 +438,37 @@ export function RemoteApp() {
   }, [authState, showToast]);
 
   const sendCommand = useCallback(
-    (payload: Record<string, unknown>, feedback?: string) => {
+    (
+      payload: Record<string, unknown>,
+      feedback?: string,
+      options?: { trackAck?: boolean; onSettled?: (ok: boolean) => void }
+    ): string | null => {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         showToast('正在重连电脑端...');
-        return;
+        return null;
       }
       const cmdId = generateRandomCmdId();
-      if (feedback) {
+      if (feedback || options?.trackAck || options?.onSettled) {
         const timeoutId = window.setTimeout(() => {
-          if (pendingAckFeedbackRef.current.delete(cmdId)) {
-            showToast('指令确认超时，请检查局域网连接');
+          const item = pendingAckFeedbackRef.current.get(cmdId);
+          if (item) {
+            pendingAckFeedbackRef.current.delete(cmdId);
+            if (pendingVolumeCmdIdRef.current === cmdId) {
+              pendingVolumeCmdIdRef.current = null;
+              setLocalVol(null);
+            }
+            item.onSettled?.(false);
+            if (feedback) {
+              showToast('指令确认超时，请检查局域网连接');
+            }
           }
         }, 4000);
-        pendingAckFeedbackRef.current.set(cmdId, { feedback, timer: timeoutId });
+        pendingAckFeedbackRef.current.set(cmdId, {
+          feedback,
+          timer: timeoutId,
+          onSettled: options?.onSettled,
+        });
       }
       ws.send(
         JSON.stringify({
@@ -403,9 +477,119 @@ export function RemoteApp() {
           ...payload,
         })
       );
+      return cmdId;
     },
     [showToast]
   );
+
+  const cancelPendingVolumeWork = useCallback(() => {
+    if (volTimerRef.current !== null) {
+      window.clearTimeout(volTimerRef.current);
+      volTimerRef.current = null;
+    }
+    pendingVolumeCmdIdRef.current = null;
+    setLocalVol(null);
+    setPendingBoostConfirm(null);
+    setCustomVolError(null);
+  }, []);
+
+  const commitRemoteVolume = useCallback(
+    (
+      nextVol: number,
+      target: { slotIndex: number; channelId: string | null },
+      clampedNotice = false
+    ) => {
+      const clamped = clampVolume(nextVol, 1);
+      if (volTimerRef.current !== null) {
+        window.clearTimeout(volTimerRef.current);
+        volTimerRef.current = null;
+      }
+      const pct = formatVolumePercent(clamped);
+      const feedback =
+        clamped === 0
+          ? '已静音'
+          : clampedNotice && pct >= VOLUME_MAX_PERCENT
+            ? `音量 ${VOLUME_MAX_PERCENT}%（已达安全上限）`
+            : isVolumeBoosted(clamped)
+              ? `音量增强：${pct}%`
+              : `音量：${pct}%`;
+      const cmdId = sendCommand(
+        {
+          action: 'set-volume',
+          volume: clamped,
+          expectedSlotIndex: target.slotIndex,
+          expectedChannelId: target.channelId,
+        },
+        feedback,
+        { trackAck: true }
+      );
+      if (cmdId) {
+        pendingVolumeCmdIdRef.current = cmdId;
+        setLocalVol(clamped);
+      }
+    },
+    [sendCommand]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (volTimerRef.current !== null) {
+        window.clearTimeout(volTimerRef.current);
+        volTimerRef.current = null;
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const currentTargetSlot = remoteState?.targetSlotIndex ?? 0;
+  const currentActivePane = remoteState?.panes?.find((p) => p.slotIndex === currentTargetSlot);
+  const currentRoomIdentity = `${currentTargetSlot}:${currentActivePane?.channelId ?? ''}:${remoteState?.stream?.platform ?? ''}:${remoteState?.stream?.roomId ?? ''}`;
+  useEffect(() => {
+    cancelPendingVolumeWork();
+  }, [currentRoomIdentity, authState, cancelPendingVolumeWork]);
+
+  useEffect(() => {
+    if (!pendingBoostConfirm) return;
+    const opener =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    confirmCancelRef.current?.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingBoostConfirm(null);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const first = confirmCancelRef.current;
+        const last = confirmOkRef.current;
+        if (!first || !last) return;
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !confirmCardRef.current?.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !confirmCardRef.current?.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [pendingBoostConfirm]);
 
   const groups = useMemo(() => {
     const set = new Set<string>(['全部', '正在直播']);
@@ -481,12 +665,58 @@ export function RemoteApp() {
   const activePaneLabel = activePane
     ? formatRemotePaneLabel(activePane, activePaneIdx)
     : `画面 ${targetSlot + 1}`;
-  const displayVol = localVol ?? tvSettings?.volume ?? 1;
+  const serverVol = clampVolume(tvSettings?.volume, 1);
+  const displayVol = clampVolume(localVol ?? serverVol, 1);
+  const confirmBaselineVol = Math.min(serverVol, displayVol);
+  const sliderVol = toNativeMediaVolume(displayVol);
+  const displayPct = formatVolumePercent(displayVol);
   const isMuted = Boolean(tvSettings?.muted || displayVol === 0);
+  const isBoosted = !isMuted && isVolumeBoosted(displayVol);
+  const isSwitchingSlot = switchingSlotTo !== null && switchingSlotTo !== targetSlot;
+  const activeChannelId = activePane?.channelId ?? null;
+
+  const requestRemoteVolume = (nextVol: number, clampedNotice = false) => {
+    if (isSwitchingSlot) {
+      showToast('正在切换画面，请稍候');
+      return;
+    }
+    const clamped = clampVolume(nextVol, 1);
+    if (needsVolumeBoostConfirm(confirmBaselineVol, clamped, isMuted)) {
+      setPendingBoostConfirm({
+        targetVolume: clamped,
+        clampedNotice,
+        slotIndex: targetSlot,
+        channelId: activeChannelId,
+        roomKey: currentRoomIdentity,
+      });
+      return;
+    }
+    commitRemoteVolume(clamped, { slotIndex: targetSlot, channelId: activeChannelId }, clampedNotice);
+  };
+
+  const handleCustomVolumeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSwitchingSlot) {
+      showToast('正在切换画面，请稍候');
+      return;
+    }
+    const parsed = parseCustomVolumePercent(customVolInput);
+    if (!parsed.ok) {
+      setCustomVolError(parsed.error);
+      return;
+    }
+    setCustomVolError(null);
+    if (parsed.clamped) {
+      setCustomVolInput(String(parsed.percent));
+    }
+    requestRemoteVolume(parsed.volume, parsed.clamped);
+  };
+
+  const modalOpen = Boolean(pendingBoostConfirm);
 
   return (
     <div className="rm-page">
-      <header className="rm-header">
+      <header className="rm-header" inert={modalOpen}>
         <div className="rm-brand">
           <Tv size={18} />
           <span>YourOwn Live 遥控</span>
@@ -502,7 +732,7 @@ export function RemoteApp() {
         </span>
       </header>
 
-      <section className="rm-card">
+      <section className="rm-card" inert={modalOpen}>
         <div className="rm-slot-tabs" role="tablist" aria-label="选择投射画面">
           {(remotePanes.length > 0
             ? remotePanes
@@ -514,7 +744,39 @@ export function RemoteApp() {
                 key={p.slotIndex}
                 type="button"
                 className={`rm-slot-tab ${targetSlot === p.slotIndex ? 'active' : ''}`}
-                onClick={() => sendCommand({ action: 'select-slot', slotIndex: p.slotIndex }, `已切换投射 ${label}`)}
+                onClick={() => {
+                  cancelPendingVolumeWork();
+                  if (p.slotIndex === targetSlot) {
+                    switchingSlotCmdIdRef.current = null;
+                    switchingSlotToRef.current = null;
+                    setSwitchingSlotTo(null);
+                    sendCommand({ action: 'select-slot', slotIndex: p.slotIndex }, `已切换投射 ${label}`);
+                    return;
+                  }
+                  let sentCmdId: string | null = null;
+                  sentCmdId = sendCommand(
+                    { action: 'select-slot', slotIndex: p.slotIndex },
+                    `已切换投射 ${label}`,
+                    {
+                      onSettled: () => {
+                        if (sentCmdId !== null && switchingSlotCmdIdRef.current === sentCmdId) {
+                          switchingSlotCmdIdRef.current = null;
+                          switchingSlotToRef.current = null;
+                          setSwitchingSlotTo(null);
+                        }
+                      },
+                    }
+                  );
+                  if (sentCmdId) {
+                    switchingSlotCmdIdRef.current = sentCmdId;
+                    switchingSlotToRef.current = p.slotIndex;
+                    setSwitchingSlotTo(p.slotIndex);
+                  } else {
+                    switchingSlotCmdIdRef.current = null;
+                    switchingSlotToRef.current = null;
+                    setSwitchingSlotTo(null);
+                  }
+                }}
               >
                 {label}
               </button>
@@ -550,28 +812,100 @@ export function RemoteApp() {
           <button
             type="button"
             className={`rm-icon-btn ${isMuted ? 'danger' : ''}`}
+            disabled={isSwitchingSlot}
             onClick={() => sendCommand({ action: 'toggle-mute' }, isMuted ? '已恢复声音' : '已静音')}
           >
             {isMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
           </button>
           <input
             type="range"
-            className="rm-slider"
+            className={`rm-slider${isBoosted ? ' is-boosted' : ''}`}
             min={0}
             max={1}
             step={0.05}
-            value={displayVol}
+            disabled={isSwitchingSlot}
+            value={isMuted ? 0 : sliderVol}
             onChange={(e) => {
+              if (isSwitchingSlot) return;
               const v = Number(e.target.value);
+              const capturedSlot = targetSlot;
+              const capturedChannelId = activeChannelId;
               setLocalVol(v);
               if (volTimerRef.current !== null) window.clearTimeout(volTimerRef.current);
               volTimerRef.current = window.setTimeout(() => {
                 volTimerRef.current = null;
-                sendCommand({ action: 'set-volume', volume: v });
+                const cmdId = sendCommand(
+                  {
+                    action: 'set-volume',
+                    volume: v,
+                    expectedSlotIndex: capturedSlot,
+                    expectedChannelId: capturedChannelId,
+                  },
+                  undefined,
+                  { trackAck: true }
+                );
+                if (cmdId) {
+                  pendingVolumeCmdIdRef.current = cmdId;
+                } else {
+                  setLocalVol(null);
+                }
               }, 140);
             }}
           />
-          <span className="rm-vol-val">{Math.round(displayVol * 100)}%</span>
+          <span className={`rm-vol-val${isBoosted ? ' is-boosted' : ''}`}>
+            {isMuted ? '0%' : `${displayPct}%`}
+          </span>
+        </div>
+
+        <div className="rm-boost-row">
+          <div className="rm-boost-presets" role="group" aria-label="音量增强快捷档位">
+            {VOLUME_BOOST_PRESETS.map((preset) => {
+              const pct = Math.round(preset * 100);
+              const active = !isMuted && displayPct === pct;
+              return (
+                <button
+                  key={pct}
+                  type="button"
+                  disabled={isSwitchingSlot}
+                  className={`rm-boost-chip${active ? ' active' : ''}${preset > 1 ? ' is-boost' : ''}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    setCustomVolError(null);
+                    requestRemoteVolume(preset);
+                  }}
+                >
+                  {pct}%
+                </button>
+              );
+            })}
+          </div>
+          <form className="rm-boost-custom" noValidate onSubmit={handleCustomVolumeSubmit}>
+            <div className="rm-boost-input-wrap">
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                disabled={isSwitchingSlot}
+                className="rm-boost-input"
+                placeholder="自定义"
+                aria-label="自定义音量百分比"
+                value={customVolInput}
+                onChange={(e) => {
+                  setCustomVolInput(e.target.value);
+                  if (customVolError) setCustomVolError(null);
+                }}
+              />
+              <span className="rm-boost-unit" aria-hidden="true">%</span>
+            </div>
+            <button type="submit" className="rm-boost-apply" disabled={isSwitchingSlot}>
+              应用
+            </button>
+          </form>
+          {customVolError && (
+            <div className="rm-boost-error" role="alert">
+              {customVolError}
+            </div>
+          )}
         </div>
 
         {(stream?.qualities?.length || stream?.lines?.length) ? (
@@ -677,7 +1011,7 @@ export function RemoteApp() {
         </div>
       </section>
 
-      <section className="rm-channels-section">
+      <section className="rm-channels-section" inert={modalOpen}>
         <div className="rm-group-scroll">
           {groups.map((g) => (
             <button
@@ -703,9 +1037,10 @@ export function RemoteApp() {
                   key={ch.id}
                   type="button"
                   className={`rm-channel-item ${isCurrent ? 'active' : ''}`}
-                  onClick={() =>
-                    sendCommand({ action: 'select-channel', channelId: ch.id }, `正在切换：${ch.name}`)
-                  }
+                  onClick={() => {
+                    cancelPendingVolumeWork();
+                    sendCommand({ action: 'select-channel', channelId: ch.id }, `正在切换：${ch.name}`);
+                  }}
                 >
                   <span
                     className="rm-plat-tag"
@@ -727,6 +1062,70 @@ export function RemoteApp() {
           )}
         </div>
       </section>
+
+      {pendingBoostConfirm && (
+        <div
+          className="rm-confirm-backdrop"
+          onMouseDown={() => setPendingBoostConfirm(null)}
+        >
+          <div
+            ref={confirmCardRef}
+            className="rm-confirm-card"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="rm-boost-confirm-title"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="rm-confirm-icon">
+              <AlertTriangle size={22} />
+            </div>
+            <div id="rm-boost-confirm-title" className="rm-confirm-title">
+              确认将音量增强至 {formatVolumePercent(pendingBoostConfirm.targetVolume)}%？
+            </div>
+            <div className="rm-confirm-desc">
+              音量超过 100% 将通过音频增益放大输出（安全上限 {VOLUME_MAX_PERCENT}%，已启用防破音限幅）。请留意大屏与音响音量，避免过载。
+              {pendingBoostConfirm.clampedNotice && (
+                <div className="rm-confirm-clamped">
+                  输入值超出上限，已自动限制为 {VOLUME_MAX_PERCENT}%。
+                </div>
+              )}
+            </div>
+            <div className="rm-confirm-actions">
+              <button
+                ref={confirmCancelRef}
+                type="button"
+                className="rm-confirm-btn cancel"
+                onClick={() => setPendingBoostConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                ref={confirmOkRef}
+                type="button"
+                className="rm-confirm-btn primary"
+                onClick={() => {
+                  const target = pendingBoostConfirm;
+                  setPendingBoostConfirm(null);
+                  if (
+                    isSwitchingSlot ||
+                    target.slotIndex !== targetSlot ||
+                    target.roomKey !== currentRoomIdentity
+                  ) {
+                    return;
+                  }
+                  commitRemoteVolume(
+                    target.targetVolume,
+                    { slotIndex: target.slotIndex, channelId: target.channelId },
+                    Boolean(target.clampedNotice)
+                  );
+                }}
+              >
+                确认增强
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="rm-toast">{toast}</div>}
     </div>

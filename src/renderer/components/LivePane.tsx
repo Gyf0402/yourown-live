@@ -384,6 +384,7 @@ interface LivePaneProps {
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
   slotReloadTick: number;
+  volumeSyncSeq: number;
   channelOptions: ReadonlyArray<ChannelQuickOption>;
   webviewPreloadPath: string;
   autoHighestQuality: boolean;
@@ -506,6 +507,7 @@ export const LivePane = memo(function LivePane({
   authStatus,
   reloadEpochs,
   slotReloadTick,
+  volumeSyncSeq,
   channelOptions,
   webviewPreloadPath,
   autoHighestQuality,
@@ -3777,6 +3779,7 @@ export const LivePane = memo(function LivePane({
               hlsUrl={directStream.hlsUrl}
               muted={effectiveMuted}
               volume={paneVolume}
+              volumeSyncSeq={isMiniTarget ? 0 : volumeSyncSeq}
               volumeNormalize={volumeNormalize}
               fitMode={paneFitMode}
               isObscured={isObscured}

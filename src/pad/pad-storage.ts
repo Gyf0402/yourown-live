@@ -1,6 +1,7 @@
 import { clampDanmakuFontSize, clampDanmakuSpeed } from '../shared/danmaku-layout';
 import { isLivePlatform, isSafeChannelId, isValidLiveRoomId } from '../shared/platforms';
 import { clampStageRowRatio } from '../shared/stage-layout';
+import { clampVolume } from '../shared/volume';
 import type { ChannelPlatform, DanmakuArea, DanmakuMode, PadLayoutMode, PadSlotPlayRef, VideoFitMode } from '../shared/types';
 
 export const PAD_WORKSPACE_KEY = 'yl_pad_workspace_v1';
@@ -106,7 +107,7 @@ export function sanitizePadWorkspace(raw: unknown, channelIds?: ReadonlySet<stri
         ...(preferredQualityId ? { preferredQualityId } : {}),
         ...(preferredLineId ? { preferredLineId } : {}),
         muted: typeof slot.muted === 'boolean' ? slot.muted : index > 0,
-        volume: clamp(slot.volume, 0, 1, 1),
+        volume: clampVolume(slot.volume, 1),
         fitMode: slot.fitMode === 'cover' ? 'cover' : 'contain',
         danmakuEnabled: slot.danmakuEnabled !== false,
       };

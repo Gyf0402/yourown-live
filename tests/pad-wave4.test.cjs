@@ -45,7 +45,7 @@ test('工作区保存安全槽位引用和布局偏好，并剔除未声明字�
     danmakuMode: 'chat', danmakuBlockKeywords: [' 剧透 ', '剧透'],
     slots: [
       { playRef: { ...ref, url: 'https://example.test/raw', hostId: 'private', xsec_token: 'private' },
-        preferredQualityId: 'source', preferredLineId: 'https://example.test/raw', volume: 5, accountHint: 'private' },
+        preferredQualityId: 'source', preferredLineId: 'https://example.test/raw', volume: 9, accountHint: 'private' },
       { playRef: { kind: 'channel', channelId: 'favourite', accountHint: 'private' }, volume: -1, muted: true, fitMode: 'cover' },
       { playRef: { kind: 'room', platform: 'web', roomId: 'home' }, url: 'https://example.test/' },
       { playRef: { kind: 'channel', channelId: 'excess' } },
@@ -70,7 +70,8 @@ test('工作区保存安全槽位引用和布局偏好，并剔除未声明字�
   assert.deepEqual(loaded.slots[0].playRef, ref);
   assert.equal(loaded.slots[0].preferredQualityId, 'source');
   assert.equal(loaded.slots[0].preferredLineId, undefined);
-  assert.equal(loaded.slots[0].volume, 1);
+  assert.equal(loaded.slots[0].volume, 2);
+  assert.equal(sanitizePadWorkspace({ slots: [{ playRef: { kind: 'channel', channelId: 'favourite' }, volume: 1.75 }] }).slots[0].volume, 1.75);
   assert.equal(loaded.slots[1].volume, 0);
   assert.equal(loaded.slots[1].fitMode, 'cover');
   assert.equal(loaded.slots[2].playRef, null);
@@ -256,6 +257,7 @@ test('触控锁让播放器只保留解锁入口，双击与空格均失效', ()
     '../player/huya-hevc-loader': {},
     './DanmakuOverlay': { DanmakuOverlay: Overlay },
     './DanmakuSettingsPopover': {},
+    './VolumeBoostPopover': { VolumeBoostPopover: () => null, VolumeBoostConfirmDialog: () => null },
     './SuperChatPanel': { SuperChatPanel: SuperChat },
   }, { window: {} });
   let fullscreen = 0;
@@ -304,6 +306,7 @@ test('桌面和 Pad 的弹幕设置可关闭弹窗并请求调整迷你聊天流
     '../player/huya-hevc-loader': {},
     './DanmakuOverlay': { DanmakuOverlay: Overlay },
     './DanmakuSettingsPopover': settings,
+    './VolumeBoostPopover': { VolumeBoostPopover: () => null, VolumeBoostConfirmDialog: () => null },
     './SuperChatPanel': { SuperChatPanel: SuperChat },
   }, { window: {}, document: { body: {} } });
   const render = props => {

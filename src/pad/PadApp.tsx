@@ -149,7 +149,7 @@ function PadWorkspaceView({ onRevoked }: { onRevoked: () => void }) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && allowed && immersive && !drawerOpen &&
-          !document.querySelector('[role="dialog"], .direct-dm-composer, .sc-history-drawer')) exitImmersive();
+          !document.querySelector('[role="dialog"], [role="alertdialog"], .direct-dm-composer, .sc-history-drawer')) exitImmersive();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

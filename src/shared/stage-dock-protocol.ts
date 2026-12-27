@@ -7,6 +7,7 @@ import {
   sanitizeStageQualityModeOptional,
 } from './stage-dock-settings';
 import { resolveStageDockOrder, resolveStageMainSlotIndex } from './stage-layout';
+import { clampVolume } from './volume';
 import type {
   AppSettings,
   Channel,
@@ -432,11 +433,7 @@ export function buildStageDockSnapshot(input: BuildStageDockSnapshotInput): Stag
       input.bossHidden ||
       settings.globalMuted ||
       (settings.soloSlotIndex !== null ? settings.soloSlotIndex !== slotIndex : muted);
-    const rawVol = pane?.volume;
-    const volume =
-      typeof rawVol === 'number' && Number.isFinite(rawVol)
-        ? Math.max(0, Math.min(1, rawVol))
-        : 1;
+    const volume = clampVolume(pane?.volume);
     const reloadEpoch =
       platform && isLivePlatform(platform) ? (input.reloadEpochs[platform] ?? 0) : 0;
 

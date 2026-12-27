@@ -3,6 +3,7 @@ import {
   getVisualSlotOrder,
   resolveStageMainSlotIndex,
 } from './stage-layout';
+import { clampVolume } from './volume';
 import type {
   AppSettings,
   DanmakuArea,
@@ -382,7 +383,7 @@ export function resolveMiniAudioState(
   }
 ): { effectiveMuted: boolean; effectiveVolume: number } {
   const pane = settings.panes[slotIndex];
-  const baseVolume = Math.max(0, Math.min(1, Number.isFinite(pane?.volume) ? pane!.volume! : 1));
+  const baseVolume = clampVolume(pane?.volume, 1);
   const baseMuted =
     settings.globalMuted ||
     (settings.soloSlotIndex !== null
@@ -405,7 +406,7 @@ export function resolveMiniAudioState(
 
   const override = options.miniOverride;
   const effectiveVolume = override
-    ? Math.max(0, Math.min(1, Number.isFinite(override.volume) ? override.volume : baseVolume))
+    ? clampVolume(override.volume, baseVolume)
     : baseVolume;
   const effectiveMuted = options.bossHidden || (override ? override.muted : baseMuted);
 
