@@ -35,7 +35,9 @@ export function StageDockApp() {
   const [pinnedSlots, setPinnedSlots] = useState<number[]>([]);
   const [manualPreviewSlots, setManualPreviewSlots] = useState<number[]>([]);
   const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
-  const [resolvedOfflineBySlot, setResolvedOfflineBySlot] = useState<Record<number, string>>({});
+  const [resolvedOfflineBySlot, setResolvedOfflineBySlot] = useState<
+    Record<number, { roomKey: string; resolvedAt: number }>
+  >({});
   const [leaseRecoveryEpoch, setLeaseRecoveryEpoch] = useState(0);
   const [pickerTarget, setPickerTarget] = useState<
     { kind: 'slot'; slotIndex: number } | { kind: 'virtual'; dockPosition: number } | null
@@ -113,6 +115,7 @@ export function StageDockApp() {
 
   const handleResolvedOfflineChange = useCallback(
     (slotIndex: number, roomKey: string | null, offline: boolean) => {
+      const resolvedAt = Date.now();
       setResolvedOfflineBySlot((prev) => {
         if (!offline || !roomKey) {
           if (!(slotIndex in prev)) return prev;
@@ -120,8 +123,7 @@ export function StageDockApp() {
           delete next[slotIndex];
           return next;
         }
-        if (prev[slotIndex] === roomKey) return prev;
-        return { ...prev, [slotIndex]: roomKey };
+        return { ...prev, [slotIndex]: { roomKey, resolvedAt } };
       });
     },
     []
@@ -150,10 +152,14 @@ export function StageDockApp() {
         slot.platform && slot.roomId
           ? `${slot.platform}:${slot.roomId.trim().toLowerCase()}`
           : null;
+      // Only a newer successful probe can supersede an offline stream resolution.
+      const offline = resolvedOfflineBySlot[slot.slotIndex];
+      const confirmedLive =
+        offline && status?.status === 'live' && !status.stale && status.checkedAt > offline.resolvedAt;
       const explicitlyOfflineOrUnknown =
         status?.status === 'offline' ||
         status?.status === 'unknown' ||
-        (slotRoomKey !== null && resolvedOfflineBySlot[slot.slotIndex] === slotRoomKey);
+        (offline?.roomKey === slotRoomKey && !confirmedLive);
       const allowAutoForStatus =
         !explicitlyOfflineOrUnknown || explicitOverrideSet.has(slot.slotIndex);
       const directPlayable = Boolean(

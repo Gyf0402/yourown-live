@@ -18,7 +18,8 @@ if (!process.versions.electron) {
       ['--user-data-dir=' + profile, '--mute-audio', __filename],
       {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined },
-        windowsHide: true,
+        // Windows must allow Electron to show the first visible BrowserWindow (the dock).
+        windowsHide: false,
         timeout: 120_000,
         stdio: 'inherit',
       }
@@ -226,8 +227,13 @@ async function exercise({ BrowserWindow, ipcMain }) {
 
   let mainWindow = null;
   const watchStatsUpdates = [];
+  let offlineRoom = null;
 
   const resolveDirectStreamRaw = async (req) => {
+    if (req.roomId === offlineRoom) {
+      return { ok: false, status: 'offline', platform: req.platform, roomId: req.roomId,
+        referer: '', qualities: [], lines: [] };
+    }
     const seq = ++streamSeq;
     const q = req.qualityId || String(req.previewHeight || 1080);
     return {
@@ -279,7 +285,7 @@ async function exercise({ BrowserWindow, ipcMain }) {
   const liveStatusesPayload = Object.fromEntries(
     channels.slice(0, 24).map((ch) => [
       ch.id,
-      { status: 'live', title: `开播中 ${ch.roomId}`, anchorName: ch.name },
+      { status: 'live', title: `开播中 ${ch.roomId}`, anchorName: ch.name, checkedAt: Date.now() },
     ])
   );
 
@@ -423,6 +429,26 @@ async function exercise({ BrowserWindow, ipcMain }) {
       return leases;
     };
     assertNoDuplicateRoomLeases();
+
+    // A failed resolution must block the cached live status, but not a later fresh probe.
+    offlineRoom = channels[1].roomId;
+    await runDock('document.querySelector(\'.sd-tile[data-slot-index="1"] button[title="刷新预览流"]\').click()');
+    await until(
+      () => runDock('!!document.querySelector(\'.sd-tile[data-slot-index="1"] .stage-status-card\')'),
+      '离线预览应释放解码名额并显示状态卡'
+    );
+    offlineRoom = null;
+    stageDockService.onLiveStatusesSynced({
+      statusSeq: 2,
+      statuses: {
+        ...liveStatusesPayload,
+        [channels[1].id]: { ...liveStatusesPayload[channels[1].id], checkedAt: Date.now() },
+      },
+    });
+    await until(
+      () => runDock('document.querySelector(\'.sd-tile[data-slot-index="1"] video\')?.currentTime > 0.1'),
+      '重新确认开播后，副屏应自动恢复播放'
+    );
 
     // 4. Bulk-fill all 24 live channels from StageDock toolbar
     await runDock(`(() => {
