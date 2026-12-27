@@ -1463,6 +1463,7 @@ test('R-02 & R-18: SplitGrid 不清空固定分屏/导播台内联轨道样式�
         authStatus: { huya: { loggedIn: true } },
         reloadEpochs: { huya: 0, douyu: 0, bilibili: 0, douyin: 0, xiaohongshu: 0 },
         slotReloadTicks: {},
+        volumeSyncSeqs: {},
         channelOptions: [],
         activeSlotIndex: 0,
         maximizedSlotIndex: null,

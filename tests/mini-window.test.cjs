@@ -647,6 +647,7 @@ test('P1-1 回归：分屏放大后进入小窗并切换目标槽位，不产生
     authStatus: { huya: { loggedIn: true } },
     reloadEpochs: { huya: 0, douyu: 0, bilibili: 0, douyin: 0, xiaohongshu: 0 },
     slotReloadTicks: [0, 0, 0, 0],
+    volumeSyncSeqs: { 1: 7 },
     channelOptions: [],
     activeSlotIndex: 0,
     maximizedSlotIndex: 0,
@@ -703,6 +704,8 @@ test('P1-1 回归：分屏放大后进入小窗并切换目标槽位，不产生
   // Exit mini mode -> slot 0's original maximized layout is seamlessly restored
   const normalTree = SplitGrid({ ...baseProps, miniSlotIndex: null });
   const normalPanes = collectElements(normalTree, (el) => el.type === LivePaneStub);
+  assert.equal(normalPanes[0].props.volumeSyncSeq, 0);
+  assert.equal(normalPanes[1].props.volumeSyncSeq, 7);
   assert.equal(normalPanes[0].props.isMaximized, true);
   assert.equal(normalPanes[1].props.isHiddenByMaximize, true);
 

@@ -73,6 +73,7 @@ function installBridge() {
   const calls = window.requests = [];
   const panes = [0, 1, 2, 3].map(slotIndex => ({
     slotIndex, channelId: null, platform: 'bilibili', mode: 'pure', title: 'Test ' + slotIndex,
+    volume: slotIndex === 0 ? 1.5 : 1,
     url: 'https://live.bilibili.com/' + (3001 + slotIndex), muted: slotIndex !== 0,
   }));
   const settings = {
@@ -81,6 +82,10 @@ function installBridge() {
     globalMuted: false, customGroups: [], hiddenDefaultGroups: [], panes,
   };
   window.visibility = hidden => handlers.onWindowVisibilityChanged({ hidden, bossHidden: false });
+  window.restoreRemoteVolume = () => handlers.onCastRemoteCommand(
+    { type: 'set-volume', slotIndex: 0, volume: 1.5 },
+    { settings, channels: [], revision: 2 }
+  );
   window.pushStatuses = (statusSeq, statuses) => handlers.onLiveStatusesSync({ statusSeq, statuses });
   window.mini = slotIndex => handlers.onMiniModeChanged({
     active: slotIndex !== null, phase: slotIndex === null ? 'normal' : 'mini', slotIndex, alwaysOnTop: false,
@@ -172,6 +177,13 @@ async function exercise(BrowserWindow) {
   const playing = () => run('[...document.querySelectorAll("video")].filter(v => !v.paused && v.currentTime > 0.2).length');
   await until(async () => await playing() === 4, '四路应当开始播放');
   assert.equal(opened.length, 4);
+  const mainVolume = () => run('document.querySelector(".direct-volume-boost-btn")?.textContent');
+  assert.equal(await mainVolume(), '150%');
+  await run('document.querySelector("video").dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }))');
+  await until(async () => await mainVolume() === '160%', '滚轮应立即调高主画面音量');
+  await run('window.restoreRemoteVolume()');
+  await delay(350);
+  assert.equal(await mainVolume(), '150%', '遥控器重设相同音量后，旧的本地防抖不得覆盖遥控指令');
   await run(`window.pushStatuses(1, {
     '3001': { status: 'live' }, '3005': { status: 'live', stale: true },
     '3006': { status: 'offline' }, '3007': { status: 'unknown' },

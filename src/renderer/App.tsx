@@ -182,6 +182,7 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusMap>(DEFAULT_AUTH_STATUS);
   const [reloadEpochs, setReloadEpochs] = useState<Record<PlatformId, number>>(DEFAULT_EPOCHS);
   const [slotReloadTicks, setSlotReloadTicks] = useState<Record<number, number>>({});
+  const [volumeSyncSeqs, setVolumeSyncSeqs] = useState<Record<number, number>>({});
   const [activeSlotIndex, setActiveSlotIndex] = useState(0);
   const [maximizedSlotIndex, setMaximizedSlotIndex] = useState<number | null>(null);
   const [fullscreenSlotIndex, setFullscreenSlotIndex] = useState<number | null>(null);
@@ -681,10 +682,18 @@ export function App() {
           })
         : () => {};
 
+    // A remote command can restore the last saved value while the local wheel edit is still pending.
+    const signalRemoteVolume = (cmd: CastRemoteControlCommand) => {
+      if (cmd.type !== 'set-volume' || !Number.isFinite(cmd.volume)) return;
+      const slot = cmd.slotIndex ?? 0;
+      if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_DESKTOP_PANE_SLOTS) return;
+      setVolumeSyncSeqs((prev) => ({ ...prev, [slot]: (prev[slot] ?? 0) + 1 }));
+    };
     const unlistenCastRemoteCmd =
       typeof window.livehub.onCastRemoteCommand === 'function'
         ? window.livehub.onCastRemoteCommand((cmd, authoritativeState) => {
             if (!authoritativeState) {
+              signalRemoteVolume(cmd);
               if (cmd.type === 'select-channel') paneNavigation.invalidate(cmd.slotIndex ?? 0);
               setSettings((prev) => applyCastRemoteCommandToSettings(prev, channelsRef.current, cmd));
               return;
@@ -742,6 +751,7 @@ export function App() {
                   : {}),
               };
             }
+            signalRemoteVolume(effectiveCmd);
             if (effectiveCmd.type === 'select-channel') paneNavigation.invalidate(effectiveCmd.slotIndex ?? 0);
             const currentChannels = channelsRef.current;
             setSettings((prev) => {
@@ -3056,6 +3066,7 @@ export function App() {
           authStatus={authStatus}
           reloadEpochs={reloadEpochs}
           slotReloadTicks={slotReloadTicks}
+          volumeSyncSeqs={volumeSyncSeqs}
           channelOptions={channelOptions}
           activeSlotIndex={activeSlotIndex}
           maximizedSlotIndex={maximizedSlotIndex}

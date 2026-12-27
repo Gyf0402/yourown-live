@@ -74,6 +74,7 @@ interface SplitGridProps {
   authStatus: AuthStatusMap;
   reloadEpochs: Record<PlatformId, number>;
   slotReloadTicks: Readonly<Record<number, number>>;
+  volumeSyncSeqs: Readonly<Record<number, number>>;
   channelOptions: ReadonlyArray<ChannelQuickOption>;
   activeSlotIndex: number;
   maximizedSlotIndex: number | null;
@@ -263,6 +264,7 @@ export function SplitGrid({
   authStatus,
   reloadEpochs,
   slotReloadTicks,
+  volumeSyncSeqs,
   channelOptions,
   activeSlotIndex,
   maximizedSlotIndex,
@@ -1177,6 +1179,7 @@ export function SplitGrid({
               authStatus={authStatus}
               reloadEpochs={reloadEpochs}
               slotReloadTick={slotReloadTicks[pane.slotIndex] ?? 0}
+              volumeSyncSeq={volumeSyncSeqs[pane.slotIndex] ?? 0}
               channelOptions={channelOptions}
               webviewPreloadPath={webviewPreloadPath}
               autoHighestQuality={settings.autoHighestQuality}
