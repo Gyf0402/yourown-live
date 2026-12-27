@@ -112,6 +112,7 @@ import { TopBar } from './components/TopBar';
 import { readStoredChannel, UpdateModal, type CompletedFullAsset } from './components/UpdateModal';
 import { WatchStatsModal } from './components/WatchStatsModal';
 import { watchStatsTracker } from './watch-stats-tracker';
+import { useStageDockBridge } from './stage/useStageDockBridge';
 import appIconUrl from './assets/app-icon.png';
 
 const DEFAULT_AUTH_STATUS: AuthStatusMap = {
@@ -256,6 +257,12 @@ export function App() {
   const [stateReadOnly, setStateReadOnly] = useState(false);
   const [splashStage, setSplashStage] = useState<'visible' | 'leaving' | 'gone'>('visible');
   const [liveStatuses, setLiveStatuses] = useState<Record<string, LiveRoomStatus>>({});
+  const liveStatusesRef = useRef<Record<string, LiveRoomStatus>>(liveStatuses);
+  liveStatusesRef.current = liveStatuses;
+  const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>('light');
+  const activeCrossDragIdRef = useRef<string | null>(null);
+  const cancelCrossDragRef = useRef<(dragId?: string) => void>(() => {});
+  const endCrossDragRef = useRef<(dragId?: string) => void>(() => {});
   const [checkingStatuses, setCheckingStatuses] = useState(false);
   const [bossHidden, setBossHidden] = useState(false);
   const [windowHidden, setWindowHidden] = useState(false);
@@ -353,22 +360,46 @@ export function App() {
     setActiveDrag(null);
   }, []);
 
-  // Guarantee drag shield never sticks on cancel, blur, Escape, or drops outside the grid
+  // Guarantee drag shield never sticks on cancel, blur, Escape, or drops outside the grid.
+  // Note: Window blur clears local main-window highlight ONLY without cancelling the cross-window
+  // drag session, so dragging from Sidebar across displays onto StageDock stays active!
+  // Escape & dragend listeners stay bound independently of `activeDrag` so pressing Escape after
+  // window blur still cancels an active cross-window drag session immediately.
   useEffect(() => {
-    if (!activeDrag) return;
-    const onEnd = () => clearActiveDrag();
+    const onEnd = () => {
+      clearActiveDrag();
+      if (activeCrossDragIdRef.current) {
+        endCrossDragRef.current(activeCrossDragIdRef.current);
+        activeCrossDragIdRef.current = null;
+      }
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') clearActiveDrag();
+      if (e.key === 'Escape' && (activeDrag || activeCrossDragIdRef.current)) {
+        clearActiveDrag();
+        if (activeCrossDragIdRef.current) {
+          cancelCrossDragRef.current(activeCrossDragIdRef.current);
+          activeCrossDragIdRef.current = null;
+        }
+      }
     };
     window.addEventListener('dragend', onEnd, true);
     window.addEventListener('drop', onEnd, false);
-    window.addEventListener('blur', onEnd);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('dragend', onEnd, true);
       window.removeEventListener('drop', onEnd, false);
-      window.removeEventListener('blur', onEnd);
       window.removeEventListener('keydown', onKey);
+    };
+  }, [activeDrag, clearActiveDrag]);
+
+  useEffect(() => {
+    if (!activeDrag) return;
+    const onBlur = () => {
+      clearActiveDrag();
+    };
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('blur', onBlur);
     };
   }, [activeDrag, clearActiveDrag]);
 
@@ -514,6 +545,7 @@ export function App() {
 
     const applyTheme = () => {
       const isDark = mode === 'dark' || (mode === 'system' && media.matches);
+      setEffectiveTheme(isDark ? 'dark' : 'light');
       document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
       if (typeof window.livehub?.setWindowTheme === 'function') {
         void window.livehub.setWindowTheme(isDark);
@@ -973,6 +1005,9 @@ export function App() {
     });
     setActiveSlotIndex(slotIndex);
     setMaximizedSlotIndex((cur) => (cur !== null && cur !== slotIndex ? null : cur));
+    if (!allVisiblePausedRef.current) {
+      setPausedSlots((prev) => setSlotPaused(prev, slotIndex, false));
+    }
   }, []);
 
   const loadUrlInPane = useCallback(
@@ -1603,7 +1638,6 @@ export function App() {
     if (current.layout === 'stage') {
       const res = removeStageDockSlotInSettings(current, slotIndex, resolveStageDockOrder(current));
       if (!res.removed) {
-        handleClearPane(slotIndex);
         return;
       }
       paneNavigation.invalidate(slotIndex);
@@ -1960,6 +1994,107 @@ export function App() {
     () => resolveGlobalPlaybackState(settings, pausedSlots, castSuspendedSlotIndex),
     [settings, pausedSlots, castSuspendedSlotIndex]
   );
+  const allVisiblePausedRef = useRef(globalPlayback.allVisiblePaused);
+  allVisiblePausedRef.current = globalPlayback.allVisiblePaused;
+
+  const handleImmediateStageCheckpoint = useCallback((nextSettings: AppSettings) => {
+    if (!hydratedRef.current || typeof window.livehub?.saveState !== 'function') return;
+    const pendingSteps = pendingSlotMigrationsRef.current;
+    const payload: PersistedState = {
+      channels: channelsRef.current,
+      settings: nextSettings,
+      revision: stateRevisionRef.current,
+      ...(pendingSteps.length > 0 ? { slotMigrationSteps: pendingSteps.slice() } : {}),
+    };
+    persistableSnapshotRef.current = payload;
+    void window.livehub.saveState(payload).then((rev) => {
+      if (typeof rev === 'number' && rev > stateRevisionRef.current) {
+        stateRevisionRef.current = rev;
+      }
+    }).catch(() => {});
+  }, []);
+
+  const handleToggleGlobalMute = useCallback(() => {
+    setSettings((prev) => ({ ...prev, globalMuted: !prev.globalMuted }));
+  }, []);
+
+  const stageDockBridge = useStageDockBridge({
+    hydrated,
+    settings,
+    settingsRef,
+    setSettings,
+    channels,
+    channelsRef,
+    liveStatusesRef,
+    stageDockOrder,
+    stageDockOrderRef,
+    stateRevisionRef,
+    libraryRevisionRef: adoptedLibraryRevisionRef,
+    pausedSlots,
+    setPausedSlots,
+    allVisiblePaused: globalPlayback.allVisiblePaused,
+    allVisiblePausedRef,
+    slotReloadTicks,
+    setSlotReloadTicks,
+    reloadEpochs,
+    effectiveTheme,
+    bossHidden,
+    miniActive: miniState.active,
+    castTargetSlotIndex: castStatus?.listening ? castStatus.targetSlotIndex : null,
+    castSuspendedSlotIndex,
+    castActive: Boolean(
+      castStatus?.listening &&
+        (castStatus.localSuspendActive ||
+          castStatus.activeTvDevice?.connected ||
+          castStatus.activeTvDevice?.playing)
+    ),
+    paneNavigation,
+    collectLivePaneSnapshots,
+    setActiveSlotIndex,
+    setMaximizedSlotIndex,
+    onToggleMute: handleToggleMute,
+    onToggleGlobalMute: handleToggleGlobalMute,
+    onToggleGlobalPause: () => {
+      setPausedSlots((prev) =>
+        toggleGlobalPausedSlots(settingsRef.current, prev, castSuspendedSlotRef.current)
+      );
+    },
+    onClearPane: handleClearPane,
+    onRemovePane: handleRemovePane,
+    onClearWatchStatsSlot: (slotIndex) => watchStatsTracker.updateSlot(slotIndex, null),
+    onLoadChannelInPane: loadChannelInPane,
+    onImmediateCheckpoint: handleImmediateStageCheckpoint,
+    showNotice: showMiniNotice,
+  });
+  cancelCrossDragRef.current = stageDockBridge.cancelCrossWindowDrag;
+  endCrossDragRef.current = stageDockBridge.endCrossWindowDrag;
+
+  // Bump lease recovery epoch whenever Boss Key, window visibility, Mini Mode, or Cast suspend
+  // recovers so any revoked Main-Window playback lease re-acquires reliably!
+  const [stageLeaseRecoveryEpoch, setStageLeaseRecoveryEpoch] = useState(0);
+  const prevLeaseBlockersRef = useRef({
+    bossHidden,
+    windowHidden,
+    miniActive: miniState.active,
+    castSuspendedSlotIndex,
+  });
+  useEffect(() => {
+    const prev = prevLeaseBlockersRef.current;
+    const recovered =
+      (prev.bossHidden && !bossHidden) ||
+      (prev.windowHidden && !windowHidden) ||
+      (prev.miniActive && !miniState.active) ||
+      (prev.castSuspendedSlotIndex !== null && castSuspendedSlotIndex === null);
+    prevLeaseBlockersRef.current = {
+      bossHidden,
+      windowHidden,
+      miniActive: miniState.active,
+      castSuspendedSlotIndex,
+    };
+    if (recovered) {
+      setStageLeaseRecoveryEpoch((n) => n + 1);
+    }
+  }, [bossHidden, windowHidden, miniState.active, castSuspendedSlotIndex]);
 
   useEffect(() => {
     setPausedSlots((prev) => prunePausedSlots(settings, prev, castSuspendedSlotIndex));
@@ -2050,17 +2185,23 @@ export function App() {
         watchStatsTracker.updateSlot(pane.slotIndex, null);
       }
     }
-    setSettings((prev) => {
-      const preset = prev.layoutPresets?.find((p) => p.id === presetId);
-      if (!preset) return prev;
+    const latestSettings = settingsRef.current;
+    const preset = latestSettings.layoutPresets?.find((p) => p.id === presetId);
+    if (preset) {
       const committedPlan = buildLayoutPresetPlan({
-        ...params, preset, currentSettings: prev, currentStageDockOrder: resolveStageDockOrder(prev),
+        ...params,
+        preset,
+        currentSettings: latestSettings,
+        currentStageDockOrder: resolveStageDockOrder(latestSettings),
       });
-      return committedPlan.settings;
-    });
+      settingsRef.current = committedPlan.settings;
+      stageDockOrderRef.current = resolveStageDockOrder(committedPlan.settings);
+      setSettings(committedPlan.settings);
+      handleImmediateStageCheckpoint(committedPlan.settings);
+    }
     setActiveSlotIndex(finalPlan.activeSlotIndex);
     showMiniNotice(`已打开看播分组「${params.preset.name}」`);
-  }, [pendingCastPresetApply, handleExitMiniMode, exitSlotFullscreen, paneNavigation, showMiniNotice]);
+  }, [pendingCastPresetApply, handleExitMiniMode, exitSlotFullscreen, paneNavigation, showMiniNotice, handleImmediateStageCheckpoint]);
 
   const handleEnterMiniMode = useCallback(
     async (requestedSlotIndex?: number) => {
@@ -2722,6 +2863,10 @@ export function App() {
         }
         onChangeLayout={handleChangeLayout}
         onChangeStageDockCount={handleChangeStageDockCount}
+        stageMultiscreenEnabled={stageDockBridge.stageMultiscreenEnabled}
+        stageMultiscreenVisible={stageDockBridge.stageMultiscreenActive}
+        onToggleStageMultiscreen={stageDockBridge.toggleStageMultiscreen}
+        onFocusStageDock={stageDockBridge.focusStageDock}
         globalPaused={globalPlayback.allVisiblePaused}
         canToggleGlobalPause={globalPlayback.canToggleGlobalPause}
         onToggleGlobalPause={handleToggleGlobalPause}
@@ -2863,8 +3008,20 @@ export function App() {
             onOpenChannel={(channel) => {
               if (sidebarGeneration === presetGenerationRef.current) openChannelSmart(channel);
             }}
-            onChannelDragStart={(channel) => setActiveDrag({ kind: 'channel', channelId: channel.id, channelSnapshot: channel })}
-            onChannelDragEnd={clearActiveDrag}
+            isStageLayout={settings.layout === 'stage'}
+            onAppendToStageDock={stageDockBridge.appendChannelToStageDock}
+            onChannelDragStart={(channel, dragId) => {
+              activeCrossDragIdRef.current = dragId;
+              setActiveDrag({ kind: 'channel', channelId: channel.id, channelSnapshot: channel });
+              stageDockBridge.startCrossWindowDrag(channel, dragId);
+            }}
+            onChannelDragEnd={() => {
+              clearActiveDrag();
+              if (activeCrossDragIdRef.current) {
+                stageDockBridge.endCrossWindowDrag(activeCrossDragIdRef.current);
+                activeCrossDragIdRef.current = null;
+              }
+            }}
             onLoginPlatform={handleLoginPlatform}
             onOpenWatchStats={() => {
               setLoginModalOpen(false);
@@ -2885,6 +3042,11 @@ export function App() {
           channels={channels}
           stageMainSlotIndex={stageMainSlotIndex}
           stageDockOrder={stageDockOrder}
+          stageMultiscreenActive={stageDockBridge.stageMultiscreenActive}
+          stageDockHoldingLeases={stageDockBridge.dockHoldingLeases}
+          stageLeaseRecoveryEpoch={stageLeaseRecoveryEpoch}
+          stageSessionId={stageDockBridge.sessionId}
+          liveStatuses={liveStatuses}
           onPromoteStageMain={handlePromoteStageMain}
           bossHidden={bossHidden}
           windowHidden={windowHidden}

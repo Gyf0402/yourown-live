@@ -319,7 +319,7 @@ test('损坏分组和无效槽位独立降级，限制长度并修正导播台�
   assert.equal(normal.slots[2].webUserAgentMode, undefined);
   assert.equal(normal.slots[3], null);
   assert.equal(large.splitRatios.row, 85);
-  assert.equal(large.stageDockCount, 23);
+  assert.equal(large.stageDockCount, 81);
   assert.deepEqual(sanitizeLayoutPresets({}), []);
   assert.equal(sanitizeLayoutPresets(Array(35).fill(base)).length, MAX_LAYOUT_PRESETS);
   for (const url of ['file:///abc', 'data:text/plain,test', 'https://', 'ftp://site.test/', 'www.huya.com/200']) {
@@ -978,6 +978,9 @@ test('PR#24 回归1a：LivePane 同槽同房恢复不重新拉流、不中断播
       react: harness.hooks,
       '../codec-probe': { getClientFlvCodecCapabilities: () => ['avc'], supportsMseHevc: () => false },
       '../watch-stats-tracker': { watchStatsTracker: { clearSlot: () => {}, updateSlot: () => {} } },
+      '../playback/usePlaybackLease': {
+        usePlaybackLease: () => ({ leaseId: null, granted: true, waiting: false, blockedReason: null }),
+      },
       './DirectPlayer': { DirectPlayer: DirectPlayerStub },
       './MiniWindowControls': { MiniWindowControls: () => null },
     },
@@ -1216,6 +1219,9 @@ test('PR#24 回归2：恢复相同网页时加载遮罩不卡死，仅在实际�
       react: harness.hooks,
       '../codec-probe': { getClientFlvCodecCapabilities: () => ['avc'], supportsMseHevc: () => false },
       '../watch-stats-tracker': { watchStatsTracker: { clearSlot: () => {}, updateSlot: () => {} } },
+      '../playback/usePlaybackLease': {
+        usePlaybackLease: () => ({ leaseId: null, granted: true, waiting: false, blockedReason: null }),
+      },
       './DirectPlayer': { DirectPlayer: () => null },
       './MiniWindowControls': { MiniWindowControls: () => null },
     },

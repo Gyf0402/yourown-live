@@ -1,3 +1,9 @@
+import {
+  MAX_CUSTOM_DEPTH,
+  MAX_CUSTOM_LEAVES,
+  MAX_CUSTOM_NODES,
+  MAX_DESKTOP_PANE_SLOTS,
+} from './pane-limits';
 import type {
   CustomLayoutLeafNode,
   CustomLayoutNode,
@@ -8,9 +14,7 @@ import type {
   SplitRatios,
 } from './types';
 
-export const MAX_CUSTOM_LEAVES = 16;
-export const MAX_CUSTOM_DEPTH = 8;
-export const MAX_CUSTOM_NODES = 31;
+export { MAX_CUSTOM_DEPTH, MAX_CUSTOM_LEAVES, MAX_CUSTOM_NODES };
 export const CUSTOM_SPLIT_GAP_PX = 8;
 export const CUSTOM_MIN_LEAF_WIDTH = 180;
 export const CUSTOM_MIN_LEAF_HEIGHT = 120;
@@ -133,8 +137,14 @@ function createIdFactory(existing?: CustomLayoutNode | null): (prefix: string) =
  * Validate and deep-clone an untrusted BSP tree with strict recursion/size budgets
  * and cycle/DAG detection. Safe to invoke on persisted JSON and IPC payloads.
  */
-export function sanitizeCustomLayout(raw: unknown, maxSlots = 24): CustomLayoutNode | null {
-  const safeMaxSlots = Number.isInteger(maxSlots) && maxSlots > 0 ? Math.min(24, maxSlots) : 24;
+export function sanitizeCustomLayout(
+  raw: unknown,
+  maxSlots = MAX_DESKTOP_PANE_SLOTS
+): CustomLayoutNode | null {
+  const safeMaxSlots =
+    Number.isInteger(maxSlots) && maxSlots > 0
+      ? Math.min(MAX_DESKTOP_PANE_SLOTS, maxSlots)
+      : MAX_DESKTOP_PANE_SLOTS;
   const seenObjects = new WeakSet<object>();
   const seenIds = new Set<string>();
   const seenSlots = new Set<number>();

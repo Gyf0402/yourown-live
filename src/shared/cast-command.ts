@@ -481,6 +481,7 @@ export class VersionedStateAuthority {
   }>();
   private remoteCastTargetRevision = 0;
   private desktopCastTargetRevision = 0;
+  private desktopMultiscreenRevision = 0;
   private remoteDanmakuPrefsRevision = 0;
 
   constructor(initialState: PersistedState) {
@@ -838,6 +839,17 @@ export class VersionedStateAuthority {
     const staleLayoutSnapshot = incomingLayoutRev < authLayoutRev;
     const truncatedPanes = mergedSettings.panes.length < authSettings.panes.length;
 
+    const authMsRev = sanitizeLayoutRevision(authSettings.stageMultiscreen?.multiscreenRevision);
+    const incomingMsRev = sanitizeLayoutRevision(mergedSettings.stageMultiscreen?.multiscreenRevision);
+    const staleMultiscreenSnapshot =
+      incomingMsRev < authMsRev ||
+      (incomingMsRev === authMsRev &&
+        (staleLayoutSnapshot || incomingRev < this.desktopMultiscreenRevision));
+    const multiscreenChanged =
+      !staleMultiscreenSnapshot &&
+      JSON.stringify(mergedSettings.stageMultiscreen ?? null) !==
+        JSON.stringify(authSettings.stageMultiscreen ?? null);
+
     if (staleLayoutSnapshot) {
       reconciledStale = true;
       mergedSettings = {
@@ -849,13 +861,22 @@ export class VersionedStateAuthority {
         stageDockCount: authSettings.stageDockCount,
         stageMainSlotIndex: authSettings.stageMainSlotIndex,
         stageDockOrder: authSettings.stageDockOrder,
+        stageMultiscreen: staleMultiscreenSnapshot ? authSettings.stageMultiscreen : mergedSettings.stageMultiscreen,
+        lastStageSnapshot: authSettings.lastStageSnapshot,
         splitRatios: authSettings.splitRatios,
         panes: authSettings.panes,
         soloSlotIndex: authSettings.soloSlotIndex,
         castTargetSlotIndex: authSettings.castTargetSlotIndex,
       };
     } else {
-      mergedSettings = { ...mergedSettings, layoutRevision: incomingLayoutRev };
+      mergedSettings = {
+        ...mergedSettings,
+        layoutRevision: incomingLayoutRev,
+        ...(staleMultiscreenSnapshot ? { stageMultiscreen: authSettings.stageMultiscreen } : {}),
+      };
+      if (staleMultiscreenSnapshot) {
+        reconciledStale = true;
+      }
     }
 
     if (truncatedPanes && !staleLayoutSnapshot) {
@@ -1035,6 +1056,9 @@ export class VersionedStateAuthority {
     const panes = reconcileLibraryPanes(mergedSettings.panes, olderChannels, channels, renamedIds);
     if (!sameList(panes, mergedSettings.panes)) reconciledStale = true;
     this.revision += 1;
+    if (multiscreenChanged) {
+      this.desktopMultiscreenRevision = this.revision;
+    }
     if (
       options?.explicitCastTarget &&
       !staleLayoutSnapshot &&

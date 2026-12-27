@@ -28,6 +28,58 @@ import type {
 
 const api: LiveHubAPI = {
   platform: process.platform,
+  stageMultiscreen: {
+    syncContext: (ctx) => ipcRenderer.invoke('livehub:stage-multiscreen-sync-context', ctx),
+    pushSnapshot: (snapshot) => ipcRenderer.invoke('livehub:stage-multiscreen-push-snapshot', snapshot),
+    pushLibrary: (library) => ipcRenderer.invoke('livehub:stage-multiscreen-push-library', library),
+    sendCommandResult: (commandId, result) =>
+      ipcRenderer.invoke('livehub:stage-multiscreen-command-result', commandId, result),
+    onDockCommand: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, envelope: unknown) => callback(envelope);
+      ipcRenderer.on('livehub:stage-dock-command', listener);
+      return () => ipcRenderer.removeListener('livehub:stage-dock-command', listener);
+    },
+    onDockWindowStateChanged: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, info: any) => callback(info);
+      ipcRenderer.on('livehub:stage-multiscreen-window-state', listener);
+      return () => ipcRenderer.removeListener('livehub:stage-multiscreen-window-state', listener);
+    },
+    onUserClosedDock: (callback) => {
+      const listener = () => callback();
+      ipcRenderer.on('livehub:stage-multiscreen-user-closed', listener);
+      return () => ipcRenderer.removeListener('livehub:stage-multiscreen-user-closed', listener);
+    },
+    onDockWindowPrefsChanged: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, prefs: any) => callback(prefs);
+      ipcRenderer.on('livehub:stage-multiscreen-window-prefs', listener);
+      return () => ipcRenderer.removeListener('livehub:stage-multiscreen-window-prefs', listener);
+    },
+    onDockCrashFallback: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: any) => callback(payload);
+      ipcRenderer.on('livehub:stage-multiscreen-crash-fallback', listener);
+      return () => ipcRenderer.removeListener('livehub:stage-multiscreen-crash-fallback', listener);
+    },
+    focusDock: () => ipcRenderer.invoke('livehub:stage-multiscreen-focus-dock'),
+    getWindowState: () => ipcRenderer.invoke('livehub:stage-multiscreen-get-state'),
+    acquirePlaybackLease: (req) => ipcRenderer.invoke('livehub:stage-multiscreen-acquire-lease', req),
+    releasePlaybackLease: (leaseId) => ipcRenderer.invoke('livehub:stage-multiscreen-release-lease', leaseId),
+    onRevokeLeases: (callback) => {
+      const listener = (
+        _event: Electron.IpcRendererEvent,
+        payload: { leaseIds: string[]; reason: string }
+      ) => {
+        if (payload && Array.isArray(payload.leaseIds)) {
+          callback(payload.leaseIds, payload.reason || 'revoked');
+        }
+      };
+      ipcRenderer.on('livehub:stage-multiscreen-revoke-leases', listener);
+      return () => ipcRenderer.removeListener('livehub:stage-multiscreen-revoke-leases', listener);
+    },
+    startCrossWindowDrag: (payload) => ipcRenderer.invoke('livehub:stage-multiscreen-start-drag', payload),
+    endCrossWindowDrag: (dragId) => ipcRenderer.invoke('livehub:stage-multiscreen-end-drag', dragId),
+    cancelCrossWindowDrag: (dragId) => ipcRenderer.invoke('livehub:stage-multiscreen-cancel-drag', dragId),
+    getDiagnostics: () => ipcRenderer.invoke('livehub:stage-multiscreen-diagnostics'),
+  },
   loadState: () => ipcRenderer.invoke('livehub:load-state'),
   onStateReadOnlyRecovery: (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, readOnly: boolean) => callback(readOnly);

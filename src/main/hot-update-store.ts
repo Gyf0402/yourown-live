@@ -6,6 +6,7 @@ import { extractTarGzSafe } from './hot-update-archive';
 
 export const HOT_UPDATE_ENTRY = 'dist-electron/main/main.js';
 const requiredFiles = [HOT_UPDATE_ENTRY, 'dist-electron/main/preload.js', 'dist/index.html'];
+const stageDockPairFiles = ['dist/stage-dock.html', 'dist-electron/main/stage-dock-preload.js'];
 
 export interface RuntimeCompat {
   schemaVersion: 1;
@@ -101,7 +102,8 @@ export function isHotUpdateMetadata(value: unknown): value is HotUpdateMetadata 
     Number.isSafeInteger(m.electronMajor) && Number(m.electronMajor) > 0 &&
     typeof m.nativeCoreHash === 'string' && /^[\da-f]{64}$/.test(m.nativeCoreHash) &&
     typeof m.mainDepsHash === 'string' && /^[\da-f]{64}$/.test(m.mainDepsHash) &&
-    typeof m.requireFullUpdate === 'boolean' && m.entry === HOT_UPDATE_ENTRY;
+    typeof m.requireFullUpdate === 'boolean' && m.entry === HOT_UPDATE_ENTRY &&
+    (m.stageMultiscreen === undefined || typeof m.stageMultiscreen === 'boolean');
 }
 
 export function evaluateCompat(baseVersion: string, baseCompat: RuntimeCompat | undefined, manifest: HotUpdateMetadata):
@@ -200,6 +202,47 @@ function validateRelease(dir: string, version: string, options: BaseOptions, exp
   const compatibility = evaluateCompat(options.baseVersion, options.baseCompat, manifest);
   if (!compatibility.compatible) throw new Error(compatibility.reason);
   for (const file of requiredFiles) requireFile(file);
+  const expectsStageDock =
+    manifest.stageMultiscreen === true ||
+    fs.existsSync(path.join(root, 'dist-electron/main/stage-dock-ipc.js')) ||
+    stageDockPairFiles.some((file) => fs.existsSync(path.join(root, file)));
+  if (expectsStageDock) {
+    for (const file of stageDockPairFiles) requireFile(file);
+    const stageDockHtml = fs.readFileSync(path.join(root, 'dist/stage-dock.html'), 'utf8');
+    const pendingJsAssets: string[] = [];
+    const visitedAssets = new Set<string>();
+    const assetMatches = stageDockHtml.matchAll(/(?:src|href)=["']\.\/(assets\/[^"']+)["']/gi);
+    for (const match of assetMatches) {
+      const relAsset = match[1];
+      if (!relAsset) continue;
+      const distRel = path.posix.join('dist', relAsset);
+      requireFile(distRel);
+      if (distRel.endsWith('.js') && !visitedAssets.has(distRel)) {
+        visitedAssets.add(distRel);
+        pendingJsAssets.push(distRel);
+      }
+    }
+    // Recursively verify transitive ES module chunk imports (static, bare side-effect, re-export, dynamic)
+    const importRe = /(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.[^"']+\.js)["']/g;
+    while (pendingJsAssets.length > 0) {
+      const curRel = pendingJsAssets.pop()!;
+      const curSource = fs.readFileSync(path.join(root, curRel), 'utf8');
+      const curDir = path.posix.dirname(curRel);
+      for (const m of curSource.matchAll(importRe)) {
+        const spec = m[1];
+        if (!spec) continue;
+        const resolvedRel = path.posix.normalize(path.posix.join(curDir, spec));
+        if (!resolvedRel.startsWith('dist/')) {
+          throw new Error(`热更新文件无效：${resolvedRel}`);
+        }
+        requireFile(resolvedRel);
+        if (!visitedAssets.has(resolvedRel)) {
+          visitedAssets.add(resolvedRel);
+          pendingJsAssets.push(resolvedRel);
+        }
+      }
+    }
+  }
   return path.join(root, HOT_UPDATE_ENTRY);
 }
 

@@ -24,6 +24,11 @@ import {
   sanitizeStageDockOrder,
   syncStageDockOrder,
 } from './stage-layout';
+import {
+  DEFAULT_STAGE_GRID,
+  sanitizeStageGridSizeOptional,
+  sanitizeStageMultiscreenSettings,
+} from './stage-dock-settings';
 import type {
   AppSettings, Channel, CustomLayoutNode, LayoutMode, LayoutPreset, LayoutPresetSlot, LiveRoomStatus, PaneSlot, PlatformId, SplitRatios,
 } from './types';
@@ -246,6 +251,7 @@ function sanitizePreset(raw: unknown, used: ReadonlySet<string>, now: number): L
 
   if (layout === 'stage') {
     const dockCount = clampStageDockCount(raw.stageDockCount);
+    const preferredStageGrid = sanitizeStageGridSizeOptional(raw.preferredStageGrid);
     if (isSparseStageInput(raw.stageDockOrder, raw.stageMainSlotIndex, dockCount, items.length)) {
       const order = [raw.stageMainSlotIndex as number, ...raw.stageDockOrder];
       const slots = order.map((oldSlot, newSlot) => sanitizeSlot(items[oldSlot], newSlot));
@@ -262,6 +268,7 @@ function sanitizePreset(raw: unknown, used: ReadonlySet<string>, now: number): L
         stageDockCount: dockCount,
         stageMainSlotIndex: 0,
         stageDockOrder: Array.from({ length: dockCount }, (_, i) => i + 1),
+        ...(preferredStageGrid ? { preferredStageGrid } : {}),
         soloSlotIndex: rawSoloIdx >= 0 && slots[rawSoloIdx] ? rawSoloIdx : null,
         slots,
         createdAt,
@@ -282,6 +289,7 @@ function sanitizePreset(raw: unknown, used: ReadonlySet<string>, now: number): L
       layout,
       splitRatios: splitRatios(layout, raw.splitRatios),
       ...stageFields(fields, Array.isArray(raw.stageDockOrder) ? raw.stageDockOrder : []),
+      ...(preferredStageGrid ? { preferredStageGrid } : {}),
       soloSlotIndex: validSolo(raw.soloSlotIndex, slots),
       slots,
       createdAt,
@@ -495,6 +503,7 @@ export function captureLayoutPreset({
   if (layout === 'stage') {
     const main = resolveStageMainSlotIndex(settings);
     const dockOrder = resolveStageDockOrder(settings, stageDockOrder);
+    const preferredStageGrid = sanitizeStageGridSizeOptional(settings.stageMultiscreen?.grid);
     const denseCount = 1 + dockOrder.length;
     const isSparse = main >= denseCount || dockOrder.some((s) => s >= denseCount);
     if (isSparse) {
@@ -520,6 +529,7 @@ export function captureLayoutPreset({
           stageDockCount: dockOrder.length,
           stageMainSlotIndex: 0,
           stageDockOrder: Array.from({ length: dockOrder.length }, (_, i) => i + 1),
+          ...(preferredStageGrid ? { preferredStageGrid } : {}),
           soloSlotIndex: validSolo(mappedSolo, slots),
           slots,
           createdAt: createdAt ?? now,
@@ -546,6 +556,7 @@ export function captureLayoutPreset({
         stageDockCount: dockOrder.length,
         stageMainSlotIndex: main,
         stageDockOrder: dockOrder,
+        ...(preferredStageGrid ? { preferredStageGrid } : {}),
         soloSlotIndex: validSolo(settings.soloSlotIndex, slots),
         slots,
         createdAt: createdAt ?? now,
@@ -684,6 +695,13 @@ export function buildLayoutPresetPlan({
 
   const firstOccupiedVisual = visualOrder.find((s) => Boolean(panes[s]?.url));
   const activeSlotIndex = stage?.stageMainSlotIndex ?? firstOccupiedVisual ?? visualOrder[0] ?? 0;
+  const preferredStageGrid = stage ? sanitizeStageGridSizeOptional(preset.preferredStageGrid) : undefined;
+  const nextStageMultiscreen = preferredStageGrid
+    ? {
+        ...sanitizeStageMultiscreenSettings(currentSettings.stageMultiscreen),
+        grid: preferredStageGrid,
+      }
+    : currentSettings.stageMultiscreen;
 
   return {
     settings: {
@@ -695,11 +713,13 @@ export function buildLayoutPresetPlan({
         ? true
         : undefined,
       customLayout: customTree ?? undefined,
+      lastStageSnapshot: undefined,
       ...(stage && {
         stageDockCount: stage.stageDockCount,
         stageMainSlotIndex: stage.stageMainSlotIndex,
         stageDockOrder: stage.stageDockOrder,
       }),
+      ...(nextStageMultiscreen !== undefined ? { stageMultiscreen: nextStageMultiscreen } : {}),
       soloSlotIndex: validSoloSlot,
       layoutRevision: bumpLayoutRevision(currentSettings),
     },
@@ -763,6 +783,15 @@ export function matchesLayoutPreset(
       panes: Array.from({ length: presetPaneLen }, (_, i) => emptyPane(i)),
     });
     if (curDock.length !== expDock.length) return false;
+    if (preset.preferredStageGrid) {
+      const curGrid = sanitizeStageGridSizeOptional(settings.stageMultiscreen?.grid) ?? DEFAULT_STAGE_GRID;
+      if (
+        curGrid.rows !== preset.preferredStageGrid.rows ||
+        curGrid.cols !== preset.preferredStageGrid.cols
+      ) {
+        return false;
+      }
+    }
     const currentRatios = splitRatios(layout, settings.splitRatios);
     const expectedRatios = splitRatios(layout, preset.splitRatios);
     if (Math.abs(currentRatios.row - expectedRatios.row) > 1) return false;
@@ -874,6 +903,9 @@ function presetContentKey(preset: LayoutPreset, channels: ReadonlyArray<Channel>
     (layout === '1x2' || layout === '2x1') && Boolean(preset.dualSplitReversed),
     layout === 'custom' && customTree ? customLayoutStructureKey(customTree) : false,
     layout === 'stage' && stageFields(preset, preset.stageDockOrder),
+    layout === 'stage' && preset.preferredStageGrid
+      ? [preset.preferredStageGrid.rows, preset.preferredStageGrid.cols]
+      : null,
     preset.soloSlotIndex,
     slots,
   ]);

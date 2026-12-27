@@ -633,6 +633,7 @@ test('P1-1 回归：分屏放大后进入小窗并切换目标槽位，不产生
     {
       react: stubReact,
       './LivePane': { LivePane: LivePaneStub },
+      './StageStatusCard': { StageStatusCard: () => null },
     }
   );
   const settings = makeSettings({ layout: '1x2' });

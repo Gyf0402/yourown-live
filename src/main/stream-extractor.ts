@@ -28,7 +28,7 @@ export interface StreamTransportOptions {
 }
 
 const extractorTransport = new AsyncLocalStorage<{
-  fetcher: RestrictedFetcher;
+  fetcher?: RestrictedFetcher;
   cacheScope: string;
   signal?: AbortSignal;
 } | undefined>();
@@ -36,7 +36,10 @@ const fetcherIds = new WeakMap<RestrictedFetcher, number>();
 let nextFetcherId = 0;
 
 function withTransport<T>(options: StreamTransportOptions, run: () => T): T {
-  if (options.transportPolicy !== 'restricted') return extractorTransport.run(undefined, run);
+  if (options.transportPolicy !== 'restricted') {
+    if (!options.signal) return extractorTransport.run(undefined, run);
+    return extractorTransport.run({ cacheScope: 'default', signal: options.signal }, run);
+  }
   const fetcher = options.restrictedFetcher ?? restrictedFetch;
   let id = fetcherIds.get(fetcher);
   if (id === undefined) {
@@ -46,17 +49,21 @@ function withTransport<T>(options: StreamTransportOptions, run: () => T): T {
   return extractorTransport.run({ fetcher, cacheScope: `restricted:${id}`, signal: options.signal }, run);
 }
 
+function isRestrictedTransport(): boolean {
+  return Boolean(extractorTransport.getStore()?.fetcher);
+}
+
 function transportKey(target: string | number = ''): string {
   return `${extractorTransport.getStore()?.cacheScope ?? 'default'}:${target}`;
 }
 
 function fetchFromPlatform(url: string, init?: RequestInit, options?: RestrictedReadOptions): Promise<Response> {
   const transport = extractorTransport.getStore();
-  if (!transport) return fetch(url, init);
-  const signal = transport.signal && init?.signal
+  const signal = transport?.signal && init?.signal
     ? AbortSignal.any([transport.signal, init.signal])
-    : transport.signal ?? init?.signal;
+    : transport?.signal ?? init?.signal;
   signal?.throwIfAborted();
+  if (!transport?.fetcher) return fetch(url, signal ? { ...init, signal } : init);
   return transport.fetcher(url, { ...init, signal }, options);
 }
 import {
@@ -243,7 +250,7 @@ async function resolveDouyuRealRidInternal(rawRoomId: string, signal?: AbortSign
   room?: DouyuBetardRoom | null;
 }> {
   const clean = rawRoomId.trim();
-  if (extractorTransport.getStore() && !normalizeLiveTarget('douyu', clean)) return { rid: clean };
+  if (isRestrictedTransport() && !normalizeLiveTarget('douyu', clean)) return { rid: clean };
   const cacheKey = transportKey(clean.toLowerCase());
   const cached = douyuRidCache.get(cacheKey);
   if (cached) {
@@ -753,6 +760,7 @@ async function extractHuya(
     ok: true,
     platform: 'huya',
     roomId: req.roomId,
+    ...(numericRid ? { canonicalRoomId: numericRid } : {}),
     status: 'live',
     title,
     anchorName,
@@ -796,7 +804,7 @@ async function raceFastestBilibiliUrl(
   probeSafety?: { enforcePublic?: boolean; allowLoopbackForTest?: boolean }
 ): Promise<{ index: number; finalUrl: string; ms: number } | null> {
   // CDN 地址由平台动态下发，交由媒体代理校验，受限提取阶段不主动测速。
-  if (urls.length <= 1 || extractorTransport.getStore()) return null;
+  if (urls.length <= 1 || isRestrictedTransport()) return null;
 
   // Reuse recently-verified fast CDN host (5 min TTL) to avoid redundant 4-way GET首包 bandwidth
   const now = Date.now();
@@ -815,8 +823,7 @@ async function raceFastestBilibiliUrl(
 
   const maxProbe = Math.min(urls.length, 3);
   const controllers: AbortController[] = [];
-  const startedAt = Date.now();
-  const hardTimeout = setTimeout(() => {
+  const abortAll = () => {
     for (const c of controllers) {
       try {
         c.abort();
@@ -824,7 +831,12 @@ async function raceFastestBilibiliUrl(
         // Ignore
       }
     }
-  }, 1500);
+  };
+  const outerSignal = extractorTransport.getStore()?.signal;
+  if (outerSignal?.aborted) return null;
+  outerSignal?.addEventListener('abort', abortAll, { once: true });
+  const startedAt = Date.now();
+  const hardTimeout = setTimeout(abortAll, 1500);
 
   const probes = urls.slice(0, maxProbe).map((url, idx) => {
     const ac = new AbortController();
@@ -870,13 +882,8 @@ async function raceFastestBilibiliUrl(
     return null;
   } finally {
     clearTimeout(hardTimeout);
-    for (const c of controllers) {
-      try {
-        c.abort();
-      } catch {
-        // Ignore
-      }
-    }
+    outerSignal?.removeEventListener('abort', abortAll);
+    abortAll();
   }
 }
 
@@ -891,7 +898,14 @@ const biliWbiCache = new Map<string, { imgKey: string; subKey: string; expiresAt
 const biliWarmAt = new Map<string, number>();
 
 async function sessionFetchForPlatform(liveSession: Session, url: string, init: RequestInit): Promise<Response> {
-  if (!extractorTransport.getStore()) return liveSession.fetch(url, { ...init, credentials: 'include' });
+  if (!isRestrictedTransport()) {
+    const outerSignal = extractorTransport.getStore()?.signal;
+    const signal = outerSignal && init.signal
+      ? AbortSignal.any([outerSignal, init.signal])
+      : outerSignal ?? init.signal;
+    signal?.throwIfAborted();
+    return liveSession.fetch(url, { ...init, ...(signal ? { signal } : {}), credentials: 'include' });
+  }
   const headers = new Headers(init.headers);
   headers.delete('cookie');
   const cookies = await liveSession.cookies.get({ url });
@@ -1407,7 +1421,7 @@ async function extractBilibili(
 
   // If user/failover explicitly selected another line, invalidate cached CDN preference
   if (req.lineId) {
-    if (!extractorTransport.getStore()) cachedFastBiliHost = null;
+    if (!isRestrictedTransport()) cachedFastBiliHost = null;
   }
   // Run anchor-name lookup in parallel with CDN racing so metadata adds 0ms to startup!
   const shouldRace = !req.lineId && activeCodec.urls.length > 1;
@@ -1589,8 +1603,8 @@ async function extractDouyu(
     return { ok: false, platform: 'douyu', roomId: req.roomId, status: 'error', qualities: [], lines: [],
       referer: 'https://www.douyu.com/', error: '当前浏览器不支持斗鱼直连使用的 FLV 容器' };
   }
-  const restricted = Boolean(extractorTransport.getStore());
-  const resolved = await resolveDouyuRealRidInternal(req.roomId);
+  const restricted = isRestrictedTransport();
+  const resolved = await resolveDouyuRealRidInternal(req.roomId, extractorTransport.getStore()?.signal);
   const rid = resolved.rid;
   const playUrl = `https://www.douyu.com/lapi/live/getH5Play/${encodeURIComponent(rid)}`;
   const douyuCookies = await liveSession.cookies.get(
@@ -2899,7 +2913,7 @@ async function probeXiaohongshuDirectFlv(
   flvUrl: string,
   probeSafety?: { enforcePublic?: boolean; allowLoopbackForTest?: boolean }
 ): Promise<boolean> {
-  if (extractorTransport.getStore()) {
+  if (isRestrictedTransport()) {
     try {
       const response = await fetchFromPlatform(flvUrl, {
         headers: { Range: 'bytes=0-2', Referer: 'https://www.xiaohongshu.com/', 'User-Agent': DESKTOP_UA },
@@ -2918,6 +2932,7 @@ async function probeXiaohongshuDirectFlv(
         userAgent: DESKTOP_UA,
         readFirstBytes: 3,
         timeoutMs: 3500,
+        signal: extractorTransport.getStore()?.signal,
         allowLoopbackForTest: probeSafety.allowLoopbackForTest,
       });
       if (!res.ok || res.status !== 200) return false;
@@ -3238,7 +3253,7 @@ async function resolveDirectStreamInternal(
 
   try {
     const target = normalizeLiveTarget(req.platform, req.roomId);
-    if (extractorTransport.getStore()) {
+    if (extractorTransport.getStore()?.fetcher) {
       if (!target) throw new Error('请选择有效的直播间');
       req = { ...req, ...target };
     }
@@ -3570,7 +3585,7 @@ async function checkLiveStatusesInternal(
   const results: Record<string, LiveRoomStatus> = Object.create(null);
   if (!Array.isArray(items) || items.length === 0) return { ...results };
 
-  if (extractorTransport.getStore()) {
+  if (isRestrictedTransport()) {
     items = items.flatMap((item) => {
       const target = normalizeLiveTarget(item.platform, item.roomId);
       return target ? [{ ...item, ...target }] : [];

@@ -17,14 +17,29 @@ import {
   normalizeWebDedupUrl,
   parseLiveInput,
 } from './platforms';
-import type { AppSettings, Channel, CustomLayoutNode, LayoutMode, PaneSlot } from './types';
+import {
+  BASE_PANE_SLOTS,
+  MAX_DESKTOP_PANE_SLOTS,
+  MAX_PANE_SLOTS,
+  MAX_STAGE_DOCK_SLOTS,
+} from './pane-limits';
+import type {
+  AppSettings,
+  Channel,
+  CustomLayoutNode,
+  LayoutMode,
+  PaneSlot,
+  StageLayoutSnapshot,
+} from './types';
 
-export const BASE_PANE_SLOTS = 4;
-export const MAX_PANE_SLOTS = BASE_PANE_SLOTS;
-export const MAX_DESKTOP_PANE_SLOTS = 24;
+export {
+  BASE_PANE_SLOTS,
+  MAX_DESKTOP_PANE_SLOTS,
+  MAX_PANE_SLOTS,
+  MAX_STAGE_DOCK_SLOTS,
+};
 export const MIN_STAGE_DOCK_SLOTS = 1;
 export const DEFAULT_STAGE_DOCK_SLOTS = 3;
-export const MAX_STAGE_DOCK_SLOTS = MAX_DESKTOP_PANE_SLOTS - 1;
 export const DEFAULT_STAGE_ROW_RATIO = 74;
 export const MIN_STAGE_ROW_RATIO = 45;
 export const MAX_STAGE_ROW_RATIO = 85;
@@ -303,9 +318,33 @@ export interface AllocatePaneSlotResult {
   reusedOccupied: boolean;
 }
 
+export function sanitizeStageLayoutSnapshot(
+  raw: unknown,
+  maxSlots: number = MAX_DESKTOP_PANE_SLOTS
+): StageLayoutSnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Partial<StageLayoutSnapshot>;
+  const safeMax = Math.max(0, Math.min(MAX_DESKTOP_PANE_SLOTS, Math.trunc(maxSlots)));
+  if (
+    typeof record.mainSlotIndex !== 'number' ||
+    !Number.isInteger(record.mainSlotIndex) ||
+    record.mainSlotIndex < 0 ||
+    record.mainSlotIndex >= safeMax
+  ) {
+    return undefined;
+  }
+  const dockOrder = sanitizeStageDockOrder(record.dockOrder, safeMax, record.mainSlotIndex);
+  if (dockOrder.length < MIN_STAGE_DOCK_SLOTS) return undefined;
+  return {
+    mainSlotIndex: record.mainSlotIndex,
+    dockOrder,
+  };
+}
+
 /**
  * Safely allocate a physical pane slot without ever hijacking a visible pane or an active cast slot.
- * Priority: unreferenced empty non-cast slot -> append new slot (up to 24) -> unreferenced occupied non-cast slot.
+ * Priority: unreferenced empty non-cast slot -> append new slot (up to MAX_DESKTOP_PANE_SLOTS) ->
+ * (optional) unreferenced occupied non-cast slot.
  */
 export function allocatePaneSlot(
   settings: AppSettings,
@@ -314,6 +353,7 @@ export function allocatePaneSlot(
     excludeSlots?: ReadonlySet<number>;
     stageDockOrderOverride?: ReadonlyArray<number>;
     muted?: boolean;
+    allowReuseOccupiedHiddenSlot?: boolean;
   }
 ): AllocatePaneSlotResult | null {
   const referenced = new Set(getVisualSlotOrder(settings, options?.stageDockOrderOverride));
@@ -322,6 +362,7 @@ export function allocatePaneSlot(
   }
   const protectedSlot = options?.protectedCastSlotIndex ?? null;
   const defaultMuted = options?.muted ?? true;
+  const allowReuseOccupied = options?.allowReuseOccupiedHiddenSlot ?? true;
 
   // 1) Reuse unreferenced empty non-protected slot
   for (let i = 0; i < settings.panes.length; i += 1) {
@@ -345,7 +386,11 @@ export function allocatePaneSlot(
     };
   }
 
-  // 3) Fallback only when already at 24 slots: reuse lowest unreferenced non-protected slot
+  if (!allowReuseOccupied) {
+    return null;
+  }
+
+  // 3) Fallback only when already at MAX_DESKTOP_PANE_SLOTS: reuse lowest unreferenced non-protected slot
   for (let i = 0; i < settings.panes.length; i += 1) {
     if (referenced.has(i) || protectedSlot === i) continue;
     const panes = [...settings.panes];
@@ -874,6 +919,12 @@ export function changeLayoutInSettings(
     let soloSlotIndex = prev.soloSlotIndex;
     let stageMainSlotIndex = prev.stageMainSlotIndex;
     let stageDockOrder = prev.stageDockOrder;
+    let lastStageSnapshot = prev.layout === 'stage'
+      ? {
+          mainSlotIndex: resolveStageMainSlotIndex(prev),
+          dockOrder: resolveStageDockOrder(prev, options.stageDockOrderOverride),
+        }
+      : sanitizeStageLayoutSnapshot(prev.lastStageSnapshot, prev.panes.length);
     let migratedSlots: { from: number; to: number } | null = null;
     const migratedSlotMap: Array<{ from: number; to: number }> = [];
 
@@ -894,10 +945,16 @@ export function changeLayoutInSettings(
       migratedSlots = { from: targetSlot, to: 0 };
       migratedSlotMap.push({ from: targetSlot, to: 0 }, { from: 0, to: targetSlot });
       soloSlotIndex = soloSlotIndex === targetSlot ? 0 : null;
-      if (stageMainSlotIndex === targetSlot) stageMainSlotIndex = 0;
-      else if (stageMainSlotIndex === 0) stageMainSlotIndex = targetSlot;
+      const swapSlot = (s: number) => (s === targetSlot ? 0 : s === 0 ? targetSlot : s);
+      if (stageMainSlotIndex !== undefined) stageMainSlotIndex = swapSlot(stageMainSlotIndex);
       if (Array.isArray(stageDockOrder)) {
-        stageDockOrder = stageDockOrder.map((s) => (s === targetSlot ? 0 : s === 0 ? targetSlot : s));
+        stageDockOrder = stageDockOrder.map(swapSlot);
+      }
+      if (lastStageSnapshot) {
+        lastStageSnapshot = {
+          mainSlotIndex: swapSlot(lastStageSnapshot.mainSlotIndex),
+          dockOrder: lastStageSnapshot.dockOrder.map(swapSlot),
+        };
       }
     } else if (soloSlotIndex !== null && soloSlotIndex >= 1) {
       soloSlotIndex = null;
@@ -914,6 +971,7 @@ export function changeLayoutInSettings(
         customLayout: undefined,
         ...(stageMainSlotIndex !== undefined ? { stageMainSlotIndex } : {}),
         ...(stageDockOrder !== undefined ? { stageDockOrder } : {}),
+        ...(lastStageSnapshot ? { lastStageSnapshot } : { lastStageSnapshot: undefined }),
         splitRatios: { col: 50, row: 50 },
         layoutRevision: bumpLayoutRevision(prev),
       },
@@ -926,14 +984,19 @@ export function changeLayoutInSettings(
   }
 
   if (layout === 'custom') {
+    const stageMain = prev.layout === 'stage' ? resolveStageMainSlotIndex(prev) : undefined;
     const stageDockOrder = prev.layout === 'stage'
       ? resolveStageDockOrder(prev, options.stageDockOrderOverride)
       : undefined;
     const truncatedToMaxCustomLeaves =
       prev.layout === 'stage' && prevVisualOrder.length > MAX_CUSTOM_LEAVES;
+    const lastStageSnapshot =
+      prev.layout === 'stage' && stageMain !== undefined && stageDockOrder && stageDockOrder.length >= MIN_STAGE_DOCK_SLOTS
+        ? { mainSlotIndex: stageMain, dockOrder: [...stageDockOrder] }
+        : sanitizeStageLayoutSnapshot(prev.lastStageSnapshot, prev.panes.length);
     const rawCustomLayout = createCustomLayoutFromPreset(prev.layout, prev.splitRatios, {
       dualSplitReversed: prev.dualSplitReversed,
-      stageMainSlotIndex: prev.layout === 'stage' ? resolveStageMainSlotIndex(prev) : undefined,
+      stageMainSlotIndex: stageMain,
       stageDockOrder,
     });
     const customLayout =
@@ -954,6 +1017,7 @@ export function changeLayoutInSettings(
       soloSlotIndex: nextSolo,
       dualSplitReversed: undefined,
       customLayout,
+      ...(lastStageSnapshot ? { lastStageSnapshot } : { lastStageSnapshot: undefined }),
       layoutRevision: bumpLayoutRevision(prev),
     };
     const nextVisual = getVisualSlotOrder(nextSettings);
@@ -975,13 +1039,31 @@ export function changeLayoutInSettings(
   if (layout === 'stage') {
     let panes = ensurePaneSlots(prev.panes, BASE_PANE_SLOTS);
     const prevWasSparse = prev.layout === 'custom';
+    const savedStageSnapshot = sanitizeStageLayoutSnapshot(prev.lastStageSnapshot, panes.length);
     const nextDockCount = prevWasSparse
       ? Math.max(MIN_STAGE_DOCK_SLOTS, Math.min(MAX_STAGE_DOCK_SLOTS, prevVisualOrder.length - 1))
       : clampStageDockCount(prev.stageDockCount);
     let nextMain: number;
     let nextDockOrder: number[];
 
-    if (prevWasSparse && prevVisualOrder.length >= 2) {
+    if (prevWasSparse && savedStageSnapshot) {
+      const snapSlots = [savedStageSnapshot.mainSlotIndex, ...savedStageSnapshot.dockOrder];
+      const activeSlot = options.activeSlotIndex;
+      if (
+        typeof activeSlot === 'number' &&
+        snapSlots.includes(activeSlot) &&
+        panes[activeSlot]?.url &&
+        activeSlot !== savedStageSnapshot.mainSlotIndex
+      ) {
+        nextMain = activeSlot;
+        nextDockOrder = savedStageSnapshot.dockOrder.map((slot) =>
+          slot === activeSlot ? savedStageSnapshot.mainSlotIndex : slot
+        );
+      } else {
+        nextMain = savedStageSnapshot.mainSlotIndex;
+        nextDockOrder = [...savedStageSnapshot.dockOrder];
+      }
+    } else if (prevWasSparse && prevVisualOrder.length >= 2) {
       nextMain =
         typeof options.activeSlotIndex === 'number' &&
         prevVisualOrder.includes(options.activeSlotIndex) &&
@@ -1070,6 +1152,7 @@ export function changeLayoutInSettings(
       ...(prevWasSparse || (prev.stageDockOrder && prev.stageDockOrder.length > 0)
         ? { stageDockOrder: nextDockOrder }
         : {}),
+      lastStageSnapshot: undefined,
       dualSplitReversed: undefined,
       customLayout: undefined,
       splitRatios: { col: prev.splitRatios?.col ?? 50, row: DEFAULT_STAGE_ROW_RATIO },
@@ -1103,6 +1186,12 @@ export function changeLayoutInSettings(
   let soloSlotIndex = prev.soloSlotIndex;
   let stageMainSlotIndex = prev.stageMainSlotIndex;
   let stageDockOrder = prev.stageDockOrder;
+  let lastStageSnapshot = prev.layout === 'stage'
+    ? {
+        mainSlotIndex: resolveStageMainSlotIndex(prev),
+        dockOrder: resolveStageDockOrder(prev, options.stageDockOrderOverride),
+      }
+    : sanitizeStageLayoutSnapshot(prev.lastStageSnapshot, panes.length);
   const migratedSlotMap: Array<{ from: number; to: number }> = [];
   let firstMigration: { from: number; to: number } | null = null;
 
@@ -1164,6 +1253,12 @@ export function changeLayoutInSettings(
     if (Array.isArray(stageDockOrder)) {
       stageDockOrder = stageDockOrder.map((s) => currentPosOfOrig.get(s) ?? s);
     }
+    if (lastStageSnapshot) {
+      lastStageSnapshot = {
+        mainSlotIndex: currentPosOfOrig.get(lastStageSnapshot.mainSlotIndex) ?? lastStageSnapshot.mainSlotIndex,
+        dockOrder: lastStageSnapshot.dockOrder.map((s) => currentPosOfOrig.get(s) ?? s),
+      };
+    }
   } else if (soloSlotIndex !== null && soloSlotIndex >= targetCount) {
     soloSlotIndex = null;
   }
@@ -1175,6 +1270,7 @@ export function changeLayoutInSettings(
     soloSlotIndex,
     ...(stageMainSlotIndex !== undefined ? { stageMainSlotIndex } : {}),
     ...(stageDockOrder !== undefined ? { stageDockOrder } : {}),
+    ...(lastStageSnapshot ? { lastStageSnapshot } : { lastStageSnapshot: undefined }),
     dualSplitReversed: preserveReversedDual ? true : undefined,
     customLayout: undefined,
     splitRatios:

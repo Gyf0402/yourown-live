@@ -32,6 +32,12 @@ import {
   getVisualSlotOrder,
   type LivePaneUrlSnapshot,
 } from '../../shared/stage-layout';
+import { resolveEffectiveStageDockPlaybackPrefs } from '../../shared/stage-dock-settings';
+import {
+  computeStagePreviewPlan,
+  type StagePreviewSlotMeta,
+} from '../../shared/stage-preview-plan';
+import { isDirectStreamTargetEligible } from '../../shared/playback-target';
 import type {
   AppSettings,
   AuthStatusMap,
@@ -41,12 +47,14 @@ import type {
   DanmakuArea,
   DanmakuMode,
   DirectStreamResult,
+  LiveRoomStatus,
   PaneSlot,
   PaneViewMode,
   PlatformId,
   SplitRatios,
 } from '../../shared/types';
 import { LivePane, type BookmarkFromPane, type PaneRoomBinding } from './LivePane';
+import { StageStatusCard } from './StageStatusCard';
 import type { MiniSwitchablePaneItem } from './MiniWindowControls';
 import type { RoomPlaybackDelayUpdate } from '../../shared/room-playback-delay';
 
@@ -55,6 +63,11 @@ interface SplitGridProps {
   channels: ReadonlyArray<Channel>;
   stageMainSlotIndex: number;
   stageDockOrder: ReadonlyArray<number>;
+  stageMultiscreenActive?: boolean;
+  stageDockHoldingLeases?: boolean;
+  stageLeaseRecoveryEpoch?: number;
+  stageSessionId?: string;
+  liveStatuses?: Readonly<Record<string, LiveRoomStatus>>;
   onPromoteStageMain: (slotIndex: number) => void;
   bossHidden: boolean;
   windowHidden: boolean;
@@ -239,6 +252,11 @@ export function SplitGrid({
   channels,
   stageMainSlotIndex,
   stageDockOrder,
+  stageMultiscreenActive = false,
+  stageDockHoldingLeases = false,
+  stageLeaseRecoveryEpoch = 0,
+  stageSessionId,
+  liveStatuses,
   onPromoteStageMain,
   bossHidden,
   windowHidden,
@@ -319,6 +337,10 @@ export function SplitGrid({
   const [containerSize, setContainerSize] = useState<CustomContainerSize | null>(null);
   const [dropPreview, setDropPreview] = useState<PreviewOverlayState | null>(null);
   const [appendZoneHot, setAppendZoneHot] = useState(false);
+  const [visibleDockSlots, setVisibleDockSlots] = useState<number[]>([]);
+  const [singleManualPreviews, setSingleManualPreviews] = useState<number[]>([]);
+  const singleLruRef = useRef<Record<number, number>>({});
+  const singlePrevLiveRef = useRef<number[]>([]);
   const autoScrollRef = useRef<{ rafId: number | null; speed: number }>({ rafId: null, speed: 0 });
   const customDragRatioRef = useRef<number>(0.5);
   const customDragDirtyRef = useRef(false);
@@ -369,7 +391,132 @@ export function SplitGrid({
     visualIndexMap.has(maximizedSlotIndex)
       ? maximizedSlotIndex
       : null;
-  const canMaximize = visibleCount > 1;
+  // Decouple multiscreen ownership from fullscreen/maximize so entering fullscreen on Main NEVER
+  // mounts 81 background dock LivePanes or bypasses main playback leases!
+  const isMultiscreenMainOnly =
+    isStageLayout &&
+    stageMultiscreenActive &&
+    !isMiniActive;
+
+  // Single-window fallback decode budget protection: stays active across normal, maximized,
+  // fullscreen, and Mini modes whenever > decodeCap dock slots exist, preventing 82-pane avalanche!
+  const singleWindowDecodeCap = useMemo(
+    () => resolveEffectiveStageDockPlaybackPrefs(settings).decodeCap,
+    [settings]
+  );
+  const singleWindowBudgetActive =
+    isStageLayout &&
+    !isMultiscreenMainOnly &&
+    !(stageMultiscreenActive && isMiniActive) &&
+    singleWindowDecodeCap !== 'unlimited' &&
+    stageDockOrder.length > singleWindowDecodeCap;
+
+  useEffect(() => {
+    if (!singleWindowBudgetActive) {
+      setVisibleDockSlots([]);
+      setSingleManualPreviews([]);
+      singlePrevLiveRef.current = [];
+      return;
+    }
+    const grid = gridRef.current;
+    if (!grid || typeof IntersectionObserver === 'undefined') return;
+    const visSet = new Set<number>();
+    const io = new IntersectionObserver(
+      (entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const slot = Number((entry.target as HTMLElement).dataset.paneSlot);
+          if (!Number.isInteger(slot)) continue;
+          if (entry.isIntersecting) {
+            if (!visSet.has(slot)) {
+              visSet.add(slot);
+              changed = true;
+            }
+          } else if (visSet.delete(slot)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          setVisibleDockSlots([...visSet]);
+        }
+      },
+      { root: grid, rootMargin: '0px 180px 0px 180px', threshold: 0.05 }
+    );
+    const nodes = grid.querySelectorAll<HTMLElement>('.pane-wrapper.is-stage-dock[data-pane-slot]');
+    nodes.forEach((n) => io.observe(n));
+    return () => io.disconnect();
+  }, [singleWindowBudgetActive, stageDockOrder]);
+
+  const singleWindowCardSlotSet = useMemo(() => {
+    if (!singleWindowBudgetActive) return null;
+    const metaMap = new Map<number, StagePreviewSlotMeta>();
+    for (const slot of stageDockOrder) {
+      const pane = settings.panes[slot];
+      const occupied = Boolean(pane?.url);
+      const directPlayable = Boolean(
+        pane &&
+          occupied &&
+          castSuspendedSlotIndex !== slot &&
+          !(pausedSlots?.has(slot)) &&
+          isDirectStreamTargetEligible({
+            url: pane.url,
+            platform: pane.platform,
+            mode: pane.mode,
+          })
+      );
+      metaMap.set(slot, { slotIndex: slot, occupied, directPlayable });
+    }
+    const plan = computeStagePreviewPlan({
+      dockOrder: stageDockOrder,
+      pageSize: stageDockOrder.length,
+      pageIndex: 0,
+      decodeCap: singleWindowDecodeCap,
+      slots: metaMap,
+      visibleSlotsOverride: visibleDockSlots.length > 0 ? visibleDockSlots : undefined,
+      previousLiveSlots: singlePrevLiveRef.current,
+      manualPreviewSlots: singleManualPreviews,
+      lruTimestamps: singleLruRef.current,
+    });
+    singlePrevLiveRef.current = plan.liveSlots;
+    const cardSet = new Set(plan.cardSlots);
+    // Never replace the actively focused fullscreen / maximized / mini target slot with a status card
+    if (fullscreenSlotIndex !== null) cardSet.delete(fullscreenSlotIndex);
+    if (effectiveMaxSlot !== null) cardSet.delete(effectiveMaxSlot);
+    if (miniSlotIndex !== null) cardSet.delete(miniSlotIndex);
+    return cardSet;
+  }, [
+    singleWindowBudgetActive,
+    stageDockOrder,
+    settings.panes,
+    castSuspendedSlotIndex,
+    pausedSlots,
+    singleWindowDecodeCap,
+    visibleDockSlots,
+    singleManualPreviews,
+    fullscreenSlotIndex,
+    effectiveMaxSlot,
+    miniSlotIndex,
+  ]);
+
+  const handleRequestSingleWindowPreview = useCallback((slotIndex: number) => {
+    singleLruRef.current[slotIndex] = Date.now();
+    setSingleManualPreviews((prev) => [slotIndex, ...prev.filter((s) => s !== slotIndex)].slice(0, 25));
+  }, []);
+
+  const displayedPanes = useMemo(() => {
+    if (isMultiscreenMainOnly) {
+      const mainPane = settings.panes[stageMainSlotIndex];
+      return mainPane ? [mainPane] : visiblePanes.slice(0, 1);
+    }
+    // Entering Mini from multiscreen mounts ONLY the mini target slot (never 81 background dock panes)
+    if (stageMultiscreenActive && isMiniActive && miniSlotIndex !== null) {
+      const miniPane = settings.panes[miniSlotIndex];
+      return miniPane ? [miniPane] : visiblePanes.slice(0, 1);
+    }
+    return visiblePanes;
+  }, [isMultiscreenMainOnly, stageMultiscreenActive, isMiniActive, miniSlotIndex, settings.panes, stageMainSlotIndex, visiblePanes]);
+
+  const canMaximize = visibleCount > 1 && !isMultiscreenMainOnly;
   const isCustomPositioned = isCustomLayout && Boolean(validCustomTree) && effectiveMaxSlot === null && !isMiniActive && !isFullscreenActive;
 
   const customGeometry = useMemo(
@@ -824,7 +971,7 @@ export function SplitGrid({
   }, [activeDrag, onCommitDrop, stopAutoScroll]);
 
   const gridStyle: CSSProperties = {};
-  if (effectiveMaxSlot !== null) {
+  if (effectiveMaxSlot !== null || isMultiscreenMainOnly) {
     gridStyle.gridTemplateColumns = '1fr';
     gridStyle.gridTemplateRows = '1fr';
   } else if (isStageLayout) {
@@ -850,11 +997,13 @@ export function SplitGrid({
   const showRowHandle =
     !isMiniActive &&
     !isCustomLayout &&
+    !isMultiscreenMainOnly &&
     effectiveMaxSlot === null &&
     (isStageLayout || settings.layout === '2x1' || settings.layout === '1+2' || settings.layout === '2x2');
   const rowDividerTop = getRowDividerTop(rowRatio, isStageLayout ? stageTrackInset : null);
   const showStageAppendZone =
     isStageLayout &&
+    !isMultiscreenMainOnly &&
     Boolean(activeDrag) &&
     effectiveMaxSlot === null &&
     !isMiniActive &&
@@ -869,6 +1018,8 @@ export function SplitGrid({
       <div
         ref={gridRef}
         className={`split-grid ${getLayoutClassName(settings.layout)} ${
+          isMultiscreenMainOnly ? 'is-multiscreen-main-only' : ''
+        } ${
           effectiveMaxSlot !== null ? 'has-maximized' : ''
         } ${anyDividerDragging ? 'is-resizing' : ''} ${activeDrag ? 'is-drag-active' : ''}`}
         style={gridStyle}
@@ -877,7 +1028,7 @@ export function SplitGrid({
         onDrop={handleGridDrop}
       >
         {/* 播放器始终按物理槽位升序挂在同一父节点，纯视觉重排/拆分均零重载。 */}
-        {visiblePanes.map((pane) => {
+        {displayedPanes.map((pane) => {
           const visualIndex = visualIndexMap.get(pane.slotIndex) ?? 0;
           const isSolo = settings.soloSlotIndex === pane.slotIndex;
           const authPlatform = isLivePlatform(pane.platform)
@@ -896,6 +1047,56 @@ export function SplitGrid({
           const isHiddenByFullscreen =
             fullscreenSlotIndex !== null && fullscreenSlotIndex !== pane.slotIndex;
           const stageRole = isStageLayout ? (pane.slotIndex === stageMainSlotIndex ? 'main' : 'dock') : undefined;
+          const dockCol = stageRole === 'dock' ? stageDockOrder.indexOf(pane.slotIndex) + 1 : undefined;
+          const canRemovePane =
+            (isCustomLayout && visibleCount > 1) ||
+            (isStageLayout && stageRole === 'dock' && dockCount > MIN_STAGE_DOCK_SLOTS);
+
+          // Single-window fallback budget protection: render lightweight status card for over-budget dock slots
+          if (
+            stageRole === 'dock' &&
+            singleWindowCardSlotSet !== null &&
+            singleWindowCardSlotSet.has(pane.slotIndex)
+          ) {
+            const directEligible = isDirectStreamTargetEligible({
+              url: pane.url,
+              platform: pane.platform,
+              mode: pane.mode,
+            });
+            const cardLiveStatus = pane.channelId ? liveStatuses?.[pane.channelId] : undefined;
+            return (
+              <div
+                key={pane.slotIndex}
+                data-pane-slot={pane.slotIndex}
+                className={`pane-wrapper is-stage-dock is-stage-budget-card${
+                  flashSlotIndex === pane.slotIndex ? ' is-focus-flash' : ''
+                }`}
+                style={dockCol !== undefined ? { gridColumn: dockCol } : undefined}
+              >
+                <StageStatusCard
+                  slotIndex={pane.slotIndex}
+                  platform={pane.platform}
+                  title={pane.title}
+                  mode={pane.mode}
+                  liveStatus={cardLiveStatus}
+                  muted={pane.muted}
+                  paused={pausedSlots?.has(pane.slotIndex) ?? false}
+                  castSuspended={castSuspendedSlotIndex === pane.slotIndex}
+                  canLoadPreview={
+                    directEligible &&
+                    castSuspendedSlotIndex !== pane.slotIndex &&
+                    !(pausedSlots?.has(pane.slotIndex))
+                  }
+                  compact
+                  onPromote={onPromoteStageMain}
+                  onLoadPreview={handleRequestSingleWindowPreview}
+                  onToggleMute={onToggleMute}
+                  onRemove={canRemovePane ? onRemovePane : undefined}
+                />
+              </div>
+            );
+          }
+
           const miniPaneState = resolveMiniPaneState(pane.slotIndex, miniSlotIndex, {
             isMaximized,
             isHiddenByMaximize,
@@ -926,9 +1127,6 @@ export function SplitGrid({
             }
           }
 
-          const canRemovePane =
-            (isCustomLayout && visibleCount > 1) ||
-            (isStageLayout && stageRole === 'dock' && dockCount > MIN_STAGE_DOCK_SLOTS);
           const removePaneTitle = isStageLayout
             ? '关闭并移除此副屏'
             : '关闭并移除此分屏格';
@@ -949,7 +1147,10 @@ export function SplitGrid({
               onPaneDragStart={onPaneDragStart}
               onPaneDragEnd={onPaneDragEnd}
               stageRole={stageRole}
-              stageDockColumn={stageRole === 'dock' ? stageDockOrder.indexOf(pane.slotIndex) + 1 : undefined}
+              stageDockColumn={dockCol}
+              stageMultiscreenActive={stageMultiscreenActive || stageDockHoldingLeases}
+              stageLeaseRecoveryEpoch={stageLeaseRecoveryEpoch}
+              stageSessionId={stageSessionId}
               onPromoteStageMain={onPromoteStageMain}
               isActive={activeSlotIndex === pane.slotIndex}
               isSolo={isSolo}
