@@ -2,7 +2,7 @@
 
 本文档说明如何在 Ubuntu 24.04 服务器上以 Docker 方式部署 `YourOwn Live` 无头局域网直播网关（提供 `/tv`、`/pad`、`/remote` 与独立端口管理后台 `/admin`）。
 
-请在 x86_64 服务器上安装 Docker 和 Docker Compose，下载 [v0.1.26 源码](https://github.com/Gyf0402/yourown-live/archive/refs/tags/v0.1.26.tar.gz) 并解压。在包含 `docker-compose.yml` 的目录中执行部署命令。首次使用且无需迁移桌面数据时，先运行 `sudo install -d -m 0700 -o 10001 -g 10001 /srv/yourown-live-data` 创建数据目录，随后直接按第 4 节启动。
+请在 x86_64 服务器上安装 Docker 和 Docker Compose，下载 [v0.1.27 源码](https://github.com/Gyf0402/yourown-live/archive/refs/tags/v0.1.27.tar.gz) 并解压。在包含 `docker-compose.yml` 的目录中执行部署命令。首次使用且无需迁移桌面数据时，先运行 `sudo install -d -m 0700 -o 10001 -g 10001 /srv/yourown-live-data` 创建数据目录，随后直接按第 4 节启动。
 
 > 下文示例中的 `192.168.1.100`、`192.168.1.0/24`、`/srv/yourown-live-data` 与 `<your-server>` 均为示例占位值，请按实际局域网环境替换。
 
