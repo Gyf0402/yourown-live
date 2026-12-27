@@ -43,7 +43,7 @@ export function AdminApp() {
   const [status, setStatus] = useState<AdminStatusPayload | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [scaleDraft, setScaleDraft] = useState('1.45');
+  const [scaleDraft, setScaleDraft] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const loadStatus = useCallback(async () => {
@@ -51,11 +51,11 @@ export function AdminApp() {
     if (code === 401) {
       setAuthenticated(false);
       setStatus(null);
+      setScaleDraft(null);
       return;
     }
     if (data.ok) {
       setStatus(data);
-      setScaleDraft(String(data.cast.tvDanmakuScale ?? 1.45));
     } else {
       setNotice({ kind: 'err', text: data.error || '读取网关状态失败' });
     }
@@ -101,6 +101,7 @@ export function AdminApp() {
     await apiJson('/admin/api/logout', { method: 'POST', body: '{}' });
     setAuthenticated(false);
     setStatus(null);
+    setScaleDraft(null);
   };
 
   const handleRefreshQr = async (role: 'pad' | 'remote') => {
@@ -152,12 +153,17 @@ export function AdminApp() {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (code === 200 && data.ok && data.persisted !== false) {
+      const saved = code === 200 && data.ok && data.persisted !== false;
+      if (saved) {
         setNotice({ kind: 'ok', text: okText });
       } else {
         setNotice({ kind: 'err', text: data.error || `切换失败 (HTTP ${code})` });
       }
       await loadStatus();
+      if (saved && payload.type === 'update-danmaku-prefs') {
+        // Keep any edit made while the request was in flight.
+        setScaleDraft((current) => current === scaleDraft ? null : current);
+      }
     } finally {
       setBusy(false);
     }
@@ -252,6 +258,7 @@ export function AdminApp() {
   }
 
   const cast = status?.cast;
+  const scaleValue = scaleDraft ?? String(cast?.tvDanmakuScale ?? 1.45);
   const tvQr = qrDataUrl(status?.qr.tv ?? null);
   const padQr = qrDataUrl(status?.qr.pad ?? null);
   const remoteQr = qrDataUrl(status?.qr.remote ?? null);
@@ -363,13 +370,13 @@ export function AdminApp() {
               step="0.05"
               className="input"
               style={{ width: 110 }}
-              value={scaleDraft}
+              value={scaleValue}
               onChange={(e) => setScaleDraft(e.target.value)}
             />
             <button
               className="btn"
               disabled={busy}
-              onClick={() => void handleTvCommand({ type: 'update-danmaku-prefs', danmakuScale: Number(scaleDraft) }, '已保存 TV 弹幕缩放')}
+              onClick={() => void handleTvCommand({ type: 'update-danmaku-prefs', danmakuScale: Number(scaleValue) }, '已保存 TV 弹幕缩放')}
             >
               保存
             </button>
