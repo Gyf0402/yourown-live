@@ -94,8 +94,203 @@
   transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
 }
 
-.split-grid.layout-stage.has-maximized {
+.split-grid.layout-stage.has-maximized,
+.split-grid.layout-stage.is-multiscreen-main-only {
   overflow-x: hidden;
+}
+
+.split-grid.layout-stage.is-multiscreen-main-only .pane-wrapper.is-stage-main {
+  width: 100%;
+  height: 100%;
+}
+
+/* Stage status card (shared by single-window fallback & multi-screen dock) */
+.stage-status-card {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  color: var(--text-1);
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  border-radius: inherit;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.stage-status-card:hover {
+  background: var(--bg-elevated, var(--bg-surface));
+}
+
+.stage-status-card.is-compact {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.stage-status-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.stage-status-card-badges,
+.stage-status-card-meta-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.stage-status-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.stage-status-chip.tone-live {
+  background: rgba(34, 197, 94, 0.14);
+  color: #16a34a;
+}
+
+.stage-status-chip.tone-replay {
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+}
+
+.stage-status-chip.tone-web {
+  background: rgba(59, 130, 246, 0.14);
+  color: #2563eb;
+}
+
+.stage-status-chip.tone-cast {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.stage-status-platform {
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.stage-status-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  margin: auto 0;
+}
+
+.stage-status-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-status-card-subtitle {
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-status-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.stage-status-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.stage-status-action-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover, var(--bg-subtle));
+}
+
+.stage-status-action-btn.is-primary {
+  margin-left: auto;
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
+}
+
+.stage-status-action-btn.is-primary:hover {
+  filter: brightness(1.06);
+}
+
+.stage-status-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.stage-status-icon-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.stage-status-icon-btn.is-active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.stage-status-icon-btn.is-danger:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
 }
 
 .split-grid.layout-stage.has-maximized .pane-wrapper.is-maximized:not(.is-player-fullscreen) {

@@ -19,5 +19,5 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true
   },
-  "include": ["src/renderer", "src/shared", "src/pad", "src/tv", "src/remote", "src/admin"]
+  "include": ["src/renderer", "src/shared", "src/pad", "src/tv", "src/remote", "src/admin", "src/stage-dock"]
 }

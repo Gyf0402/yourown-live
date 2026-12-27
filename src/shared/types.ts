@@ -149,6 +149,36 @@ export interface LayoutPresetSlot {
   webUserAgentMode?: WebUserAgentMode;
 }
 
+export interface StageGridSize {
+  rows: number;
+  cols: number;
+}
+
+export type StageDecodeCap = 9 | 16 | 25 | 'unlimited';
+
+export interface StageDockWindowPreferences {
+  displayId?: number;
+  bounds?: { x: number; y: number; width: number; height: number };
+  maximized?: boolean;
+  alwaysOnTop?: boolean;
+}
+
+export interface StageMultiscreenSettings {
+  enabled: boolean;
+  multiscreenRevision?: number;
+  grid: StageGridSize;
+  decodeCap: StageDecodeCap;
+  preferredQuality?: StageQualityMode;
+  compactFlvBuffer?: boolean;
+  danmakuEnabled?: boolean;
+  window?: StageDockWindowPreferences;
+}
+
+export interface StageLayoutSnapshot {
+  mainSlotIndex: number;
+  dockOrder: number[];
+}
+
 export interface LayoutPreset {
   id: string;
   name: string;
@@ -158,6 +188,7 @@ export interface LayoutPreset {
   stageDockCount?: number;
   stageMainSlotIndex?: number;
   stageDockOrder?: number[];
+  preferredStageGrid?: StageGridSize;
   dualSplitReversed?: boolean;
   customLayout?: CustomLayoutNode;
   soloSlotIndex: number | null;
@@ -176,6 +207,8 @@ export interface AppSettings {
   stageDockCount?: number;
   stageMainSlotIndex?: number;
   stageDockOrder?: number[];
+  stageMultiscreen?: StageMultiscreenSettings;
+  lastStageSnapshot?: StageLayoutSnapshot;
   dualSplitReversed?: boolean;
   customLayout?: CustomLayoutNode;
   sidebarCollapsed: boolean;
@@ -598,6 +631,7 @@ export interface HotUpdateMetadata {
   nativeCoreHash: string;
   mainDepsHash: string;
   requireFullUpdate: boolean;
+  stageMultiscreen?: boolean;
   entry: string;
 }
 
@@ -944,8 +978,87 @@ export interface CastServerStatus {
   error?: string;
 }
 
+export interface StageMultiscreenMainAPI {
+  syncContext: (ctx: {
+    enabled: boolean;
+    stageActive: boolean;
+    mainReady: boolean;
+    sessionId: string;
+    savedWindowPrefs?: StageDockWindowPreferences;
+  }) => Promise<{
+    state: string;
+    visible: boolean;
+    enabled: boolean;
+    alwaysOnTop: boolean;
+    fullScreen: boolean;
+    displayId: number | null;
+    displayCount: number;
+    crashCount: number;
+    error?: string;
+  }>;
+  pushSnapshot: (snapshot: unknown) => Promise<void>;
+  pushLibrary: (library: unknown) => Promise<void>;
+  sendCommandResult: (commandId: string, result: unknown) => Promise<void>;
+  onDockCommand: (callback: (envelope: unknown) => void) => () => void;
+  onDockWindowStateChanged: (callback: (info: {
+    state: string;
+    visible: boolean;
+    enabled: boolean;
+    alwaysOnTop: boolean;
+    fullScreen: boolean;
+    displayId: number | null;
+    displayCount: number;
+    crashCount: number;
+    error?: string;
+  }) => void) => () => void;
+  onUserClosedDock: (callback: () => void) => () => void;
+  onDockWindowPrefsChanged: (callback: (prefs: StageDockWindowPreferences) => void) => () => void;
+  onDockCrashFallback: (callback: (payload: { reason: string; willAutoRecover: boolean }) => void) => () => void;
+  focusDock: () => Promise<void>;
+  getWindowState: () => Promise<{
+    state: string;
+    visible: boolean;
+    enabled: boolean;
+    alwaysOnTop: boolean;
+    fullScreen: boolean;
+    displayId: number | null;
+    displayCount: number;
+    crashCount: number;
+    error?: string;
+  }>;
+  acquirePlaybackLease: (req: {
+    slotIndex: number;
+    roomKey: string;
+    bindingGeneration: number;
+    sessionId: string;
+  }) => Promise<{ ok: true; leaseId: string } | { ok: false; reason?: string }>;
+  releasePlaybackLease: (leaseId: string) => Promise<void>;
+  onRevokeLeases: (callback: (leaseIds: string[], reason: string) => void) => () => void;
+  startCrossWindowDrag: (payload: {
+    dragId: string;
+    channelId: string;
+    displayName: string;
+    platform: ChannelPlatform;
+    sourceSessionId: string;
+  }) => Promise<boolean>;
+  endCrossWindowDrag: (dragId?: string) => Promise<void>;
+  cancelCrossWindowDrag: (dragId?: string) => Promise<void>;
+  getDiagnostics: () => Promise<{
+    activeDesktopPlaybackLeases: number;
+    activeMainPlaybackLeases: number;
+    activeDockPlaybackLeases: number;
+    revokingLeases: number;
+    forcedTimeoutRecoveries: number;
+    pendingStreamResolutions: number;
+    inflightStreamResolutions: number;
+    discardedStaleResults: number;
+    coalescedHits: number;
+  }>;
+}
+
 export interface LiveHubAPI {
   platform: NodeJS.Platform;
+  stageMultiscreen?: StageMultiscreenMainAPI;
   loadState: () => Promise<PersistedState | null>;
   onStateReadOnlyRecovery: (callback: (readOnly: boolean) => void) => () => void;
   saveState: (state: PersistedState) => Promise<number | void>;

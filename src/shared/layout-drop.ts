@@ -146,7 +146,7 @@ function edgeToSplit(edge: Exclude<DropEdge, 'center'>): {
   }
 }
 
-function paneMatchesChannel(
+export function paneMatchesChannel(
   pane: PaneSlot | undefined,
   channel: Channel,
   channels?: ReadonlyArray<Channel>

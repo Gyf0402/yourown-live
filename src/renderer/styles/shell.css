@@ -398,6 +398,35 @@
   cursor: default;
 }
 
+.stage-multiscreen-controls {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-track);
+}
+
+.topbar .stage-multiscreen-controls .stage-multiscreen-btn {
+  width: auto;
+  padding: 0 9px;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.topbar .stage-multiscreen-controls .stage-multiscreen-btn.active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.topbar .stage-multiscreen-controls .stage-multiscreen-focus-btn {
+  width: 28px;
+  color: var(--accent-text);
+}
+
 .layout-pill {
   position: relative;
   display: inline-flex;
