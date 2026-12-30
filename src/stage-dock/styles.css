@@ -388,7 +388,7 @@ button {
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 
-.sd-tile:hover {
+.sd-tile:where(:not(.is-pointer-idle)):hover {
   border-color: var(--accent);
 }
 
@@ -543,13 +543,18 @@ button {
   align-items: center;
   gap: 2px;
   opacity: 0;
-  pointer-events: auto;
+  pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease);
 }
 
-.sd-preview-player:hover .sd-tile-hud-actions,
-.sd-preview-player:focus-within .sd-tile-hud-actions {
+.sd-tile:where(:not(.is-pointer-idle)) .sd-preview-player:hover .sd-tile-hud-actions {
   opacity: 1;
+  pointer-events: auto;
+}
+
+.sd-tile-hud-actions:has(:focus-visible) {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .sd-hud-btn {
@@ -597,7 +602,7 @@ button {
   transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 
-.sd-preview-player:hover .sd-tile-promote-pill {
+.sd-tile:where(:not(.is-pointer-idle)) .sd-preview-player:hover .sd-tile-promote-pill {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }

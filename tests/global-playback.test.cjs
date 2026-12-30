@@ -704,6 +704,29 @@ function loadLivePaneModule(replacements = {}, globals = {}) {
         usePlaybackLease: () => ({ leaseId: null, granted: true, waiting: false, blockedReason: null }),
       };
     }
+    if (id === '../hooks/usePanePointerIdle') {
+      return {
+        hasPaneInteractiveDomLock: () => false,
+        usePanePointerIdle: () => ({
+          isIdle: false,
+          isIdleRef: { current: false },
+          isHoveredRef: { current: false },
+          setLock: () => {},
+          setDragLocked: () => {},
+          notifyExternalActivity: () => {},
+          handlers: {
+            onMouseEnter: () => {},
+            onMouseLeave: () => {},
+            onMouseMove: () => {},
+            onPointerDownCapture: () => {},
+            onWheelCapture: () => {},
+            onFocusCapture: () => {},
+            onBlurCapture: () => {},
+            onKeyDownCapture: () => {},
+          },
+        }),
+      };
+    }
     if (id.startsWith('../shared/') || id.startsWith('../../shared/')) {
       return require(path.join(repoRoot, 'dist-electron', 'shared', `${path.basename(id)}.js`));
     }

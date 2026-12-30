@@ -1056,6 +1056,15 @@ export interface StageMultiscreenMainAPI {
   }>;
 }
 
+export interface WebviewPointerActivityPayload {
+  webContentsId: number;
+  kind: 'move' | 'down' | 'up' | 'wheel';
+  screenX?: number;
+  screenY?: number;
+  movementX?: number;
+  movementY?: number;
+}
+
 export interface LiveHubAPI {
   platform: NodeJS.Platform;
   stageMultiscreen?: StageMultiscreenMainAPI;
@@ -1103,6 +1112,9 @@ export interface LiveHubAPI {
   importAuthCookies: (platforms?: PlatformId[]) => Promise<CookieTransferResult>;
   getWebviewPreloadPath: () => Promise<string>;
   wakeWebview: (webContentsId: number, width?: number, height?: number) => Promise<void>;
+  onWebviewPointerActivity?: (
+    callback: (payload: WebviewPointerActivityPayload) => void
+  ) => () => void;
   registerFreeWebContents: (webContentsId: number) => Promise<void>;
   resolveLiveInput: (rawInput: string, fallbackPlatform?: ChannelPlatform) => Promise<ResolvedLiveInput>;
   resolveStream: (req: DirectStreamRequest) => Promise<DirectStreamResult>;

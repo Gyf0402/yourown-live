@@ -393,6 +393,11 @@ interface DirectPlayerProps {
     protocol: 'FLV' | 'HLS';
     latencySec: number | null;
   }) => void;
+  paneIdleManaged?: boolean;
+  panePointerIdleRef?: React.RefObject<boolean>;
+  paneHoveredRef?: React.RefObject<boolean>;
+  paneWakeSeq?: number;
+  onWindowedControlsLockChange?: (locked: boolean) => void;
   onError?: (reason: string, mediaEpoch?: number) => void;
 }
 
@@ -491,6 +496,11 @@ export function DirectPlayer({
   onError,
   navigationGeneration,
   getNavigationGeneration,
+  paneIdleManaged = false,
+  panePointerIdleRef,
+  paneHoveredRef,
+  paneWakeSeq = 0,
+  onWindowedControlsLockChange,
 }: DirectPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -519,6 +529,21 @@ export function DirectPlayer({
   compactBufferRef.current = compactFlvBuffer;
   const [localFullscreen, setLocalFullscreen] = useState(false);
   const isFullscreen = onToggleFullscreen ? Boolean(controlledFullscreen) : localFullscreen;
+  const isPaneIdleManaged = Boolean(
+    paneIdleManaged &&
+      !isFullscreen &&
+      !miniMode &&
+      !padMode &&
+      !tvMode &&
+      !compactDock &&
+      !previewMode
+  );
+  const isPaneIdleManagedRef = useRef(isPaneIdleManaged);
+  isPaneIdleManagedRef.current = isPaneIdleManaged;
+  const panePointerIdleRefProp = useRef(panePointerIdleRef);
+  panePointerIdleRefProp.current = panePointerIdleRef;
+  const paneHoveredRefProp = useRef(paneHoveredRef);
+  paneHoveredRefProp.current = paneHoveredRef;
   const [controlsIdle, setControlsIdle] = useState(false);
   const [liveBadge, setLiveBadge] = useState<string>('FLV');
   const [videoReady, setVideoReady] = useState(false);
@@ -630,6 +655,7 @@ export function DirectPlayer({
   const volumeRef = useRef(volume);
   const dmPanelOpenRef = useRef(dmPanelOpen);
   const composerOpenRef = useRef(composerOpen);
+  const controlsPopupOpenRef = useRef(false);
   const externalPausedRef = useRef(externalPaused);
   externalPausedRef.current = externalPaused;
   const userPausedRef = useRef(false);
@@ -651,6 +677,14 @@ export function DirectPlayer({
   volumeRef.current = volumeScopeChanged ? propVolume : volume;
   dmPanelOpenRef.current = dmPanelOpen;
   composerOpenRef.current = composerOpen;
+  controlsPopupOpenRef.current = Boolean(
+    dmPanelOpen ||
+      composerOpen ||
+      scDrawerOpen ||
+      miniMoreOpen ||
+      volumePopoverOpen ||
+      pendingBoostConfirm
+  );
   onPlayingRef.current = onPlaying;
   onStatsRef.current = onStats;
   onPlaybackSampleRef.current = onPlaybackSample;
@@ -946,6 +980,34 @@ export function DirectPlayer({
     setControlsIdle(false);
     scheduleIdleHide();
   }, [scheduleIdleHide]);
+
+  const windowedControlsLocked = Boolean(
+    isPaneIdleManaged &&
+      (dmPanelOpen ||
+        composerOpen ||
+        scDrawerOpen ||
+        volumePopoverOpen ||
+        Boolean(pendingBoostConfirm) ||
+        chatAdjusting)
+  );
+  const onWindowedControlsLockChangeRef = useRef(onWindowedControlsLockChange);
+  onWindowedControlsLockChangeRef.current = onWindowedControlsLockChange;
+
+  useEffect(() => {
+    onWindowedControlsLockChangeRef.current?.(windowedControlsLocked);
+  }, [windowedControlsLocked]);
+
+  useEffect(() => {
+    return () => {
+      onWindowedControlsLockChangeRef.current?.(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isPaneIdleManaged || !paneWakeSeq) return;
+    const latest = latestBadgeTextRef.current;
+    setLiveBadge((prev) => (prev === latest ? prev : latest));
+  }, [isPaneIdleManaged, paneWakeSeq]);
 
   useEffect(() => {
     if ((!isFullscreen && !miniMode) || padMode) {
@@ -2640,11 +2702,15 @@ export function DirectPlayer({
         .filter(Boolean)
         .join(' · ');
       latestBadgeTextRef.current = nextBadge;
+      const effectiveHovered = isPaneIdleManagedRef.current
+        ? Boolean(paneHoveredRefProp.current?.current ?? playerHoveredRef.current)
+        : playerHoveredRef.current;
+      const paneIdleHidden =
+        isPaneIdleManagedRef.current && Boolean(panePointerIdleRefProp.current?.current);
       const controlsVisible =
-        playerHoveredRef.current ||
+        (effectiveHovered && !paneIdleHidden) ||
         userPausedRef.current ||
-        dmPanelOpenRef.current ||
-        composerOpenRef.current;
+        controlsPopupOpenRef.current;
       if (controlsVisible) {
         setLiveBadge((prev) => (prev === nextBadge ? prev : nextBadge));
       }
@@ -2845,6 +2911,8 @@ export function DirectPlayer({
       ref={containerRef}
       className={`direct-player-root ${isPaused ? 'is-paused' : ''} ${isFullscreen ? 'is-fullscreen' : ''} ${
         miniMode ? 'is-mini-mode' : ''
+      } ${
+        isPaneIdleManaged ? 'is-pane-idle-managed' : ''
       } ${
         isIdleHidden ? 'is-idle' : ''
       } ${!compactDock && (dmPanelOpen || composerOpen || scDrawerOpen || miniMoreOpen || volumePopoverOpen || Boolean(pendingBoostConfirm)) ? 'dm-menu-open' : ''} ${

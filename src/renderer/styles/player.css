@@ -644,18 +644,39 @@ button.danmaku-chat-row:focus-visible {
     transform 0.22s var(--ease);
 }
 
-.direct-player-root:hover .direct-controls-bar,
+.direct-player-root:where(:not(.is-pane-idle-managed)):hover .direct-controls-bar,
+.pane-wrapper.has-pointer-idle:hover:not(.is-pointer-idle) .direct-player-root.is-pane-idle-managed .direct-controls-bar,
 .direct-player-root.is-paused .direct-controls-bar,
 .direct-player-root.dm-menu-open .direct-controls-bar,
-.direct-controls-bar:focus-within {
+.direct-player-root:where(:not(.is-pane-idle-managed)) .direct-controls-bar:focus-within {
   opacity: 1;
   transform: none;
 }
 
-.direct-player-root:hover .direct-controls-bar > *,
+.direct-player-root:where(:not(.is-pane-idle-managed)):hover .direct-controls-bar > *,
+.pane-wrapper.has-pointer-idle:hover:not(.is-pointer-idle) .direct-player-root.is-pane-idle-managed .direct-controls-bar > *,
 .direct-player-root.is-paused .direct-controls-bar > *,
 .direct-player-root.dm-menu-open .direct-controls-bar > *,
-.direct-controls-bar:focus-within > * {
+.direct-player-root:where(:not(.is-pane-idle-managed)) .direct-controls-bar:focus-within > * {
+  pointer-events: auto;
+}
+
+/* Desktop windowed idle-managed panes: keep keyboard focus and open <select> visible without sticky mouse focus */
+.direct-player-root.is-pane-idle-managed .direct-controls-bar:has(:focus-visible) {
+  opacity: 1;
+  transform: none;
+}
+
+.direct-player-root.is-pane-idle-managed .direct-controls-bar:has(:focus-visible) > * {
+  pointer-events: auto;
+}
+
+.direct-player-root.is-pane-idle-managed .direct-controls-bar:has(select:open) {
+  opacity: 1;
+  transform: none;
+}
+
+.direct-player-root.is-pane-idle-managed .direct-controls-bar:has(select:open) > * {
   pointer-events: auto;
 }
 
@@ -865,7 +886,9 @@ button.danmaku-chat-row:focus-visible {
   animation: livehub-pulse 2s ease-out infinite;
 }
 
-.direct-player-root:not(:hover):not(.is-paused) .direct-live-dot::after {
+.direct-player-root:where(:not(.is-pane-idle-managed)):not(:hover):not(.is-paused) .direct-live-dot::after,
+.pane-wrapper.has-pointer-idle:not(:hover) .direct-player-root.is-pane-idle-managed:not(.is-paused) .direct-live-dot::after,
+.pane-wrapper.has-pointer-idle.is-pointer-idle .direct-player-root.is-pane-idle-managed:not(.is-paused) .direct-live-dot::after {
   animation: none;
 }
 
