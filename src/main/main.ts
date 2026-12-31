@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { attachWebviewWheel } from './webview-wheel';
 import { VersionedStateAuthority } from '../shared/cast-command';
 import { sanitizeLayoutPresets, sanitizeLayoutPresetsRevision } from '../shared/layout-presets';
 import {
@@ -48,6 +49,10 @@ import {
 } from '../shared/stage-layout';
 import { sanitizeStageMultiscreenSettings } from '../shared/stage-dock-settings';
 import { NORMAL_WINDOW_MIN_HEIGHT, NORMAL_WINDOW_MIN_WIDTH, createInitialMiniWindowState } from '../shared/mini-window';
+import {
+  createWebviewPointerActivityRelay,
+  type WebviewPointerActivityRelay,
+} from '../shared/pane-pointer-idle';
 import { clampVolume } from '../shared/volume';
 import type {
   ActiveWatchPanePayload,
@@ -69,6 +74,7 @@ import type {
   UpdateDownloadProgress,
   WatchStatsSaveOptions,
   WatchStatsStore,
+  WebviewPointerActivityPayload,
   WindowBounds,
 } from '../shared/types';
 import { WatchStatsTracker } from '../shared/watch-stats-tracker';
@@ -228,6 +234,10 @@ const loginWindows = new Map<PlatformId, BrowserWindow>();
 const extraWindows = new Set<BrowserWindow>();
 const freeWebContentsIds = new Set<number>();
 const mobileWebContentsIds = new Set<number>();
+const webviewPointerRelays = new Map<
+  number,
+  { relay: WebviewPointerActivityRelay; cleanup: () => void }
+>();
 let authSyncTimer: NodeJS.Timeout | null = null;
 let lastEmittedAuthJson = '';
 const danmakuAuthRevisions = { douyu: 0, bilibili: 0 };
@@ -2016,6 +2026,97 @@ function createMainWindow(initialState: PersistedState): void {
         guestContents.id,
         Boolean(meta.isMobile || /iPhone|Mobile/i.test(guestContents.getUserAgent() || ''))
       );
+    } else {
+      const guestId = guestContents.id;
+      webviewPointerRelays.get(guestId)?.cleanup();
+      const relay = createWebviewPointerActivityRelay({
+        onEmit: (ev) => {
+          if (
+            !mainWindow ||
+            mainWindow.isDestroyed() ||
+            mainWindow.webContents.isDestroyed() ||
+            guestContents.isDestroyed() ||
+            freeWebContentsIds.has(guestId)
+          ) {
+            return;
+          }
+          const payload: WebviewPointerActivityPayload = {
+            webContentsId: guestId,
+            ...ev,
+          };
+          mainWindow.webContents.send('livehub:webview-pointer-activity', payload);
+        },
+      });
+
+      const readFallbackCursor = () => {
+        try {
+          const pt = screen.getCursorScreenPoint();
+          return pt && Number.isFinite(pt.x) && Number.isFinite(pt.y) ? pt : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const handleBeforeMouseEvent = (_mouseEvent: Electron.Event, mouse: Electron.MouseInputEvent) => {
+        if (guestContents.isDestroyed() || freeWebContentsIds.has(guestId)) {
+          cleanup();
+          return;
+        }
+        relay.handleMouseEvent({
+          type: mouse.type,
+          x: mouse.x,
+          y: mouse.y,
+          globalX: mouse.globalX,
+          globalY: mouse.globalY,
+          movementX: mouse.movementX,
+          movementY: mouse.movementY,
+          fallbackScreenPoint: readFallbackCursor,
+        });
+      };
+
+      const detachWheel = attachWebviewWheel(guestContents, (input) => {
+        if (guestContents.isDestroyed() || freeWebContentsIds.has(guestId)) {
+          cleanup();
+          return;
+        }
+        relay.handleMouseEvent({ ...input, fallbackScreenPoint: readFallbackCursor });
+      });
+
+      const handleStartNavigation = (
+        details: Electron.Event<Electron.WebContentsWillNavigateEventParams> & {
+          isMainFrame?: boolean;
+          isSameDocument?: boolean;
+        },
+        _url: string,
+        isInPlace: boolean,
+        isMainFrame: boolean
+      ) => {
+        if ((details.isMainFrame ?? isMainFrame) && !(details.isSameDocument ?? isInPlace)) {
+          relay.resetPending();
+        }
+      };
+
+      const handleDestroyed = () => {
+        cleanup();
+      };
+
+      const cleanup = () => {
+        if (!guestContents.isDestroyed()) {
+          guestContents.removeListener('before-mouse-event', handleBeforeMouseEvent);
+          detachWheel();
+          guestContents.removeListener('did-start-navigation', handleStartNavigation);
+          guestContents.removeListener('destroyed', handleDestroyed);
+        }
+        relay.dispose();
+        if (webviewPointerRelays.get(guestId)?.relay === relay) {
+          webviewPointerRelays.delete(guestId);
+        }
+      };
+
+      webviewPointerRelays.set(guestId, { relay, cleanup });
+      guestContents.on('before-mouse-event', handleBeforeMouseEvent);
+      guestContents.on('did-start-navigation', handleStartNavigation);
+      guestContents.once('destroyed', handleDestroyed);
     }
   });
 
@@ -3144,9 +3245,22 @@ app.whenReady().then(async () => {
         const cy = Math.max(40, Math.round(height * 0.5));
         const bx = Math.max(60, Math.round(width * 0.72));
         const by = Math.max(40, Math.round(height - 36));
-        wc.sendInputEvent({ type: 'mouseMove', x: cx, y: cy });
+        const relay1 = webviewPointerRelays.get(webContentsId)?.relay;
+        const token1 = relay1?.beginInjectedMove(cx, cy);
+        try {
+          wc.sendInputEvent({ type: 'mouseMove', x: cx, y: cy });
+        } finally {
+          if (token1 !== undefined) relay1?.endInjectedMove(token1);
+        }
         await new Promise((r) => setTimeout(r, 80));
-        wc.sendInputEvent({ type: 'mouseMove', x: bx, y: by });
+        if (wc.isDestroyed()) return;
+        const relay2 = webviewPointerRelays.get(webContentsId)?.relay;
+        const token2 = relay2?.beginInjectedMove(bx, by);
+        try {
+          wc.sendInputEvent({ type: 'mouseMove', x: bx, y: by });
+        } finally {
+          if (token2 !== undefined) relay2?.endInjectedMove(token2);
+        }
       } catch {
         // Ignore if webContents was disposed
       }
@@ -3159,6 +3273,7 @@ app.whenReady().then(async () => {
       if (!ipcAuth.isMainWindowFrame(event)) return;
       if (typeof webContentsId === 'number' && Number.isFinite(webContentsId)) {
         freeWebContentsIds.add(webContentsId);
+        webviewPointerRelays.get(webContentsId)?.cleanup();
         const wc = webContents.fromId(webContentsId);
         if (wc && !wc.isDestroyed()) {
           try {

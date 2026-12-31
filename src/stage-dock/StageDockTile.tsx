@@ -1,9 +1,10 @@
-import { memo } from 'react';
+import { memo, useCallback, useRef } from 'react';
 import { Plus } from 'lucide-react';
 import { MAX_STAGE_DOCK_SLOTS } from '../shared/pane-limits';
 import type { StageDockSlotProjection } from '../shared/stage-dock-protocol';
 import type { LiveRoomStatus } from '../shared/types';
 import { StageStatusCard } from '../renderer/components/StageStatusCard';
+import { hasPaneInteractiveDomLock, usePanePointerIdle } from '../renderer/hooks/usePanePointerIdle';
 import { StagePreviewPlayer } from './StagePreviewPlayer';
 
 export interface StageDockTileProps {
@@ -70,6 +71,21 @@ export const StageDockTile = memo(function StageDockTile({
   onInternalDragEnd,
 }: StageDockTileProps) {
   const occupied = Boolean(slot && (slot.platform || slot.channelId || slot.roomId));
+  const tileRef = useRef<HTMLDivElement | null>(null);
+  const pointerIdleEnabled = Boolean(occupied && slot && isLive && !suspended);
+  const pointerIdleResetKey = slot
+    ? `${slot.slotIndex}|${slot.bindingGeneration}|${dockPosition}|${isLive ? '1' : '0'}`
+    : `empty|${dockPosition}`;
+  const hasTileDynamicLock = useCallback(
+    () => hasPaneInteractiveDomLock(tileRef.current, '.sd-tile-hud-actions'),
+    []
+  );
+  const pointerIdle = usePanePointerIdle({
+    containerRef: tileRef,
+    enabled: pointerIdleEnabled,
+    resetKey: pointerIdleResetKey,
+    hasDynamicLock: hasTileDynamicLock,
+  });
 
   // Last-page cells beyond MAX_STAGE_DOCK_SLOTS (81) are non-interactive inert placeholders
   if (!slot && dockPosition >= MAX_STAGE_DOCK_SLOTS) {
@@ -116,24 +132,39 @@ export const StageDockTile = memo(function StageDockTile({
 
   return (
     <div
+      ref={tileRef}
       className={`sd-tile${isLive ? ' is-live' : ' is-card'}${isFlashing ? ' is-flash' : ''}${
         isDraggingSelf ? ' is-dragging' : ''
-      }`}
+      }${pointerIdleEnabled && pointerIdle.isIdle ? ' is-pointer-idle' : ''}`}
       data-dock-position={dockPosition}
       data-slot-index={slot.slotIndex}
       draggable
       onDragStart={(e) => {
         e.dataTransfer.setData('application/x-livehub-dock-slot', String(slot.slotIndex));
         e.dataTransfer.effectAllowed = 'move';
+        pointerIdle.setDragLocked(true);
         onInternalDragStart(slot.slotIndex);
       }}
-      onDragEnd={onInternalDragEnd}
-      onMouseEnter={() => {
+      onDragEnd={() => {
+        pointerIdle.setDragLocked(false);
+        onInternalDragEnd();
+      }}
+      onMouseEnter={(e) => {
+        pointerIdle.handlers.onMouseEnter(e);
         if (!isLive && slot.directEligible && !slot.paused && !slot.castSuspended) {
           onHoverChange(slot.slotIndex);
         }
       }}
-      onMouseLeave={() => onHoverChange(null)}
+      onMouseLeave={() => {
+        pointerIdle.handlers.onMouseLeave();
+        onHoverChange(null);
+      }}
+      onMouseMove={pointerIdle.handlers.onMouseMove}
+      onPointerDownCapture={pointerIdle.handlers.onPointerDownCapture}
+      onWheelCapture={pointerIdle.handlers.onWheelCapture}
+      onFocusCapture={pointerIdle.handlers.onFocusCapture}
+      onBlurCapture={pointerIdle.handlers.onBlurCapture}
+      onKeyDownCapture={pointerIdle.handlers.onKeyDownCapture}
     >
       {isLive ? (
         <StagePreviewPlayer

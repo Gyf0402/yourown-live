@@ -144,6 +144,7 @@ async function exercise(BrowserWindow) {
     webPreferences: { partition: 'offline-playback', backgroundThrottling: false, sandbox: true },
   });
   const contents = win.webContents;
+  await require('./desktop-iframe-wheel.cjs')();
   const opened = [], active = new Set();
   const startupRequests = [];
   contents.session.protocol.handle('https', request => {

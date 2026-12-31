@@ -442,7 +442,8 @@
   grid-row: 1 / -1 !important;
 }
 
-.pane-wrapper.is-stage-dock:has(.stage-dock-switch-overlay:is(:hover, :focus-visible)) {
+.pane-wrapper.is-stage-dock:not(.is-pointer-idle):has(.stage-dock-switch-overlay:hover),
+.pane-wrapper.is-stage-dock:has(.stage-dock-switch-overlay:focus-visible) {
   border-color: var(--accent);
 }
 
@@ -476,7 +477,8 @@
   transition: opacity var(--dur-fast) var(--ease);
 }
 
-.stage-dock-switch-overlay:is(:hover, :focus-visible) .stage-dock-pill {
+.pane-wrapper:not(.is-pointer-idle) .stage-dock-switch-overlay:hover .stage-dock-pill,
+.stage-dock-switch-overlay:focus-visible .stage-dock-pill {
   opacity: 1;
 }
 
@@ -527,8 +529,8 @@
   transition: opacity 0.22s var(--ease);
 }
 
-.pane-wrapper:hover .pane-toolbar,
-.pane-toolbar.pinned-bar,
+.pane-wrapper:hover:not(.is-pointer-idle) .pane-toolbar,
+.pane-wrapper:not(.is-pointer-idle) .pane-toolbar.pinned-bar,
 .pane-toolbar:has(:focus-visible),
 .pane-toolbar:has(.pane-delay-editor) {
   opacity: 1;

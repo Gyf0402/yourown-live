@@ -1736,6 +1736,18 @@ function bootstrap(): void {
 }
 
 if (!(globalThis as Record<string, unknown>).__LIVEHUB_PRELOAD_TEST__) {
+  // Only forward an activity hint from a child of this live page. Never pass
+  // page-provided coordinates, IPC channels or other data to the main process.
+  let lastWheelAt = -Infinity;
+  window.addEventListener('message', (event) => {
+    if (!event.isTrusted || event.data !== 'livehub:frame-wheel' || !event.source || event.source === window) return;
+    if ((event.source as WindowProxy).top !== window) return;
+    const now = performance.now();
+    if (now - lastWheelAt < 100) return;
+    lastWheelAt = now;
+    ipcRenderer.send('livehub:frame-wheel');
+  });
+
   startEarlyPurify();
 
   if (document.readyState === 'loading') {

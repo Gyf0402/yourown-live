@@ -66,6 +66,7 @@ import type {
   StreamOptionsInfo,
   VideoFitMode,
   WebUserAgentMode,
+  WebviewPointerActivityPayload,
   WebviewPurifyConfig,
 } from '../../shared/types';
 import type { WebviewElement } from '../env';
@@ -86,6 +87,34 @@ import {
 import { watchStatsTracker } from '../watch-stats-tracker';
 import { DirectPlayer } from './DirectPlayer';
 import { MiniWindowControls, type MiniSwitchablePaneItem } from './MiniWindowControls';
+import { hasPaneInteractiveDomLock, usePanePointerIdle } from '../hooks/usePanePointerIdle';
+
+// Singleton O(1) webview pointer activity dispatcher (1 IPC listener across all panes)
+type WebviewPointerListener = (payload: WebviewPointerActivityPayload) => void;
+const webviewPointerListeners = new Set<WebviewPointerListener>();
+let sharedWebviewPointerUnsub: (() => void) | null = null;
+
+function subscribeWebviewPointerActivity(listener: WebviewPointerListener): () => void {
+  webviewPointerListeners.add(listener);
+  if (
+    !sharedWebviewPointerUnsub &&
+    typeof window !== 'undefined' &&
+    typeof window.livehub?.onWebviewPointerActivity === 'function'
+  ) {
+    sharedWebviewPointerUnsub = window.livehub.onWebviewPointerActivity((payload) => {
+      for (const cb of webviewPointerListeners) {
+        cb(payload);
+      }
+    });
+  }
+  return () => {
+    webviewPointerListeners.delete(listener);
+    if (webviewPointerListeners.size === 0 && sharedWebviewPointerUnsub) {
+      sharedWebviewPointerUnsub();
+      sharedWebviewPointerUnsub = null;
+    }
+  };
+}
 
 // Singleton O(1) danmaku status dispatcher (1 IPC listener total across all 4 panes)
 const slotStatusListeners = new Map<number, (ev: DanmakuStatusEvent) => void>();
@@ -1157,6 +1186,94 @@ export const LivePane = memo(function LivePane({
     () => getPaneNavigationGeneration(pane.slotIndex),
     [getPaneNavigationGeneration, pane.slotIndex]
   );
+
+  const windowedPointerIdleEnabled = Boolean(
+    !isWebPane &&
+      pane.url &&
+      !isMiniTarget &&
+      !isPlayerFullscreen &&
+      !isObscured &&
+      !isHiddenByMaximize &&
+      !isHiddenByMini &&
+      !isCastSuspended
+  );
+  const [paneWakeSeq, setPaneWakeSeq] = useState(0);
+  const handlePointerControlsReveal = useCallback(() => {
+    setPaneWakeSeq((seq) => seq + 1);
+  }, []);
+  const hasLivePaneDynamicLock = useCallback(
+    () =>
+      hasPaneInteractiveDomLock(
+        paneWrapperRef.current,
+        '.pane-toolbar, .direct-controls-bar, .stage-dock-switch-overlay'
+      ),
+    []
+  );
+  const pointerIdleResetKey = [
+    pane.slotIndex,
+    pane.url || '',
+    pane.platform || '',
+    pane.mode,
+    navigationGeneration,
+    webviewDocEpoch,
+    guestLiveRoom ? `${guestLiveRoom.platform}:${guestLiveRoom.roomId}` : '',
+    visualIndex ?? '',
+    stageRole ?? '',
+    stageDockColumn ?? '',
+    customLeafId ?? '',
+    isMaximized ? '1' : '0',
+    isSolo ? '1' : '0',
+  ].join('|');
+
+  const pointerIdle = usePanePointerIdle({
+    containerRef: paneWrapperRef,
+    enabled: windowedPointerIdleEnabled,
+    resetKey: pointerIdleResetKey,
+    hasDynamicLock: hasLivePaneDynamicLock,
+    onControlsReveal: handlePointerControlsReveal,
+  });
+
+  const delayEditorOpen = Boolean(requestedDelayKey && delayEditorRoom === requestedDelayKey);
+  useEffect(() => {
+    pointerIdle.setLock('delay-editor', delayEditorOpen);
+  }, [delayEditorOpen, pointerIdle.setLock]);
+
+  const handleDirectControlsLockChange = useCallback(
+    (locked: boolean) => {
+      pointerIdle.setLock('direct-player', locked);
+    },
+    [pointerIdle.setLock]
+  );
+
+  useEffect(() => {
+    if (!windowedPointerIdleEnabled || isWebPane || useDirectStream || isCastSuspended) {
+      return;
+    }
+    return subscribeWebviewPointerActivity((payload) => {
+      const el = webviewRef.current;
+      if (!el) return;
+      let currentWcId: number | null = null;
+      try {
+        currentWcId = el.getWebContentsId();
+      } catch {
+        return;
+      }
+      if (currentWcId !== payload.webContentsId) return;
+      pointerIdle.notifyExternalActivity({
+        kind: payload.kind,
+        screenX: payload.screenX,
+        screenY: payload.screenY,
+        movementX: payload.movementX,
+        movementY: payload.movementY,
+      });
+    });
+  }, [
+    windowedPointerIdleEnabled,
+    isWebPane,
+    useDirectStream,
+    isCastSuspended,
+    pointerIdle.notifyExternalActivity,
+  ]);
   // Reset transient state when the actual playback/webview source changes.
   // Same-room direct restores and same-URL webview restores keep active media/DOM ready state intact.
   useEffect(() => {
@@ -3026,9 +3143,19 @@ export const LivePane = memo(function LivePane({
         isHiddenByMaximize ? 'is-hidden-by-max' : ''
       } ${isMiniTarget ? 'is-mini-target' : ''} ${
         isHiddenByMini ? 'is-hidden-by-mini' : ''
-      } ${isPlayerFullscreen ? 'is-player-fullscreen' : ''} ${stageRole ? `is-stage-${stageRole}` : ''}`}
+      } ${isPlayerFullscreen ? 'is-player-fullscreen' : ''} ${stageRole ? `is-stage-${stageRole}` : ''} ${
+        windowedPointerIdleEnabled ? 'has-pointer-idle' : ''
+      } ${windowedPointerIdleEnabled && pointerIdle.isIdle ? 'is-pointer-idle' : ''}`}
       style={mergedWrapperStyle}
       onMouseDown={() => onSelectPane(pane.slotIndex)}
+      onMouseEnter={pointerIdle.handlers.onMouseEnter}
+      onMouseLeave={pointerIdle.handlers.onMouseLeave}
+      onMouseMove={pointerIdle.handlers.onMouseMove}
+      onPointerDownCapture={pointerIdle.handlers.onPointerDownCapture}
+      onWheelCapture={pointerIdle.handlers.onWheelCapture}
+      onFocusCapture={pointerIdle.handlers.onFocusCapture}
+      onBlurCapture={pointerIdle.handlers.onBlurCapture}
+      onKeyDownCapture={pointerIdle.handlers.onKeyDownCapture}
     >
       {isMiniTarget && !hasDirectMiniVideo && onExitMiniMode && onToggleMiniAlwaysOnTop && (
         <MiniWindowControls
@@ -3318,9 +3445,13 @@ export const LivePane = memo(function LivePane({
                 if (isMaximized || isPlayerFullscreen) return;
                 e.dataTransfer.setData('application/x-livehub-pane', String(pane.slotIndex));
                 e.dataTransfer.effectAllowed = 'move';
+                pointerIdle.setDragLocked(true);
                 onPaneDragStart?.(pane.slotIndex);
               }}
-              onDragEnd={() => onPaneDragEnd?.()}
+              onDragEnd={() => {
+                pointerIdle.setDragLocked(false);
+                onPaneDragEnd?.();
+              }}
               onDoubleClick={(e) => {
                 if (!canMaximize) return;
                 e.stopPropagation();
@@ -3759,6 +3890,11 @@ export const LivePane = memo(function LivePane({
             <DirectPlayer
               slotIndex={pane.slotIndex}
               compactDock={compactDock}
+              paneIdleManaged={windowedPointerIdleEnabled}
+              panePointerIdleRef={pointerIdle.isIdleRef}
+              paneHoveredRef={pointerIdle.isHoveredRef}
+              paneWakeSeq={paneWakeSeq}
+              onWindowedControlsLockChange={handleDirectControlsLockChange}
               platform={parsedTarget?.platform}
               roomId={parsedTarget?.roomId}
               anchorName={directStream.anchorName}

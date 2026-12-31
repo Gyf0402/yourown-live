@@ -642,6 +642,27 @@ function loadLivePaneModule(hooks, fakeWindow) {
     '../playback/usePlaybackLease': {
       usePlaybackLease: () => ({ leaseId: null, status: 'idle', deniedReason: null, releaseNow: () => {} }),
     },
+    '../hooks/usePanePointerIdle': {
+      hasPaneInteractiveDomLock: () => false,
+      usePanePointerIdle: () => ({
+        isIdle: false,
+        isIdleRef: { current: false },
+        isHoveredRef: { current: false },
+        setLock: () => {},
+        setDragLocked: () => {},
+        notifyExternalActivity: () => {},
+        handlers: {
+          onMouseEnter: () => {},
+          onMouseLeave: () => {},
+          onMouseMove: () => {},
+          onPointerDownCapture: () => {},
+          onWheelCapture: () => {},
+          onFocusCapture: () => {},
+          onBlurCapture: () => {},
+          onKeyDownCapture: () => {},
+        },
+      }),
+    },
     './DirectPlayer': { DirectPlayer: () => null },
     './MiniWindowControls': { MiniWindowControls: () => null },
   };

@@ -24,6 +24,7 @@ import type {
   WatchStatsSaveOptions,
   WatchStatsStore,
   WatchStatsUpdate,
+  WebviewPointerActivityPayload,
 } from '../shared/types';
 
 const api: LiveHubAPI = {
@@ -145,6 +146,18 @@ const api: LiveHubAPI = {
   getWebviewPreloadPath: () => ipcRenderer.invoke('livehub:get-webview-preload'),
   wakeWebview: (webContentsId: number, width?: number, height?: number) =>
     ipcRenderer.invoke('livehub:wake-webview', webContentsId, width, height),
+  onWebviewPointerActivity: (callback: (payload: WebviewPointerActivityPayload) => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: WebviewPointerActivityPayload
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('livehub:webview-pointer-activity', listener);
+    return () => {
+      ipcRenderer.removeListener('livehub:webview-pointer-activity', listener);
+    };
+  },
   registerFreeWebContents: (webContentsId: number) =>
     ipcRenderer.invoke('livehub:register-free-web', webContentsId),
   resolveLiveInput: (rawInput: string, fallbackPlatform?: ChannelPlatform) =>
