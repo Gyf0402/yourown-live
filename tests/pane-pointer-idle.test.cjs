@@ -1451,6 +1451,7 @@ test('CSS & architecture contracts: unified wrapper sync, pinned-bar idle hide, 
   const directPlayerSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer/components/DirectPlayer.tsx'), 'utf8');
   const livePaneSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer/components/LivePane.tsx'), 'utf8');
   const mainSrc = fs.readFileSync(path.join(repoRoot, 'src/main/main.ts'), 'utf8');
+  const wheelSrc = fs.readFileSync(path.join(repoRoot, 'src/main/webview-wheel.ts'), 'utf8');
   const preloadSrc = fs.readFileSync(path.join(repoRoot, 'src/main/preload.ts'), 'utf8');
 
   // stage.css
@@ -1489,9 +1490,11 @@ test('CSS & architecture contracts: unified wrapper sync, pinned-bar idle hide, 
 
   // Main & preload wiring + F-10 scoped suppression + F-11 listener cleanup
   assert.ok(mainSrc.includes("guestContents.on('before-mouse-event', handleBeforeMouseEvent)"));
-  assert.ok(mainSrc.includes("guestContents.on('input-event', handleInputEvent)"));
+  assert.ok(mainSrc.includes('attachWebviewWheel(guestContents,'));
+  assert.ok(wheelSrc.includes("guestContents.on('input-event', handleInputEvent)"));
   assert.ok(mainSrc.includes("guestContents.removeListener('before-mouse-event', handleBeforeMouseEvent)"));
-  assert.ok(mainSrc.includes("guestContents.removeListener('input-event', handleInputEvent)"));
+  assert.ok(mainSrc.includes('detachWheel()'));
+  assert.ok(wheelSrc.includes("guestContents.removeListener('input-event', handleInputEvent)"));
   assert.ok(mainSrc.includes('beginInjectedMove(cx, cy)'));
   assert.ok(mainSrc.includes('endInjectedMove(token1)'));
   assert.ok(mainSrc.includes('beginInjectedMove(bx, by)'));

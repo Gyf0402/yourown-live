@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { attachWebviewWheel } from './webview-wheel';
 import { VersionedStateAuthority } from '../shared/cast-command';
 import { sanitizeLayoutPresets, sanitizeLayoutPresetsRevision } from '../shared/layout-presets';
 import {
@@ -2073,29 +2074,13 @@ function createMainWindow(initialState: PersistedState): void {
         });
       };
 
-      // Electron 45 before-mouse-event does not emit mouseWheel; input-event covers wheel & trackpad scroll
-      // natively across the main document, nested iframes, and cross-origin iframes (F-03).
-      const handleInputEvent = (_inputEv: Electron.Event, input: Electron.InputEvent) => {
-        if (input.type !== 'mouseWheel' && input.type !== 'gestureScrollUpdate') return;
+      const detachWheel = attachWebviewWheel(guestContents, (input) => {
         if (guestContents.isDestroyed() || freeWebContentsIds.has(guestId)) {
           cleanup();
           return;
         }
-        const mouseLike = input as Electron.InputEvent & {
-          x?: number;
-          y?: number;
-          globalX?: number;
-          globalY?: number;
-        };
-        relay.handleMouseEvent({
-          type: input.type,
-          x: mouseLike.x,
-          y: mouseLike.y,
-          globalX: mouseLike.globalX,
-          globalY: mouseLike.globalY,
-          fallbackScreenPoint: readFallbackCursor,
-        });
-      };
+        relay.handleMouseEvent({ ...input, fallbackScreenPoint: readFallbackCursor });
+      });
 
       const handleStartNavigation = (
         details: Electron.Event<Electron.WebContentsWillNavigateEventParams> & {
@@ -2118,7 +2103,7 @@ function createMainWindow(initialState: PersistedState): void {
       const cleanup = () => {
         if (!guestContents.isDestroyed()) {
           guestContents.removeListener('before-mouse-event', handleBeforeMouseEvent);
-          guestContents.removeListener('input-event', handleInputEvent);
+          detachWheel();
           guestContents.removeListener('did-start-navigation', handleStartNavigation);
           guestContents.removeListener('destroyed', handleDestroyed);
         }
@@ -2130,7 +2115,6 @@ function createMainWindow(initialState: PersistedState): void {
 
       webviewPointerRelays.set(guestId, { relay, cleanup });
       guestContents.on('before-mouse-event', handleBeforeMouseEvent);
-      guestContents.on('input-event', handleInputEvent);
       guestContents.on('did-start-navigation', handleStartNavigation);
       guestContents.once('destroyed', handleDestroyed);
     }
